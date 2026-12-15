@@ -1,0 +1,1098 @@
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useImperativeHandle,
+  type Ref,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type ClipboardEvent,
+  type KeyboardEvent,
+} from 'react';
+import { Paperclip, Plus, Users, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+
+import { AttachmentRejectionStrip, ThumbnailStrip } from '@/components/new-chat/ComposerAttachments';
+import { ComposerCard, COMPOSER_CONTENT_CLASS } from '@/components/new-chat/ComposerCard';
+import { SendButton } from '@/components/new-chat/SendButton';
+import { ComposerPetSlot } from '@/cindy-brain/ComposerPetSlot';
+import { WinterFieldCap } from '@/components/xmas/WinterDecor';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Tip } from '@/components/ui/tooltip';
+import { Spinner } from '@/components/ui/spinner';
+import { getDataOwnerGeneration, isDataOwnerGenerationCurrent } from '@/contexts/dataOwnerGeneration';
+import { MENU_ITEM_CLASS } from '@/features/cc-agent/sidebar/menuStyles';
+import type { UseAttachmentsReturn } from '@/hooks/useAttachments';
+import { resolveComposerEnterIntent, useComposerSendShortcutPreference } from '@/hooks/useComposerSendShortcutPreference';
+import { isMultilineComposerText } from '@/components/new-chat/composerDocState';
+import {
+  areAttachedFileSnapshotsEqual,
+  captureDraftDiscardToken,
+  getDraft,
+  isDraftDiscardTokenCurrent,
+  saveDraft,
+  subscribeDraftContent,
+} from '@/lib/composerDraftStore';
+import type { AttachedFile } from '@/lib/fileTypes';
+import { isAnnotationBurnInError, materializeAnnotatedAttachmentsForSend } from '@/lib/annotationBurnIn';
+import { toast } from '@/lib/toast';
+import { cn } from '@/lib/utils';
+import { ErrorNotice } from '@/components/ui/error-notice';
+import {
+  BOT_GROUP_COMPOSER_COLUMN,
+  BOT_GROUP_COMPOSER_DOCK,
+  BOT_GROUP_COMPOSER_FOOTER,
+  BOT_GROUP_COMPOSER_FOOTER_START,
+  BOT_GROUP_COMPOSER_INPUT,
+  fitBotGroupComposerInput,
+  keepBotGroupComposerInputFocus,
+  useRefitBotGroupComposerInputOnResize,
+} from './botGroupComposerChrome';
+import {
+  BOT_GROUP_ATTACHMENTS_MAX,
+  BOT_GROUP_MESSAGE_MAX_CHARS,
+  BOT_GROUP_TOPIC_TITLE_MAX_CHARS,
+  normalizeBotGroupTopicTitle,
+  type BotGroupAttachment,
+  type BotGroupMemberView,
+  type BotGroupMention,
+  type BotGroupQuoteDisplay,
+  type BotGroupQuoteView,
+  type BotGroupSlowmodeScope,
+  type ChatServerResult,
+  type ChatServerApi,
+} from '../../../shared/botGroupChat';
+import {
+  formatBotGroupSlowmodeDuration,
+  recordBotGroupSlowmodeLimit,
+  recordBotGroupSlowmodeSent,
+  useBotGroupSlowmodeCooldown,
+} from './botGroupSlowmode';
+import { BotGroupQuotePreview } from './BotGroupQuote';
+import {
+  botGroupAttachmentSignature,
+  botGroupAttachmentPreview,
+  toBotGroupAttachmentInputs,
+  botGroupDraftDoc,
+  botGroupDraftText,
+} from './botGroupAttachments';
+import { chatErrorKey } from './chatError';
+import {
+  botGroupErrorKey,
+  isActiveBotGroupMember,
+  type BotGroupComposerPlanState,
+} from './botGroupPresentation';
+import { botGroupApi } from './botGroupStore';
+import { botGroupSendSignature, enqueueBotGroupSend, registerBotGroupComposer } from './botGroupOutbox';
+import {
+  getBotGroupThreadReplyAttempt, setBotGroupThreadReplyAttempt, updateBotGroupThreadReplyAttempt,
+  useBotGroupThreadReplyAttempt, type BotGroupThreadReplyAttempt,
+} from './botGroupThreadReplies';
+import { GroupMaskIndicator } from './GroupMaskControls';
+import { useGroupMaskControls } from './groupMaskPresentation';
+import { useBotGroupMentionPicker } from './useBotGroupMentionPicker';
+import { useBotGroupVoiceInput } from './useBotGroupVoiceInput';
+import { FieldVoiceInputNotice } from '@/voice-input/FieldVoiceInputNotice';
+import { VoiceInputButton } from '@/voice-input/VoiceInputButton';
+import { isVoiceInputShortcutMatch } from '@/voice-input/shortcut';
+import { hasOpenLightboxLayer } from '@/lib/lightboxLayer';
+import { getVoiceInputSettings } from '@/hooks/useVoiceInputSettings';
+import { botGroupInputElement, registerBotGroupMemberMention, type BotGroupInitialPaste, type BotGroupTextInput } from './botGroupTextInput';
+import { isLongPasteText } from '@/components/new-chat/longPasteText';
+
+const BotGroupTextEditor = lazy(() => import('./BotGroupTextEditor').then(module => ({ default: module.BotGroupTextEditor })));
+
+const THREAD_ALL_ALIASES = ['所有人', 'all', 'everyone'] as const;
+
+const sameBotGroupMentions = (a: BotGroupMention, b: BotGroupMention) =>
+  (a.allBots === true) === (b.allBots === true) && a.all === b.all && a.botIds.length === b.botIds.length && a.botIds.every((botId, index) => botId === b.botIds[index]);
+
+function isComposingKey(event: KeyboardEvent): boolean {
+  return event.nativeEvent.isComposing || event.keyCode === 229;
+}
+
+export type BotGroupComposerAttachments = Pick<
+  UseAttachmentsReturn,
+  | 'attachments'
+  | 'addFiles'
+  | 'addClipboardImage'
+  | 'rejections'
+  | 'dismissRejection'
+  | 'removeFile'
+  | 'updateFile'
+  | 'restoreFiles'
+  | 'clearFiles'
+>;
+
+function filePathOf(file: File): string {
+  try {
+    return window.electronAPI.getFilePath(file);
+  } catch {
+    return '';
+  }
+}
+
+export interface BotGroupOutgoingMessage {
+  clientId: string;
+  text: string;
+  mentions: BotGroupMention;
+  attachments: BotGroupAttachment[];
+  quote: BotGroupQuoteView | null;
+}
+
+export type BotGroupSendOutcome = { ok: true; messageId: string } | { ok: false };
+
+const DRAFT_SAVE_DELAY_MS = 300;
+
+const NO_ATTACHMENTS: BotGroupComposerAttachments = {
+  attachments: [],
+  addFiles: async () => undefined,
+  addClipboardImage: async () => undefined,
+  rejections: [],
+  dismissRejection: () => undefined,
+  removeFile: () => undefined,
+  updateFile: () => undefined,
+  restoreFiles: () => undefined,
+  clearFiles: () => undefined,
+} as unknown as BotGroupComposerAttachments;
+
+export interface BotGroupComposerHandle {
+  mentionReplyAuthor(authorId: string | null): void;
+  mentionMember(memberId: string): boolean;
+  focus(): void;
+}
+
+export function BotGroupComposer({
+  ref,
+  groupId,
+  mode = 'group',
+  assistantEnabled,
+  conversationKind,
+  draftKey,
+  members,
+  running,
+  canStop = true,
+  disabled = false,
+  topicMode = false,
+  canPostTopic = true,
+  slowmodeSeconds = 0,
+  slowmodeScope,
+  slowmodeSelfLastSentAt = null,
+  planState = null,
+  divisionSteps = false,
+  allowMentionAll = true,
+  allowMentionAllBots = false,
+  attachments: attachmentState = NO_ATTACHMENTS,
+  attachmentScope = '',
+  dragOver = false,
+  quote = null,
+  onQuoteChange,
+  onQuoteAccepted,
+  sendReply,
+  onSendStart,
+  onSendSettled,
+  onSent,
+  onSending,
+  onDraftEditing,
+  footerStart,
+  aboveCard,
+}: {
+  ref?: Ref<BotGroupComposerHandle>;
+  groupId: string;
+  assistantEnabled?: boolean;
+  conversationKind?: 'direct';
+  mode?: 'group' | 'thread';
+  draftKey: string;
+  members: readonly BotGroupMemberView[];
+  running: boolean;
+  canStop?: boolean;
+  disabled?: boolean;
+  topicMode?: boolean;
+  canPostTopic?: boolean;
+  slowmodeSeconds?: number;
+  slowmodeScope?: BotGroupSlowmodeScope;
+  slowmodeSelfLastSentAt?: number | null;
+  planState?: BotGroupComposerPlanState | null;
+  divisionSteps?: boolean;
+  allowMentionAll?: boolean;
+  allowMentionAllBots?: boolean;
+  attachments?: BotGroupComposerAttachments;
+  attachmentScope?: string;
+  dragOver?: boolean;
+  quote?: { view: BotGroupQuoteView; display: BotGroupQuoteDisplay } | null;
+  onQuoteChange?: (quote: BotGroupQuoteView | null) => void;
+  onQuoteAccepted?: (quote: BotGroupQuoteView) => void;
+  sendReply?: (input: Omit<Parameters<ChatServerApi['reply']>[0], 'groupId' | 'rootId'>) => Promise<ChatServerResult<{ messageId: string }>>;
+  onSendStart?: (message: BotGroupOutgoingMessage) => void;
+  onSendSettled?: (clientId: string, outcome: BotGroupSendOutcome) => void;
+  onSent?: () => void;
+  onSending?: () => void;
+  onDraftEditing?: () => void;
+  footerStart?: (sending: boolean) => ReactNode;
+  aboveCard?: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const { preference: sendShortcutPreference } = useComposerSendShortcutPreference();
+  const thread = mode === 'thread';
+  const [winterField, setWinterField] = useState<HTMLDivElement | null>(null);
+  const threadAttempt = useBotGroupThreadReplyAttempt(thread ? draftKey : null);
+  const groupMask = useGroupMaskControls(groupId);
+  const savedDraft = threadAttempt?.sending ? undefined : getDraft(draftKey);
+  const [{ text, richText, initialPaste, foldRestoredValue }, setInput] = useState(() => {
+    const text = botGroupDraftText(savedDraft?.text);
+    const folded = isLongPasteText(text);
+    return { text, richText: folded, initialPaste: null as BotGroupInitialPaste | null, foldRestoredValue: folded };
+  });
+  const setText = (text: string) => setInput(current => current.text === text ? current : {
+    ...current, text, initialPaste: text ? current.initialPaste : null, foldRestoredValue: false,
+  });
+  const restoreDraftText = useCallback((text: string) => {
+    const folded = isLongPasteText(text);
+    setInput(current => current.text ? current : {
+      text, richText: current.richText || folded, initialPaste: null, foldRestoredValue: folded,
+    });
+  }, []);
+  const [error, setError] = useState('');
+  const [stopping, setStopping] = useState(false);
+  const [groupSending, setSending] = useState(false);
+  const sending = thread ? threadAttempt?.sending === true : groupSending;
+  const [division, setDivision] = useState(false);
+  const divisionRef = useRef(division);
+  divisionRef.current = division;
+  const [topicTitle, setTopicTitle] = useState(thread ? '' : savedDraft?.botGroupTopicTitle ?? '');
+  const [topicComposerOpen, setTopicComposerOpen] = useState(false);
+  const topicTitleRef = useRef(topicTitle);
+  topicTitleRef.current = topicTitle;
+  const topicTitleInputRef = useRef<HTMLInputElement>(null);
+  const savedEdit = thread ? undefined : savedDraft?.botGroupEdit;
+  const groupAttemptRef = useRef<{ clientId: string; signature: string; enqueueOperationId?: string;
+    editSource?: { groupId: string; clientId: string; revision: number } } | null>(
+      savedEdit?.source.groupId === groupId
+        ? { clientId: savedEdit.clientId, signature: savedEdit.signature, editSource: savedEdit.source,
+            enqueueOperationId: savedEdit.enqueueOperationId } : null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const textareaRef = useRef<BotGroupTextInput | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const allLabel = t('bots.groupChat.mention.all');
+  const threadAllLabels = useMemo(() => [allLabel, ...THREAD_ALL_ALIASES], [allLabel]);
+  const textRef = useRef(text);
+  textRef.current = text;
+  const voice = useBotGroupVoiceInput({
+    draftKey, textareaRef, text, disabled: disabled || sending,
+    onStart: () => {
+      onDraftEditing?.();
+      groupMask?.participate();
+    },
+    maxLength: thread ? BOT_GROUP_MESSAGE_MAX_CHARS : undefined,
+    onTooLong: () => toast.warning(t('bots.groupChat.composer.tooLong', { max: BOT_GROUP_MESSAGE_MAX_CHARS })),
+    onChange: (value, edit) => {
+      textRef.current = value;
+      mention.onChange(value, edit);
+    },
+  });
+  const ownsVoiceDraft = voice.ownsDraft;
+  const mention = useBotGroupMentionPicker({
+    text,
+    initialTracked: savedDraft?.botGroupMentions,
+    disabled: disabled || sending || voice.isBusy,
+    onTextChange: (value) => {
+      if (thread && threadAttempt && threadAttempt.text !== value.trim()) setBotGroupThreadReplyAttempt(draftKey, null);
+      setText(value);
+      onDraftEditing?.();
+    },
+    members,
+    assistantEnabled,
+    conversationKind,
+    textareaRef,
+    allLabels: thread ? threadAllLabels : undefined,
+    allowMentionAll,
+    allowMentionAllBots,
+  });
+  const openTopicComposer = useCallback((focusTarget: 'title' | 'body' = 'body') => {
+    setTopicComposerOpen(true);
+    requestAnimationFrame(() => {
+      if (focusTarget === 'title' && topicTitleInputRef.current) {
+        topicTitleInputRef.current.focus();
+      } else {
+        textareaRef.current?.focus();
+      }
+    });
+  }, []);
+  const mentionMember = (memberId: string): boolean => {
+    if (topicMode && !thread) setTopicComposerOpen(true);
+    const mentioned = mention.mentionMember(memberId);
+    if (mentioned) {
+      onDraftEditing?.();
+      groupMask?.participate();
+    }
+    return mentioned;
+  };
+  const mentionMemberRef = useRef(mentionMember);
+  mentionMemberRef.current = mentionMember;
+  useImperativeHandle(ref, () => ({
+    mentionReplyAuthor: mention.mentionReplyAuthor,
+    mentionMember: (memberId: string) => mentionMemberRef.current(memberId),
+    focus: () => {
+      if (topicMode && !thread) {
+        openTopicComposer('body');
+        return;
+      }
+      textareaRef.current?.focus();
+    },
+  }));
+  useEffect(() => {
+    if (thread || conversationKind === 'direct') return;
+    return registerBotGroupMemberMention(groupId, {
+      mentionMember: (memberId) => mentionMemberRef.current(memberId),
+      focus: () => {
+        if (topicMode) {
+          openTopicComposer('body');
+          return;
+        }
+        textareaRef.current?.focus();
+      },
+    });
+  }, [groupId, thread, conversationKind, topicMode, openTopicComposer]);
+  const attachmentsRef = useRef(attachmentState.attachments);
+  attachmentsRef.current = attachmentState.attachments;
+  const quoteRef = useRef(quote?.view ?? null);
+  quoteRef.current = quote?.view ?? null;
+  const quoteView = quote?.view ?? null;
+  const focusInputOnMenuCloseRef = useRef(false);
+  const sendingRef = useRef(false);
+  const stoppingRef = useRef(false);
+  const inputSnapshot = { text, topicTitle, files: attachmentState.attachments, division, quote: quoteView };
+  const inputVersion = useRef({ ...inputSnapshot, revision: 0 });
+  if (inputVersion.current.topicTitle !== topicTitle || inputVersion.current.text !== text || inputVersion.current.files !== attachmentState.attachments
+    || inputVersion.current.division !== division || inputVersion.current.quote !== quoteView) {
+    inputVersion.current = { ...inputSnapshot, revision: inputVersion.current.revision + 1 };
+  }
+
+  useEffect(() => {
+    if (!threadAttempt?.errorKey) return;
+    if (!textRef.current) mention.setTracked([...threadAttempt.tracked]);
+    restoreDraftText(threadAttempt.draft);
+    setError(t(threadAttempt.errorKey));
+  }, [threadAttempt?.clientId, threadAttempt?.errorKey]);
+
+  const activeMembers = useMemo(() => members.filter(isActiveBotGroupMember), [members]);
+
+  const trimmed = text.trim();
+  const tooLong = trimmed.length > BOT_GROUP_MESSAGE_MAX_CHARS;
+  const hasMembers = thread || activeMembers.length > 0;
+  const attachmentCount = attachmentState.attachments.length;
+  const previousAttachmentCount = useRef(attachmentCount);
+  useEffect(() => {
+    if (topicMode && !thread && attachmentCount > previousAttachmentCount.current) setTopicComposerOpen(true);
+    previousAttachmentCount.current = attachmentCount;
+  }, [attachmentCount, thread, topicMode]);
+  const effectiveSlowmodeScope: BotGroupSlowmodeScope = slowmodeScope ?? (topicMode && !thread ? 'topic_post' : 'message');
+  const slowmodeCooldown = useBotGroupSlowmodeCooldown({
+    groupId,
+    scope: effectiveSlowmodeScope,
+    intervalSeconds: slowmodeSeconds,
+    selfLastSentAt: slowmodeSelfLastSentAt,
+  });
+  const tooManyAttachments = attachmentCount > BOT_GROUP_ATTACHMENTS_MAX;
+  const canSend =
+    !disabled && !voice.isBusy && !slowmodeCooldown.active && (trimmed.length > 0 || attachmentCount > 0) && !tooLong && !tooManyAttachments && hasMembers;
+  const showStop = !voice.isBusy && !thread && canStop && running && trimmed.length === 0 && attachmentCount === 0;
+
+  useEffect(() => {
+    if (quoteView && topicMode && !thread) openTopicComposer();
+    else if (quoteView) textareaRef.current?.focus();
+  }, [quoteView, topicMode, thread, openTopicComposer]);
+
+  const discardTokenRef = useRef(captureDraftDiscardToken(draftKey));
+  const trackedRef = useRef(mention.tracked);
+  trackedRef.current = mention.tracked;
+  const persistDraft = useRef((value: string, tracked = trackedRef.current) => {
+    if (!isDraftDiscardTokenCurrent(discardTokenRef.current)) return;
+    const existing = getDraft(draftKey);
+    if (!existing && !value && !topicTitleRef.current) return;
+    saveDraft(
+      draftKey,
+      { ...existing, attachments: existing?.attachments ?? [], text: value ? botGroupDraftDoc(value) : null,
+        botGroupTopicTitle: thread ? undefined : topicTitleRef.current || undefined,
+        botGroupMentions: value && tracked.length ? tracked : undefined,
+        botGroupEdit: groupAttemptRef.current?.editSource
+          ? { source: groupAttemptRef.current.editSource, signature: groupAttemptRef.current.signature,
+              clientId: groupAttemptRef.current.clientId, enqueueOperationId: groupAttemptRef.current.enqueueOperationId } : undefined },
+      { silent: true },
+    );
+  }).current;
+  useEffect(() => {
+    if (thread) return;
+    const owner = getDataOwnerGeneration();
+    return subscribeDraftContent(draftKey, () => {
+      if (isDataOwnerGenerationCurrent(owner) && groupAttemptRef.current?.editSource
+        && !getDraft(draftKey)?.botGroupEdit) groupAttemptRef.current = null;
+    });
+  }, [draftKey, thread]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => persistDraft(text), DRAFT_SAVE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [persistDraft, text, mention.tracked, topicTitle]);
+  useEffect(() => () => persistDraft(textRef.current), [persistDraft]);
+
+  useLayoutEffect(() => {
+    if (textareaRef.current instanceof HTMLTextAreaElement) fitBotGroupComposerInput(textareaRef.current);
+  }, [text, voice.displayText]);
+  useRefitBotGroupComposerInputOnResize(textareaRef);
+
+  const sendThreadReply = async () => {
+    if (!canSend || sendingRef.current || getBotGroupThreadReplyAttempt(draftKey)?.sending || !sendReply) return;
+    const files = attachmentState.attachments;
+    const attachmentSignature = botGroupAttachmentSignature(files);
+    const previous = getBotGroupThreadReplyAttempt(draftKey);
+    const retry = previous && previous.text === trimmed
+      && previous.quoteMessageId === quoteView?.messageId
+      && previous.attachmentSignature === attachmentSignature
+      && sameBotGroupMentions(mention.resolve(text, previous.roster), previous.mentions) ? previous : null;
+    const [ambiguousName] = mention.ambiguous(text, retry?.roster);
+    if (ambiguousName) { setError(t('bots.groupChat.errors.mentionAmbiguous', { name: ambiguousName })); return; }
+    groupMask?.participate();
+    const attempt: BotGroupThreadReplyAttempt =
+      retry ?? {
+            text: trimmed, draft: text, clientId: crypto.randomUUID(), attachmentSignature, files, quoteMessageId: quoteView?.messageId,
+            mentions: mention.resolve(text), roster: members, tracked: mention.tracked, sending: true,
+          };
+    setBotGroupThreadReplyAttempt(draftKey, { ...attempt, sending: true, errorKey: undefined });
+    const draft = text;
+    const mentions = attempt.mentions;
+    const tracked = mention.tracked;
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    setText('');
+    mention.reset();
+    const owner = getDataOwnerGeneration();
+    const fail = (errorKey: string) => {
+      onSendSettled?.(attempt.clientId, { ok: false });
+      if (!textRef.current) mention.setTracked(tracked);
+      restoreDraftText(draft);
+      setError(t(errorKey));
+      const saved = getDraft(draftKey);
+      if (!botGroupDraftText(saved?.text)) saveDraft(draftKey, {
+        ...saved, text: draft ? botGroupDraftDoc(draft) : null, attachments: saved?.attachments ?? [...files],
+        botGroupMentions: draft && tracked.length ? tracked : undefined,
+      });
+      updateBotGroupThreadReplyAttempt(draftKey, attempt.clientId, { errorKey });
+    };
+    try {
+      const prepared = attempt.prepared ?? (files.length
+        ? await materializeAnnotatedAttachmentsForSend(files, attachmentScope, { burnFailure: 'abort' }) ?? [] : []);
+      if (!isDataOwnerGenerationCurrent(owner) || !isDraftDiscardTokenCurrent(discardTokenRef.current)) return;
+      updateBotGroupThreadReplyAttempt(draftKey, attempt.clientId, { prepared });
+      onSendStart?.({ clientId: attempt.clientId, text: attempt.text, mentions,
+        attachments: prepared.map(botGroupAttachmentPreview), quote: quoteView });
+      const result = await sendReply({ text: attempt.text, clientId: attempt.clientId, mentions,
+        ...(quoteView ? { quote: { messageId: quoteView.messageId } } : {}),
+        ...(prepared.length ? { attachments: toBotGroupAttachmentInputs(prepared) } : {}),
+      });
+      if (!isDataOwnerGenerationCurrent(owner) || !isDraftDiscardTokenCurrent(discardTokenRef.current)) return;
+      if (!result.ok) {
+        if (result.errorCode === 'SLOWMODE_LIMITED') {
+          const retryAt = result.retryAt ?? (result.retryAfterMs ? Date.now() + result.retryAfterMs : Date.now() + 5_000);
+          recordBotGroupSlowmodeLimit(groupId, result.slowmodeScope ?? 'message', retryAt);
+        }
+        fail(chatErrorKey(result.errorCode));
+        return;
+      }
+      recordBotGroupSlowmodeSent(groupId, 'message');
+      const sentFiles = new Map(files.map(file => [file.id, file]));
+      const keepFile = (file: AttachedFile) => {
+        const sent = sentFiles.get(file.id);
+        return !sent || !areAttachedFileSnapshotsEqual(file, sent);
+      };
+      const remaining = attachmentsRef.current.filter(keepFile);
+      attachmentState.clearFiles();
+      if (remaining.length) attachmentState.restoreFiles(remaining);
+      const saved = getDraft(draftKey);
+      if (saved && isDraftDiscardTokenCurrent(discardTokenRef.current)) {
+        saveDraft(draftKey, { ...saved,
+          ...(botGroupDraftText(saved.text) === draft ? { text: null, botGroupMentions: undefined } : {}),
+          attachments: saved.attachments.filter(keepFile) });
+      }
+      if (quoteView) onQuoteAccepted?.(quoteView);
+      setBotGroupThreadReplyAttempt(draftKey, null);
+      onSendSettled?.(attempt.clientId, { ok: true, messageId: result.messageId });
+      onSent?.();
+    } catch (error) {
+      if (isDataOwnerGenerationCurrent(owner) && isDraftDiscardTokenCurrent(discardTokenRef.current)) fail(isAnnotationBurnInError(error)
+        ? 'chat.media.annotateBurnFailedNotSent' : 'bots.groupChat.server.requestFailed');
+    } finally {
+      updateBotGroupThreadReplyAttempt(draftKey, attempt.clientId, { sending: false });
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const restoreAttachmentsRef = useRef(attachmentState.restoreFiles);
+  restoreAttachmentsRef.current = attachmentState.restoreFiles;
+  const tRef = useRef(t);
+  tRef.current = t;
+  const onQuoteChangeRef = useRef(onQuoteChange);
+  onQuoteChangeRef.current = onQuoteChange;
+  useEffect(
+    () => thread ? undefined :
+      registerBotGroupComposer(groupId, {
+        prepareRestore: () => {
+          if (ownsVoiceDraft() || textRef.current || topicTitleRef.current || attachmentsRef.current.length > 0 || divisionRef.current) return null;
+          const revision = inputVersion.current.revision;
+          return () => !ownsVoiceDraft() && revision === inputVersion.current.revision && !textRef.current && !topicTitleRef.current
+            && attachmentsRef.current.length === 0 && !divisionRef.current;
+        },
+        restore: (entry) => {
+          if (ownsVoiceDraft() || textRef.current || topicTitleRef.current || attachmentsRef.current.length > 0 || divisionRef.current) return false;
+          groupAttemptRef.current = { clientId: entry.input.clientId, signature: entry.signature,
+            ...(entry.editHold ? { editSource: { groupId: entry.input.groupId, clientId: entry.input.clientId,
+              revision: entry.editHold.revision } } : {}) };
+          textRef.current = entry.draft;
+          restoreDraftText(entry.draft);
+          mention.setTracked([...entry.tracked]);
+          const restoredDivision = entry.input.division === true;
+          divisionRef.current = restoredDivision;
+          if (restoredDivision) setDivision(true);
+          if (entry.input.title) {
+            topicTitleRef.current = entry.input.title;
+            setTopicTitle(entry.input.title);
+          }
+          if (topicMode && !thread) setTopicComposerOpen(true);
+          if (entry.quote && !quoteRef.current) {
+            quoteRef.current = entry.quote;
+            onQuoteChangeRef.current?.(entry.quote);
+          }
+          if (entry.files.length > 0) attachmentsRef.current = restoreAttachmentsRef.current(entry.files);
+          persistDraft(entry.draft, [...entry.tracked]);
+          return true;
+        },
+        notifyFailed: (errorKey) => toast.error(tRef.current(errorKey)),
+      }),
+    [groupId, thread, topicMode, ownsVoiceDraft, restoreDraftText],
+  );
+
+  const send = async () => {
+    if (thread) { void sendThreadReply(); return; }
+    if (!canSend || sendingRef.current || textRef.current !== text || attachmentsRef.current !== attachmentState.attachments) return;
+    if (!botGroupApi()) {
+      toast.error(t('bots.groupChat.composer.sendFailed'));
+      return;
+    }
+    const [ambiguousName] = mention.ambiguous(text);
+    if (ambiguousName) {
+      toast.error(t('bots.groupChat.errors.mentionAmbiguous', { name: ambiguousName }));
+      return;
+    }
+    groupMask?.participate();
+    const files: readonly AttachedFile[] = attachmentState.attachments;
+    const mentions = mention.resolve(text);
+    const tracked = mention.tracked;
+    const sentQuote = quoteRef.current;
+    const sentTitle = topicMode && !thread ? normalizeBotGroupTopicTitle(topicTitleRef.current) : null;
+    const fields = {
+      groupId,
+      ...(conversationKind ? { conversationKind } : {}),
+      text: trimmed,
+      ...(sentTitle ? { title: sentTitle } : {}),
+      mentions,
+      ...(!topicMode && division ? { division: true } : {}),
+      ...(!topicMode && sentQuote ? { quote: { messageId: sentQuote.messageId } } : {}),
+    };
+    const signature = botGroupSendSignature({ ...fields, clientId: '' }, botGroupAttachmentSignature(files));
+    const previous = groupAttemptRef.current;
+    const clientId = previous?.signature === signature ? previous.clientId : crypto.randomUUID();
+    const attempt = { clientId, signature,
+      enqueueOperationId: previous?.signature === signature && previous.enqueueOperationId ? previous.enqueueOperationId : crypto.randomUUID(),
+      ...(previous?.editSource ? { editSource: previous.editSource } : {}) };
+    groupAttemptRef.current = attempt;
+    const owner = getDataOwnerGeneration();
+    const revision = inputVersion.current.revision;
+    sendingRef.current = true; setSending(true);
+    try { const saved = enqueueBotGroupSend({
+      input: { ...fields, clientId },
+      signature,
+      draft: text,
+      tracked,
+      quote: sentQuote,
+      files,
+      attachmentScope,
+      slowmodeScope: effectiveSlowmodeScope,
+      enqueueOperationId: attempt.enqueueOperationId,
+      ...(attempt.editSource ? { editSource: attempt.editSource } : {}),
+    });
+      if (botGroupApi()?.botGroupOutboxCommand || botGroupApi()?.botGroupOutbox) await saved;
+      else void saved.catch(() => undefined);
+    } catch {
+      toast.error(t('bots.groupChat.composer.sendFailed'));
+      return;
+    } finally { sendingRef.current = false; setSending(false); }
+    if (sentQuote) {
+      if (quoteRef.current === sentQuote) quoteRef.current = null;
+      onQuoteAccepted?.(sentQuote);
+    }
+    if (groupAttemptRef.current === attempt) groupAttemptRef.current = null;
+    if (attempt.editSource && isDataOwnerGenerationCurrent(owner)
+      && isDraftDiscardTokenCurrent(discardTokenRef.current)) {
+      const saved = getDraft(draftKey);
+      const source = saved?.botGroupEdit?.source;
+      if (saved && source?.groupId === attempt.editSource.groupId
+        && source.clientId === attempt.editSource.clientId && source.revision === attempt.editSource.revision) {
+        saveDraft(draftKey, { ...saved, botGroupEdit: undefined }, { silent: true });
+      }
+    }
+    if (!isDataOwnerGenerationCurrent(owner) || !isDraftDiscardTokenCurrent(discardTokenRef.current)
+      || inputVersion.current.revision !== revision) return;
+    textRef.current = '';
+    setText('');
+    mention.reset();
+    setDivision(false);
+    divisionRef.current = false;
+    setTopicTitle('');
+    setTopicComposerOpen(false);
+    topicTitleRef.current = '';
+    if (sentQuote && !onQuoteAccepted) onQuoteChange?.(null);
+    if (files.length > 0) {
+      attachmentState.clearFiles();
+      attachmentsRef.current = [];
+    }
+    onSending?.();
+  };
+
+  const addDraftAttachments = (files: File[], clipboardImages: File[] = []) => {
+    if (files.length === 0 && clipboardImages.length === 0) return false;
+    onDraftEditing?.();
+    for (const image of clipboardImages) void attachmentState.addClipboardImage(image);
+    if (files.length > 0) void attachmentState.addFiles(files);
+    return true;
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLElement>) => {
+    if (disabled || sendingRef.current) return;
+    const items = event.clipboardData?.items;
+
+    const filesWithPath: File[] = [];
+    const clipboardImages: File[] = [];
+    for (const item of Array.from(items ?? [])) {
+      if (item.kind !== 'file') continue;
+      const file = item.getAsFile();
+      if (!file) continue;
+      if (item.webkitGetAsEntry?.()?.isDirectory) continue;
+      if (filePathOf(file)) {
+        filesWithPath.push(file);
+      } else if (item.type.startsWith('image/')) {
+        clipboardImages.push(file);
+      }
+    }
+    if (addDraftAttachments(filesWithPath, clipboardImages)) { event.preventDefault(); return; }
+    if (sending || voice.isBusy) return;
+    const pasted = event.clipboardData.getData('text/plain');
+    const start = textareaRef.current?.selectionStart ?? text.length;
+    const end = textareaRef.current?.selectionEnd ?? start;
+    const folds = !richText && isLongPasteText(pasted);
+    const next = text.slice(0, start) + pasted + text.slice(end);
+    const measured = richText || folds ? next.length : pasted.replace(/\r\n?/g, '\n').length + next.length - pasted.length;
+    const overLimit = thread && measured > BOT_GROUP_MESSAGE_MAX_CHARS;
+    if (overLimit) toast.warning(t('bots.groupChat.composer.tooLong', { max: BOT_GROUP_MESSAGE_MAX_CHARS }));
+    if (folds) {
+      event.preventDefault();
+      if (overLimit) return;
+      setInput(current => ({
+        ...current,
+        richText: true,
+        initialPaste: { before: text.slice(0, start), text: pasted, selected: text.slice(start, end), after: text.slice(end) },
+      }));
+      mention.onChange(next, { start, end, caret: start + pasted.length });
+      groupMask?.participate();
+    }
+  };
+
+  const stop = async () => {
+    if (stoppingRef.current) return;
+    const api = botGroupApi();
+    if (!api) return;
+    stoppingRef.current = true;
+    setStopping(true);
+    try {
+      const result = await api.stopBotGroupRound(groupId);
+      if (!result.ok) toast.error(t(botGroupErrorKey(result.errorCode, 'bots.groupChat.composer.stopFailed')));
+    } catch {
+      toast.error(t('bots.groupChat.composer.stopFailed'));
+    } finally {
+      stoppingRef.current = false;
+      setStopping(false);
+    }
+  };
+
+  const slowmodeHint = slowmodeCooldown.active
+    ? t(effectiveSlowmodeScope === 'topic_post' ? 'bots.groupChat.composer.slowmodeTopicCooldown' : 'bots.groupChat.composer.slowmodeCooldown', {
+        duration: formatBotGroupSlowmodeDuration(slowmodeCooldown.remainingSeconds, t),
+      })
+    : slowmodeSeconds > 0
+      ? t(effectiveSlowmodeScope === 'topic_post' ? 'bots.groupChat.composer.slowmodeTopicActive' : 'bots.groupChat.composer.slowmodeActive', {
+          duration: formatBotGroupSlowmodeDuration(slowmodeSeconds, t),
+        })
+      : null;
+  const hint = !hasMembers
+    ? t('bots.groupChat.composer.noMembers')
+    : tooLong
+      ? t('bots.groupChat.composer.tooLong', { max: BOT_GROUP_MESSAGE_MAX_CHARS })
+      : tooManyAttachments
+        ? t('bots.groupChat.composer.tooManyAttachments', { max: BOT_GROUP_ATTACHMENTS_MAX })
+        : slowmodeHint;
+  const actionLabel = showStop
+    ? t('bots.groupChat.composer.stop')
+    : thread ? t('bots.groupChat.server.sendReply') : t('bots.send');
+  const moreLabel = t('bots.groupChat.composer.more');
+  const removeDivisionLabel = t('bots.groupChat.composer.removeDivision');
+  const placeholder = thread
+    ? t('bots.groupChat.server.replyPlaceholder')
+    : !hasMembers
+    ? t('bots.groupChat.composer.noMembers')
+    : topicMode
+      ? t('bots.groupChat.composer.topicPlaceholder')
+    : division
+      ? t(divisionSteps ? 'bots.groupChat.composer.placeholderDivisionSteps' : 'bots.groupChat.composer.placeholderDivision')
+      : planState?.kind === 'proposed'
+        ? t('bots.groupChat.composer.placeholderPlanProposed')
+        : planState?.kind === 'running' && planState.botName
+          ? t(planState.talk ? 'bots.groupChat.composer.placeholderQueueRunning' : 'bots.groupChat.composer.placeholderPlanRunning', { name: planState.botName })
+          : planState?.kind === 'waiting' && planState.stepDone && planState.botName
+            ? t('bots.groupChat.composer.placeholderPlanWaiting', { name: planState.botName })
+            : t('bots.groupChat.composer.placeholder');
+
+  const noop = () => undefined;
+
+  const handleInputKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (isComposingKey(event) || mention.composingRef.current) return;
+    if (isVoiceInputShortcutMatch(event.nativeEvent, getVoiceInputSettings().shortcut)) {
+      event.preventDefault();
+      return;
+    }
+    if (voice.isBusy) {
+      if (event.key === 'Escape') {
+        if (hasOpenLightboxLayer()) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void voice.cancel();
+      } else if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        if (voice.isListening) void voice.stop();
+      }
+      return;
+    }
+    if (mention.onKeyDown(event)) return;
+    if (event.key === 'Escape' && quote && onQuoteChange) {
+      event.preventDefault();
+      onDraftEditing?.();
+      onQuoteChange(null);
+      return;
+    }
+    const isMultiline =
+      event.key === 'Enter' &&
+      sendShortcutPreference === 'smart' &&
+      (textareaRef.current?.isMultiline
+        ? textareaRef.current.isMultiline()
+        : isMultilineComposerText(voice.displayText));
+    const enterIntent = resolveComposerEnterIntent(event.nativeEvent, sendShortcutPreference, {
+      turnRunning: false,
+      platform: window.electronAPI?.platform,
+      multiline: isMultiline,
+    });
+    if (enterIntent === 'ignore') {
+      event.preventDefault();
+      return;
+    }
+    if (enterIntent === 'queue') {
+      event.preventDefault();
+      void send();
+      return;
+    }
+    if (event.key === 'Backspace' && division && !text) {
+      event.preventDefault();
+      onDraftEditing?.();
+      setDivision(false);
+    }
+  };
+
+  if (topicMode && !thread && !canPostTopic) {
+    return (
+      <div data-bot-group-composer className={BOT_GROUP_COMPOSER_DOCK}>
+        <div className={BOT_GROUP_COMPOSER_COLUMN}>
+          <p role="status" className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-elevated)] px-4 py-3 text-center text-13 text-[var(--text-secondary)]">
+            {t('bots.groupChat.composer.topicPostManagersOnly')}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const topicComposerExpanded = !topicMode || thread || topicComposerOpen;
+  if (!topicComposerExpanded) {
+    return (
+      <div data-bot-group-composer className={BOT_GROUP_COMPOSER_DOCK}>
+        <div className={cn(BOT_GROUP_COMPOSER_COLUMN, 'flex items-center justify-start gap-3')}>
+          <button
+            type="button"
+            data-testid="bot-group-new-topic-button"
+            disabled={disabled}
+            onClick={() => openTopicComposer('body')}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--accent-cta-bg)] px-4 text-13 font-medium text-[var(--surface-on-card)] transition-colors hover:bg-[var(--accent-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:opacity-50"
+          >
+            <Plus size={15} strokeWidth={2.2} aria-hidden />
+            <span>{t('bots.groupChat.composer.newTopic')}</span>
+          </button>
+          {slowmodeHint ? (
+            <span data-testid="bot-group-slowmode-hint" className="min-w-0 truncate text-12 tabular-nums text-[var(--text-tertiary)]" aria-live="polite">
+              {slowmodeHint}
+            </span>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div data-bot-group-composer className={cn(BOT_GROUP_COMPOSER_DOCK, thread && 'px-4')}
+      onCompositionStartCapture={event => {
+        if (event.target === botGroupInputElement(textareaRef.current)) mention.composingRef.current = true;
+      }}
+      onCompositionEndCapture={event => {
+        if (event.target === botGroupInputElement(textareaRef.current)) mention.composingRef.current = false;
+      }}>
+      <div className={cn(BOT_GROUP_COMPOSER_COLUMN, thread && 'max-w-none')}>
+        {error ? <ErrorNotice role="alert" className="mb-2" message={error} onDismiss={() => setError('')} /> : null}
+        <FieldVoiceInputNotice
+          {...voice.noticeProps}
+          className="mb-2"
+        />
+        {attachmentState.rejections.length > 0 ? (
+          <div className="pointer-events-none absolute bottom-full left-0 right-0 z-page-float mb-2 flex flex-col items-center gap-1 px-3">
+            <AttachmentRejectionStrip
+              rejections={attachmentState.rejections}
+              onDismiss={attachmentState.dismissRejection}
+            />
+          </div>
+        ) : null}
+        {aboveCard}
+        {mention.list}
+        <div ref={setWinterField} className="relative w-full">
+          <ComposerPetSlot scope={thread ? null : groupId} field={winterField} activity={running ? 'running' : error ? 'failed' : 'idle'}>
+            {active => <WinterFieldCap field={winterField} mascot={!active && !thread} busy={running} />}
+          </ComposerPetSlot>
+          <ComposerCard className={cn(COMPOSER_CONTENT_CLASS, 'gap-2')}>
+          {dragOver ? (
+            <div
+              data-testid="bot-group-drop-hint"
+              className="pointer-events-none absolute inset-0 z-raised rounded-xl"
+              style={{
+                backgroundColor: 'var(--drop-overlay-bg)',
+                border: '2px dashed var(--drop-overlay-border)',
+              }}
+            />
+          ) : null}
+          {division ? (
+            <div className="flex">
+              <span
+                data-testid="bot-group-division-tag"
+                className="inline-flex h-6 select-none items-center gap-1 rounded-full bg-[var(--surface-chip)] pl-2 pr-0.5 text-12 font-medium text-[var(--text-primary)]"
+              >
+                <Users size={12} aria-hidden className="text-[var(--text-secondary)]" />
+                {t('bots.groupChat.composer.divisionTag')}
+                <Tip text={removeDivisionLabel}>
+                  <button
+                    type="button"
+                    aria-label={removeDivisionLabel}
+                    onClick={() => {
+                      onDraftEditing?.();
+                      setDivision(false);
+                      textareaRef.current?.focus();
+                    }}
+                    className="flex h-5 w-5 items-center justify-center rounded-full text-[var(--text-tertiary)] outline-none transition-colors hover:bg-[var(--button-primary-hover)] hover:text-[var(--text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                  >
+                    <X size={12} />
+                  </button>
+                </Tip>
+              </span>
+            </div>
+          ) : null}
+          {quote && onQuoteChange ? (
+            <BotGroupQuotePreview
+              display={quote.display}
+              onRemove={() => {
+                onDraftEditing?.();
+                onQuoteChange(null);
+                textareaRef.current?.focus();
+              }}
+            />
+          ) : null}
+          {topicMode && !thread ? (
+            <div className="flex items-center gap-2 border-b border-[var(--border-default)] pb-2">
+              <input
+                ref={topicTitleInputRef}
+                type="text"
+                data-testid="bot-group-topic-title-input"
+                value={topicTitle}
+                maxLength={BOT_GROUP_TOPIC_TITLE_MAX_CHARS}
+                disabled={disabled || sending}
+                placeholder={t('bots.groupChat.composer.topicTitlePlaceholder')}
+                aria-label={t('bots.groupChat.composer.topicTitleLabel')}
+                onKeyDown={event => {
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    textareaRef.current?.focus();
+                  }
+                }}
+                onChange={event => {
+                  const next = event.currentTarget.value;
+                  topicTitleRef.current = next;
+                  setTopicTitle(next);
+                  onDraftEditing?.();
+                }}
+                className="min-w-0 flex-1 bg-transparent text-15 font-medium text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)] outline-none"
+              />
+              <button
+                type="button"
+                data-testid="bot-group-topic-composer-close"
+                aria-label={t('bots.groupChat.composer.closeNewTopic')}
+                disabled={disabled || sending}
+                onClick={() => setTopicComposerOpen(false)}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--text-tertiary)] outline-none transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+              >
+                <X size={13} aria-hidden />
+              </button>
+            </div>
+          ) : null}
+          {attachmentCount > 0 ? (
+            <ThumbnailStrip
+              attachments={attachmentState.attachments}
+              onRemove={sending ? noop : (id) => { onDraftEditing?.(); attachmentState.removeFile(id); }}
+              onUpdate={sending ? noop : (id, update) => { onDraftEditing?.(); attachmentState.updateFile(id, update); }}
+            />
+          ) : null}
+          {richText ? <Suspense fallback={<Spinner size={16} data-bot-group-composer-loading={!disabled ? '' : undefined} />}><BotGroupTextEditor value={voice.displayText} initialPaste={initialPaste} inputRef={textareaRef}
+            disabled={disabled} readOnly={sending || voice.isBusy} foldRestoredValue={foldRestoredValue && voice.displayText === text}
+            label={thread ? t('bots.groupChat.server.replyPlaceholder') : t('bots.groupChat.composer.label')}
+            placeholder={placeholder} maxLength={thread ? BOT_GROUP_MESSAGE_MAX_CHARS : undefined}
+            onChange={(value, edit) => { mention.onChange(value, edit); groupMask?.participate(); }}
+            onKeyDown={handleInputKeyDown} onPaste={handlePaste}
+            onFocus={mention.textareaProps.onFocus} onBlur={mention.textareaProps.onBlur} onSelect={mention.textareaProps.onSelect}
+            ariaProps={{ 'aria-autocomplete': mention.textareaProps['aria-autocomplete'],
+              'aria-controls': mention.textareaProps['aria-controls'], 'aria-activedescendant': mention.textareaProps['aria-activedescendant'] }}
+          /></Suspense> : <textarea
+            ref={element => { textareaRef.current = element; }}
+            value={voice.displayText}
+            rows={1}
+            disabled={disabled}
+            aria-label={thread ? t('bots.groupChat.server.replyPlaceholder') : t('bots.groupChat.composer.label')}
+            maxLength={thread ? BOT_GROUP_MESSAGE_MAX_CHARS : undefined}
+            {...mention.textareaProps}
+            readOnly={sending || voice.isBusy}
+            placeholder={placeholder}
+            onChange={(event) => { mention.onChange(event.target.value); groupMask?.participate(); }}
+            onPaste={handlePaste}
+            onKeyDown={handleInputKeyDown}
+            className={BOT_GROUP_COMPOSER_INPUT}
+          />}
+          <div className={BOT_GROUP_COMPOSER_FOOTER}>
+            <div className={BOT_GROUP_COMPOSER_FOOTER_START}>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                disabled={disabled || sending}
+                className="hidden"
+                onChange={(event) => {
+                  const files = Array.from(event.currentTarget.files ?? []);
+                  event.currentTarget.value = '';
+                  addDraftAttachments(files);
+                }}
+              />
+              <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+                <DropdownMenuTrigger asChild>
+                  <Tip text={moreLabel}>
+                    <button
+                      type="button"
+                      aria-label={moreLabel}
+                      disabled={disabled || sending}
+                      className={cn(
+                        'flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] outline-none transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+                        menuOpen && 'bg-[var(--surface-chip)] text-[var(--text-primary)]',
+                      )}
+                    >
+                      <Plus size={16} />
+                    </button>
+                  </Tip>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  side="top"
+                  align="start"
+                  sideOffset={8}
+                  className="w-72"
+                  onCloseAutoFocus={(event) => {
+                    if (!focusInputOnMenuCloseRef.current) return;
+                    focusInputOnMenuCloseRef.current = false;
+                    event.preventDefault();
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  <DropdownMenuItem
+                    className={cn(MENU_ITEM_CLASS, 'gap-2.5')}
+                    onSelect={() => {
+                      focusInputOnMenuCloseRef.current = true;
+                      fileInputRef.current?.click();
+                    }}
+                  >
+                    <Paperclip size={16} aria-hidden className="shrink-0 text-[var(--text-secondary)]" />
+                    <span className="min-w-0 truncate">
+                      {t('extraDirs.addFiles')}
+                    </span>
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+              {footerStart?.(sending)}
+              {groupMask && !thread && conversationKind !== 'direct' && <GroupMaskIndicator groupId={groupId} onTakeOver={() => textareaRef.current?.focus()} />}
+              <span data-testid={slowmodeHint && hint === slowmodeHint ? 'bot-group-slowmode-hint' : undefined} className="min-w-0 truncate text-12 tabular-nums text-[var(--text-tertiary)]" aria-live="polite">
+                {hint}
+              </span>
+            </div>
+            <span className="inline-flex items-center gap-1 rounded-full" onMouseDown={keepBotGroupComposerInputFocus(textareaRef)}>
+              <VoiceInputButton
+                samplesRef={voice.samplesRef}
+                state={voice.state}
+                disabled={disabled || sending}
+                shortcutLabel={voice.shortcutLabel}
+                emptyComposer={!voice.displayText.trim()}
+                onStart={() => {
+                  textareaRef.current?.focus();
+                  return voice.start();
+                }}
+                onStop={() => {
+                  void voice.stop();
+                }}
+              />
+              <Tip text={actionLabel}>
+                <SendButton
+                  disabled={showStop ? stopping : sending || !canSend}
+                  isStreaming={showStop}
+                  ariaLabel={actionLabel}
+                  onClick={() => void (showStop ? stop() : send())}
+                />
+              </Tip>
+            </span>
+          </div>
+          </ComposerCard>
+        </div>
+      </div>
+    </div>
+  );
+}

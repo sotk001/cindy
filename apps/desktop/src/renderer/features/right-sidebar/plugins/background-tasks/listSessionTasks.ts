@@ -1,0 +1,343 @@
+import {
+  deriveAgentTaskStatus,
+  isAgentTaskToolName,
+
+  isClaudeSubagentToolName,
+  isSubagentResultError,
+
+  lookupSubagentRunStatus,
+  normalizeAgentTaskTerminalStatus,
+
+  subagentSpawnReceiptName,
+  subagentSpawnResultIndicatesRunning,
+  type SubagentRunStatusIndex,
+} from '@cindy/maker-shared/agent-task';
+
+import type { Message } from '@/lib/ccAgent.types';
+import type { AgentTaskStatus, AgentTaskUpdate } from '@/lib/makerChatStore';
+
+export interface SessionTaskItem {
+  key: string;
+  taskId?: string;
+  kind: 'workflow' | 'agent' | 'bash' | 'other';
+  title: string;
+  status: AgentTaskStatus;
+  provider: AgentTaskUpdate['provider'];
+  update?: AgentTaskUpdate;
+  toolCallClientId?: string;
+  toolUseId?: string;
+  resultPreview?: string;
+  orderIndex: number;
+}
+
+export interface SessionTaskLists {
+  running: SessionTaskItem[];
+  completed: SessionTaskItem[];
+}
+
+const TITLE_MAX = 96;
+
+const KNOWN_TASK_TYPE_KIND: Readonly<Record<string, SessionTaskItem['kind']>> = {
+  local_workflow: 'workflow',
+  local_agent: 'agent',
+  local_bash: 'bash',
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object';
+}
+
+function readInputString(input: unknown, keys: readonly string[]): string | undefined {
+  if (!isRecord(input)) return undefined;
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+function compactText(text: string | undefined, max: number): string | undefined {
+  if (!text) return undefined;
+  const oneLine = text.replace(/\s+/g, ' ').trim();
+  if (!oneLine) return undefined;
+  if (oneLine.length <= max) return oneLine;
+  return `${oneLine.slice(0, max - 1)}…`;
+}
+
+interface ToolCallShape {
+  toolName: string;
+  toolInput: unknown;
+  toolUseId: string | undefined;
+}
+
+function readToolCall(m: Message): ToolCallShape {
+  const c = isRecord(m.content) ? m.content : undefined;
+  const top = m as unknown as { toolName?: unknown; toolInput?: unknown };
+  const toolName =
+    typeof c?.toolName === 'string'
+      ? c.toolName
+      : typeof top.toolName === 'string'
+        ? top.toolName
+        : '';
+  const toolInput = c && 'input' in c ? c.input : top.toolInput;
+  const toolUseId =
+    (typeof m.toolUseId === 'string' && m.toolUseId.length > 0 ? m.toolUseId : undefined) ??
+    (typeof c?.toolUseId === 'string' && c.toolUseId.length > 0 ? c.toolUseId : undefined);
+  return { toolName, toolInput, toolUseId };
+}
+
+function deriveKind(toolName: string | undefined, update: AgentTaskUpdate | undefined): SessionTaskItem['kind'] {
+  const taskType = update?.taskType;
+  if (taskType) return KNOWN_TASK_TYPE_KIND[taskType] ?? 'other';
+  if (toolName === 'Workflow') return 'workflow';
+  if (toolName === 'Bash') return 'bash';
+  return 'agent';
+}
+
+function deriveTitle(
+  kind: SessionTaskItem['kind'],
+  update: AgentTaskUpdate | undefined,
+  toolInput: unknown,
+): string {
+  if (kind === 'workflow') {
+    return (
+      compactText(
+        update?.workflowName ??
+          update?.title ??
+          readInputString(toolInput, ['description', 'task', 'name']) ??
+          readInputString(toolInput, ['prompt']),
+        TITLE_MAX,
+      ) ?? ''
+    );
+  }
+  if (kind === 'bash') {
+    return (
+      compactText(
+        update?.title ??
+          readInputString(toolInput, ['description']) ??
+          readInputString(toolInput, ['command']),
+        TITLE_MAX,
+      ) ?? ''
+    );
+  }
+  return (
+    compactText(
+      update?.title ??
+        readInputString(toolInput, ['description', 'task', 'name']) ??
+        readInputString(toolInput, ['prompt']),
+      TITLE_MAX,
+    ) ?? ''
+  );
+}
+
+export function extractWorkflowTaskId(content: unknown): string | undefined {
+  let text: string;
+  if (typeof content === 'string') {
+    text = content;
+  } else if (isRecord(content) || Array.isArray(content)) {
+    try {
+      text = JSON.stringify(content);
+    } catch {
+      return undefined;
+    }
+  } else {
+    return undefined;
+  }
+  const match =
+    /"task_?id"\s*:\s*"([A-Za-z0-9_-]{4,64})"/i.exec(text) ??
+    /\bTask ID:\s*([A-Za-z0-9_-]{4,64})\b/.exec(text);
+  return match?.[1];
+}
+
+const RESULT_PREVIEW_MAX = 2000;
+
+function clipResultText(content: unknown): string | undefined {
+  let text: string;
+  if (typeof content === 'string') {
+    text = content;
+  } else if (isRecord(content) || Array.isArray(content)) {
+    try {
+      text = JSON.stringify(content, null, 1);
+    } catch {
+      return undefined;
+    }
+  } else {
+    return undefined;
+  }
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= RESULT_PREVIEW_MAX) return trimmed;
+  return `${trimmed.slice(0, RESULT_PREVIEW_MAX - 1)}…`;
+}
+
+function findUpdate(
+  taskUpdates: ReadonlyMap<string, AgentTaskUpdate> | undefined,
+  toolUseId: string | undefined,
+  clientId: string,
+): AgentTaskUpdate | undefined {
+  if (!taskUpdates) return undefined;
+  if (toolUseId) {
+    const byToolUseId = taskUpdates.get(toolUseId);
+    if (byToolUseId) return byToolUseId;
+  }
+  return taskUpdates.get(clientId);
+}
+
+function completedTimestamp(item: SessionTaskItem): number | undefined {
+  const iso = item.update?.updatedAt;
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function compareCompleted(a: SessionTaskItem, b: SessionTaskItem): number {
+  const ta = completedTimestamp(a);
+  const tb = completedTimestamp(b);
+  if (ta !== undefined && tb !== undefined) return tb - ta || b.orderIndex - a.orderIndex;
+  if (ta !== undefined) return -1;
+  if (tb !== undefined) return 1;
+  return b.orderIndex - a.orderIndex;
+}
+
+export function listSessionTasks(input: {
+  messages: readonly Message[];
+  taskUpdates: ReadonlyMap<string, AgentTaskUpdate> | undefined;
+  isSessionStreaming: boolean;
+  subagentRunStatuses?: SubagentRunStatusIndex;
+}): SessionTaskLists {
+  const { messages, taskUpdates, isSessionStreaming, subagentRunStatuses } = input;
+
+  const settledToolUseIds = new Set<string>();
+  const resultContentByToolUseId = new Map<string, unknown>();
+  for (const m of messages) {
+    if (m.role !== 'tool_result') continue;
+    if (typeof m.toolUseId === 'string' && m.toolUseId.length > 0) {
+      settledToolUseIds.add(m.toolUseId);
+      resultContentByToolUseId.set(m.toolUseId, m.content);
+    }
+  }
+
+  const items: SessionTaskItem[] = [];
+  const seenAliasKeys = new Set<string>();
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.role !== 'tool_use') continue;
+    const { toolName, toolInput, toolUseId } = readToolCall(msg);
+
+    const isTaskTool = isAgentTaskToolName(toolName);
+    const isWorkflowTool = toolName === 'Workflow';
+    const isBackgroundBash =
+      toolName === 'Bash' && isRecord(toolInput) && toolInput.run_in_background === true;
+    if (!isTaskTool && !isWorkflowTool && !isBackgroundBash) continue;
+
+    const update = findUpdate(taskUpdates, toolUseId, msg.clientId);
+
+    let settled = toolUseId !== undefined && settledToolUseIds.has(toolUseId);
+    let resultContent: unknown = settled && toolUseId
+      ? resultContentByToolUseId.get(toolUseId)
+      : undefined;
+    for (let j = i + 1; !settled && j < messages.length && messages[j].role === 'tool_result'; j++) {
+      const resultToolUseId = messages[j].toolUseId;
+      if (typeof resultToolUseId !== 'string' || resultToolUseId.length === 0) {
+        settled = true;
+        resultContent = messages[j].content;
+      }
+    }
+
+    const derivedTaskId =
+      isWorkflowTool && !update?.taskId ? extractWorkflowTaskId(resultContent) : undefined;
+
+    const aliasKeys = [toolUseId, update?.taskId, update?.parentToolUseId, derivedTaskId].filter(
+      (k): k is string => typeof k === 'string' && k.length > 0,
+    );
+    if (aliasKeys.some((k) => seenAliasKeys.has(k))) continue;
+    for (const k of aliasKeys) seenAliasKeys.add(k);
+
+    const kind = deriveKind(toolName, update);
+    const resultText = typeof resultContent === 'string' ? resultContent : undefined;
+    const persistedStatus = msg.agentMeta?.agentTaskStatus;
+    const resultIsError = isClaudeSubagentToolName(toolName) && isSubagentResultError(resultText);
+    const durableStatus = isWorkflowTool
+      ? undefined
+      : lookupSubagentRunStatus(subagentRunStatuses, toolUseId, update);
+    const status: AgentTaskStatus = isWorkflowTool || (isBackgroundBash && update?.taskType === 'local_bash')
+      ? update?.status ?? (settled ? 'completed' : isSessionStreaming ? 'running' : 'stopped')
+      : update
+        ? deriveAgentTaskStatus(update.status, resultText, {
+
+            persistedStatus,
+
+            durableStatus,
+
+            resultIsLaunchReceipt:
+              subagentSpawnReceiptName(toolName, toolInput, resultText) !== undefined
+              || subagentSpawnResultIndicatesRunning(toolName, resultText),
+            resultIsError,
+          })
+        : normalizeAgentTaskTerminalStatus(durableStatus)
+          ?? (settled
+            ? deriveAgentTaskStatus(resultIsError ? undefined : 'completed', resultText, {
+                persistedStatus,
+                resultIsError,
+              })
+            : (persistedStatus ?? (isSessionStreaming ? 'running' : 'stopped')));
+    const provider: SessionTaskItem['provider'] =
+      update?.provider ?? (toolName.startsWith('collab:') ? 'codex' : toolName === 'acp:subagent' ? 'acp' : 'claude-code');
+
+    const taskId = update?.taskId ?? derivedTaskId;
+    const resultPreview = kind === 'workflow' ? clipResultText(resultContent) : undefined;
+    items.push({
+      key: taskId ?? toolUseId ?? msg.clientId,
+      ...(taskId ? { taskId } : {}),
+      kind,
+      title: deriveTitle(kind, update, toolInput),
+      status,
+      provider,
+      ...(update ? { update } : {}),
+      toolCallClientId: msg.clientId,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(resultPreview !== undefined ? { resultPreview } : {}),
+      orderIndex: i,
+    });
+  }
+
+  if (taskUpdates) {
+    const seenTaskIds = new Set<string>();
+    let orphanOrder = messages.length;
+    for (const update of taskUpdates.values()) {
+      const durableStatus =
+        update.taskType === 'local_bash' || update.taskType === 'local_workflow'
+          ? undefined
+          : lookupSubagentRunStatus(subagentRunStatuses, undefined, update);
+      const status = deriveAgentTaskStatus(update.status, undefined, { durableStatus });
+      if (!isSessionStreaming && status !== 'running') continue;
+      const primaryKey = update.parentToolUseId ?? update.taskId;
+      if (
+        seenTaskIds.has(update.taskId) ||
+        seenAliasKeys.has(primaryKey) ||
+        seenAliasKeys.has(update.taskId)
+      ) {
+        continue;
+      }
+      seenTaskIds.add(update.taskId);
+      const kind = deriveKind(undefined, update);
+      items.push({
+        key: update.taskId,
+        taskId: update.taskId,
+        kind,
+        title: deriveTitle(kind, update, undefined),
+        status,
+        provider: update.provider,
+        update,
+        orderIndex: orphanOrder++,
+      });
+    }
+  }
+
+  const running = items
+    .filter((it) => it.status === 'running')
+    .sort((a, b) => a.orderIndex - b.orderIndex);
+  const completed = items.filter((it) => it.status !== 'running').sort(compareCompleted);
+  return { running, completed };
+}

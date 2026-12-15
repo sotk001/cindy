@@ -1,0 +1,37 @@
+export type MobileDebugScope =
+  | "auth"
+  | "network"
+  | "device-link"
+  | "recovery"
+  | "lifecycle"
+  | "performance"
+  | "scroll"
+  | "keyboard"
+  | "files"
+  | "voice"
+  | "new-session";
+export type MobileDebugLevel = "debug" | "info" | "warn" | "error";
+type Sink = (
+  level: MobileDebugLevel,
+  scope: MobileDebugScope,
+  args: unknown[],
+) => void;
+let sink: Sink | undefined;
+
+export function setMobileDebugSink(next: Sink | undefined): void {
+  sink = next;
+}
+export function mobileDebugEnabled(): boolean {
+  return sink !== undefined;
+}
+
+export function mobileDebugLog(
+  level: MobileDebugLevel,
+  scope: MobileDebugScope,
+  ...args: unknown[]
+): void {
+  try {
+    sink?.(level, scope, args);
+  } catch {
+  }
+}

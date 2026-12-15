@@ -1,0 +1,202 @@
+import type { InteractionButton, InteractionRequestPayload } from '@cindy/slack-hook-protocol';
+import type { InteractionDecision, InteractionRequest } from '@cindy/maker-core';
+import type { SharedPermission } from '../maker-ipc/sharedPermission';
+import { describePermissionAction } from '@cindy/maker-shared/interaction';
+import { permissionOutcomeText } from '../im/shared/permissionPresentation';
+import { autoReviewUnavailablePromptLine, permissionPromptDescription } from '../im/shared/autoReviewUnavailablePrompt';
+import { imText } from '../im/shared/imText';
+
+import {
+  composeInteractionModel,
+  isOneTimePermission,
+  truncateInline as truncate,
+  BTN_LABEL_MAX,
+  HOOK_PERMISSION_INPUT_SUMMARY_MAX,
+  MAX_PLAN_LEN,
+} from '../im/shared/interactionCardModel.js';
+
+const TITLE_MAX = 60;
+const TIMEOUT_REASON = 'hook_interaction_timeout';
+
+function summarizeInput(input: Record<string, unknown>): string {
+  try {
+    const json = JSON.stringify(input);
+    if (!json || json === '{}') return '';
+    return truncate(json, HOOK_PERMISSION_INPUT_SUMMARY_MAX);
+  } catch {
+    return '';
+  }
+}
+
+export const HOOK_INTERACTION_TIMEOUT_MS = 30 * 60_000;
+
+export interface ComposedInteractionCard {
+  card: Pick<InteractionRequestPayload, 'kind' | 'title' | 'body' | 'buttons'>;
+  decisions: Map<string, InteractionDecision>;
+  defaultDecision: InteractionDecision;
+  fallbackReason: string;
+}
+
+export function composeInteractionCard(req: InteractionRequest): ComposedInteractionCard | null {
+  const model = composeInteractionModel(req);
+  if (!model) return null;
+
+  if (model.kind === 'ask_user_question') {
+    const decisions = new Map<string, InteractionDecision>();
+    const buttons: InteractionButton[] = model.choices.map((choice) => {
+      const id = model.degraded ? 'ask:continue' : `ask:${choice.index}`;
+      decisions.set(id, choice.decision);
+      return { id, label: truncate(choice.label ?? '', BTN_LABEL_MAX), style: choice.style };
+    });
+    return {
+      card: {
+        kind: 'ask_user_question',
+        title: `❓ ${truncate(model.headerText, TITLE_MAX)}`,
+        body: model.questionBody,
+        buttons,
+      },
+      decisions,
+      defaultDecision: model.buildDefaultDecision(TIMEOUT_REASON),
+      fallbackReason: imText('imBot.text.hook.interaction.askTimeout'),
+    };
+  }
+
+  if (model.kind === 'plan_review') {
+    const [approve, reject] = model.choices;
+    return {
+      card: {
+        kind: 'plan_review',
+        title: imText('imBot.text.hook.interaction.planTitle'),
+        body: truncate(model.plan, MAX_PLAN_LEN),
+        buttons: [
+          { id: 'plan:approve', label: imText('imBot.text.hook.interaction.planApprove'), style: approve.style },
+          { id: 'plan:reject', label: imText('imBot.text.hook.interaction.planReject'), style: reject.style },
+        ],
+      },
+      decisions: new Map<string, InteractionDecision>([
+        ['plan:approve', approve.decision],
+        ['plan:reject', reject.decision],
+      ]),
+      defaultDecision: model.buildDefaultDecision(TIMEOUT_REASON),
+      fallbackReason: imText('imBot.text.hook.interaction.planTimeout'),
+    };
+  }
+
+  const [allowOnce, allowAlways, deny] = model.choices;
+  const action = describePermissionAction(model.toolName, model.input);
+  const inputSummary = action.kind === 'tool'
+    ? summarizeInput(model.input)
+    : truncate(action.preview, HOOK_PERMISSION_INPUT_SUMMARY_MAX);
+  const handoff = autoReviewUnavailablePromptLine(req) !== null
+    || (req.kind === 'permission' && isOneTimePermission(req))
+    || (req.kind === 'permission' && !!req.metadata?.mcpApp && (req.metadata.mcpApp as { scope?: string }).scope !== 'session');
+  const body = [
+    permissionPromptDescription(req) ?? '',
+    autoReviewUnavailablePromptLine(req) ?? '',
+    imText('imBot.text.hook.interaction.permissionTool', { tool: model.toolName }),
+    inputSummary ? `\`\`\`${inputSummary}\`\`\`` : '',
+  ]
+    .filter((s) => s.length > 0)
+    .join('\n');
+  return {
+    card: {
+      kind: 'permission',
+      title: imText('imBot.text.hook.interaction.permissionTitle', { title: truncate(model.displayTitle, TITLE_MAX) }),
+      body,
+      buttons: [
+        { id: 'perm:allow', label: imText('imBot.text.hook.interaction.allowOnce'), style: allowOnce.style },
+        ...(handoff ? [] : [{ id: 'perm:always', label: imText('imBot.text.hook.interaction.alwaysAllowForSession'), style: allowAlways.style }]),
+        { id: 'perm:deny', label: imText('imBot.text.hook.interaction.deny'), style: deny.style },
+      ],
+    },
+    decisions: new Map<string, InteractionDecision>([
+      ['perm:allow', allowOnce.decision],
+      ...(handoff ? [] : [['perm:always', allowAlways.decision] as [string, InteractionDecision]]),
+      ['perm:deny', deny.decision],
+    ]),
+    defaultDecision: model.buildDefaultDecision(TIMEOUT_REASON),
+    fallbackReason: imText('imBot.text.hook.interaction.permissionTimeout'),
+  };
+}
+
+interface PendingHookInteraction {
+  sharedPermission?: SharedPermission;
+  decisions: Map<string, InteractionDecision>;
+  defaultDecision: InteractionDecision;
+  fallbackReason: string;
+  resolve: (d: InteractionDecision) => void;
+  timer: NodeJS.Timeout;
+  onFallback: (reason: string) => void;
+}
+
+const pending = new Map<string, PendingHookInteraction>();
+
+export function registerHookInteraction(opts: {
+  interactionId: string;
+  composed: ComposedInteractionCard;
+  onFallback: (reason: string) => void;
+  timeoutMs?: number;
+  sharedPermission?: SharedPermission;
+}): Promise<InteractionDecision> {
+  const { interactionId, composed, onFallback } = opts;
+  return new Promise<InteractionDecision>((resolve) => {
+    const timer = setTimeout(() => {
+      const entry = pending.get(interactionId);
+      if (!entry) return;
+      if (entry.sharedPermission) {
+        entry.sharedPermission.decide(entry.defaultDecision);
+        return;
+      }
+      pending.delete(interactionId);
+      entry.onFallback(entry.fallbackReason);
+      entry.resolve(entry.defaultDecision);
+    }, opts.timeoutMs ?? HOOK_INTERACTION_TIMEOUT_MS);
+    timer.unref?.();
+    pending.set(interactionId, {
+      sharedPermission: opts.sharedPermission,
+      decisions: composed.decisions,
+      defaultDecision: composed.defaultDecision,
+      fallbackReason: composed.fallbackReason,
+      resolve,
+      timer,
+      onFallback,
+    });
+    if (opts.sharedPermission) {
+      void opts.sharedPermission.result.then((decision) => {
+        const entry = pending.get(interactionId);
+        if (entry?.sharedPermission !== opts.sharedPermission) return;
+        pending.delete(interactionId);
+        clearTimeout(timer);
+        const result = permissionOutcomeText(decision);
+        try { onFallback(`${composed.card.body ?? ''}\n\n${result}`); }
+        catch { }
+        finally { resolve(decision); }
+      });
+    }
+  });
+}
+
+export function resolveHookInteraction(interactionId: string, buttonId: string): boolean {
+  const entry = pending.get(interactionId);
+  if (!entry) return false;
+  const decision = entry.decisions.get(buttonId);
+  if (!decision) return false;
+  if (entry.sharedPermission) return entry.sharedPermission.decide(decision);
+  pending.delete(interactionId);
+  clearTimeout(entry.timer);
+  entry.resolve(decision);
+  return true;
+}
+
+export function cancelHookInteraction(interactionId: string, reason: string): boolean {
+  const entry = pending.get(interactionId);
+  if (!entry) return false;
+  if (entry.sharedPermission) {
+    return entry.sharedPermission.settle({ kind: 'permission', behavior: 'deny', reason: 'turn_terminal' });
+  }
+  pending.delete(interactionId);
+  clearTimeout(entry.timer);
+  entry.onFallback(reason);
+  entry.resolve(entry.defaultDecision);
+  return true;
+}

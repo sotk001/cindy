@@ -1,0 +1,623 @@
+import { useEffect, useState } from 'react';
+import {
+  canProbeModelCatalogTransport,
+  invokeModelCatalog,
+  isModelCatalogTargetDisconnected,
+  MODEL_CATALOG_TARGET_OFFLINE,
+  modelCatalogTransportErrorMessage,
+  probeModelCatalogTransportReady,
+  type ModelCatalogLinkShape,
+} from '@/lib/invokeModelCatalog';
+import { parseModelCatalogKey } from '../../shared/controlledModelCatalog';
+
+import { CONTROLLER_CAPABILITY_PROVIDER_LOGO_KINDS_V2, MetadataSnapshotExpiry, readProviderMetadataContinuity, isProviderAccessDeniedError,
+  type ProviderMetadataContinuity } from '@cindy/device-link';
+import {
+  clearRemoteDeviceProviderModelsAutoRefreshUnsupported,
+  resetRemoteDeviceProviderModelsAutoRefresh,
+} from '@/lib/remoteProviderModelAutoRefresh';
+import type { ProviderView } from '@cindy/model-providers';
+import { defaultEffortForCapabilities } from '@cindy/model-providers';
+import { isTransientRemoteError, isDeviceUnresponsiveRemoteError } from '@cindy/maker-shared/device-link-contract';
+import { getDataOwnerGeneration, isDataOwnerGenerationCurrent } from '@/contexts/dataOwnerGeneration';
+import { isTemporaryCatalogFailure } from '@/lib/temporaryCatalogFailure';
+
+import { createLogger } from '@/lib/logger';
+import { extractIpcError } from '@/utils/ipcError';
+
+const log = createLogger('useDeviceProviders');
+
+type DeviceLinkShape = ModelCatalogLinkShape;
+
+function getDeviceLink(): DeviceLinkShape | null {
+  const dl = (
+    window as unknown as {
+      electronAPI?: { deviceLink?: DeviceLinkShape };
+    }
+  ).electronAPI?.deviceLink;
+  return dl ?? null;
+}
+
+export interface DeviceProvidersPayload {
+  providers: ProviderView[];
+  providerContinuity?: ProviderMetadataContinuity;
+  modelVisibilityOverrides?: Record<string, boolean>;
+}
+
+const EMPTY_PAYLOAD: DeviceProvidersPayload = { providers: [] };
+const cache = new Map<string, DeviceProvidersPayload>();
+const displayCache = new Map<string, DeviceProvidersPayload>();
+const expiry = new MetadataSnapshotExpiry({ boundUnstampedRetention: true });
+const subscriptionFetchedAt = new Map<string, number>();
+const inflight = new Map<string, Promise<DeviceProvidersPayload>>();
+const deviceGen = new Map<string, number>();
+const EXPIRY_REREAD_MIN_INTERVAL_MS = 5_000;
+const expiryRereadAt = new Map<string, number>();
+export type DeviceProvidersEvent =
+  | { status: 'loading'; retainDisplaySnapshot?: boolean }
+  | { status: 'stale' }
+  | ({ status: 'ready' } & DeviceProvidersPayload)
+  | { status: 'error'; error: string; unsupported: boolean };
+const listeners = new Map<string, Set<(event: DeviceProvidersEvent) => void>>();
+const observers = new Map<string, Set<(event: DeviceProvidersEvent) => void>>();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isOptionalBoolean(value: unknown): boolean {
+  return value === undefined || typeof value === 'boolean';
+}
+
+function isProviderWireProtocol(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === 'anthropic-messages' ||
+    value === 'openai-responses' ||
+    value === 'openai-chat' ||
+    value === 'google-generative-ai'
+  );
+}
+
+function isProviderModel(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const efforts = value.efforts;
+  const defaultEffort = value.defaultEffort;
+  return (
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    typeof value.name === 'string' &&
+    typeof value.contextWindow === 'number' &&
+    Number.isFinite(value.contextWindow) &&
+    value.contextWindow > 0 &&
+    Array.isArray(efforts) &&
+    efforts.every((effort) => typeof effort === 'string') &&
+    (defaultEffort === undefined || defaultEffort === null ||
+      (typeof defaultEffort === 'string' && efforts.includes(defaultEffort))) &&
+    isOptionalBoolean(value.disabled) &&
+    isOptionalBoolean(value.supportsFastMode) &&
+    isOptionalBoolean(value.defaultEnabled)
+  );
+}
+
+function isProviderRoute(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isOptionalBoolean(value.disabled) &&
+    isProviderWireProtocol(value.wireProtocol)
+  );
+}
+
+function sanitizeProviderModels(
+  models: unknown,
+): Record<string, unknown[]> | null {
+  if (!isRecord(models)) return null;
+  const sanitized: Record<string, unknown[]> = {};
+  for (const [agent, entries] of Object.entries(models)) {
+    if (!Array.isArray(entries)) return null;
+    sanitized[agent] = entries.filter(isProviderModel).map((entry: Record<string, unknown>) =>
+      entry.defaultEffort === undefined
+        ? { ...entry, defaultEffort: defaultEffortForCapabilities(entry.efforts as string[]) }
+        : entry,
+    );
+  }
+  return sanitized;
+}
+
+function isProviderView(value: unknown): value is ProviderView {
+  if (!isRecord(value)) return false;
+  const routing = value.routing;
+  const models = sanitizeProviderModels(value.models);
+  if (!models) return false;
+  value.models = models;
+  return (
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    typeof value.name === 'string' &&
+    Array.isArray(value.agents) &&
+    value.agents.every((agent) => typeof agent === 'string') &&
+    (routing === undefined ||
+      (isRecord(routing) && Object.values(routing).every(isProviderRoute))) &&
+    typeof value.connected === 'boolean' &&
+    isOptionalBoolean(value.suspended)
+  );
+}
+
+export function parseDeviceProvidersPayload(value: unknown): DeviceProvidersPayload {
+  if (!isRecord(value)) {
+    throw new Error('Invalid provider list response');
+  }
+  if (!Array.isArray(value.providers)) {
+    throw new Error('Invalid provider list response');
+  }
+  const rawProviders = value.providers;
+  const providersIn = rawProviders.filter(isProviderView);
+  if (providersIn.length === 0 && rawProviders.length > 0) {
+    throw new Error('Invalid provider list response');
+  }
+  const overrides = value.modelVisibilityOverrides;
+  if (
+    overrides !== undefined &&
+    (!isRecord(overrides) ||
+      Object.values(overrides).some((visible) => typeof visible !== 'boolean'))
+  ) {
+    throw new Error('Invalid provider visibility response');
+  }
+  const providers = providersIn.map((provider) => {
+    const routing = { ...(provider.routing ?? {}) } as ProviderView['routing'];
+    for (const agent of provider.agents) {
+      if (routing[agent as keyof ProviderView['routing']] === undefined) {
+        Object.assign(routing, { [agent]: {} });
+      }
+    }
+    return { ...provider, routing };
+  });
+  return {
+    providers,
+    ...(readProviderMetadataContinuity(value) ? { providerContinuity: readProviderMetadataContinuity(value) } : {}),
+    ...(overrides !== undefined
+      ? { modelVisibilityOverrides: overrides as Record<string, boolean> }
+      : {}),
+  };
+}
+
+export function isDeviceProvidersUnsupportedError(error: unknown): boolean {
+  return extractIpcError(error)?.code === 'DEVICE_LINK_CHANNEL_NOT_ALLOWED';
+}
+
+function notifyDeviceProviders(deviceId: string, event: DeviceProvidersEvent): void {
+  for (const listener of listeners.get(deviceId) ?? []) listener(event);
+  for (const observer of observers.get(deviceId) ?? []) observer(event);
+}
+
+export function subscribeDeviceProviders(
+  deviceId: string,
+  listener: (event: DeviceProvidersEvent) => void,
+  options?: { observeOnly?: boolean },
+): () => void {
+  const subscriptions = options?.observeOnly ? observers : listeners;
+  const bucket = subscriptions.get(deviceId) ?? new Set<(event: DeviceProvidersEvent) => void>();
+  bucket.add(listener);
+  subscriptions.set(deviceId, bucket);
+  return () => {
+    bucket.delete(listener);
+    if (bucket.size === 0) subscriptions.delete(deviceId);
+  };
+}
+
+async function fetchDeviceProviders(deviceId: string): Promise<DeviceProvidersPayload> {
+  const cached = getCachedDeviceProviders(deviceId);
+  if (cached) return cached;
+  if (isModelCatalogTargetDisconnected(deviceId)) {
+    notifyDeviceProviders(deviceId, { status: 'error', error: MODEL_CATALOG_TARGET_OFFLINE, unsupported: false });
+    throw new Error(MODEL_CATALOG_TARGET_OFFLINE);
+  }
+  const ip = inflight.get(deviceId);
+  if (ip) return ip;
+
+  const startOwner = getDataOwnerGeneration();
+  const startGen = deviceGen.get(deviceId) ?? 0;
+  const isCurrent = (): boolean =>
+    isDataOwnerGenerationCurrent(startOwner) && (deviceGen.get(deviceId) ?? 0) === startGen;
+
+  const dl = getDeviceLink();
+  if (!dl) throw new Error('device-link IPC not available');
+  if (canProbeModelCatalogTransport(dl, deviceId)) {
+    const status = await probeModelCatalogTransportReady(dl, deviceId);
+    if (!isDataOwnerGenerationCurrent(startOwner)) {
+      throw new Error(modelCatalogTransportErrorMessage(status === 'ready' ? 'not-connected' : status));
+    }
+    const refreshedCache = getCachedDeviceProviders(deviceId);
+    if (refreshedCache) return refreshedCache;
+    const activeInflight = inflight.get(deviceId);
+    if (activeInflight) return activeInflight;
+    if (!isCurrent()) {
+      throw new Error(modelCatalogTransportErrorMessage(status === 'ready' ? 'not-connected' : status));
+    }
+    if (status !== 'ready') {
+      const message = modelCatalogTransportErrorMessage(status);
+      notifyDeviceProviders(deviceId, { status: 'error', error: message, unsupported: false });
+      throw new Error(message);
+    }
+  }
+  const request = async (): Promise<DeviceProvidersPayload> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await invokeModelCatalog(dl, deviceId, 'maker:provider:list', [
+          { capabilities: [CONTROLLER_CAPABILITY_PROVIDER_LOGO_KINDS_V2] },
+        ]) as DeviceProvidersPayload;
+      } catch (error) {
+        if (extractIpcError(error)?.code !== 'MODEL_VISIBILITY_NOT_READY' || attempt >= 2 || !isCurrent()) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+        if (!isCurrent()) throw error;
+      }
+    }
+  };
+  const requestedAt = { wall: Date.now(), mono: performance.now() };
+  const p = request()
+    .then((res) => {
+      const payload = parseDeviceProvidersPayload(res);
+      if (isCurrent()) {
+        if (!expiry.remember(deviceId, payload, requestedAt, () => {
+          const expiredGen = evictDeviceProviders(deviceId, { directOnly: true, deferNotify: true });
+          queueMicrotask(() => {
+            if (cache.has(deviceId) || (deviceGen.get(deviceId) ?? 0) !== expiredGen) return;
+            const now = performance.now();
+            const last = expiryRereadAt.get(deviceId);
+            if ((listeners.get(deviceId)?.size ?? 0) > 0
+              && !isModelCatalogTargetDisconnected(deviceId)
+              && (last === undefined || now - last >= EXPIRY_REREAD_MIN_INTERVAL_MS)) {
+              if (expiryRereadAt.size >= 256) expiryRereadAt.clear();
+              expiryRereadAt.set(deviceId, now);
+              void fetchDeviceProviders(deviceId).catch(() => undefined);
+              return;
+            }
+            notifyDeviceProviders(deviceId, { status: 'error',
+              error: '[MODEL_VISIBILITY_NOT_READY] Provider directory snapshot expired',
+              unsupported: false });
+          });
+        })) {
+          cache.delete(deviceId);
+          displayCache.delete(deviceId);
+          throw new Error('[MODEL_VISIBILITY_NOT_READY] Provider directory snapshot expired');
+        }
+        cache.set(deviceId, payload);
+        displayCache.set(deviceId, payload);
+        if (deviceId.startsWith('share:') && payload.providers.some(provider => !!provider.subscriptionFastPolicy))
+          subscriptionFetchedAt.set(deviceId, Date.now());
+        else subscriptionFetchedAt.delete(deviceId);
+        inflight.delete(deviceId);
+        notifyDeviceProviders(deviceId, { status: 'ready', ...payload });
+      }
+      return payload;
+    })
+    .catch((e) => {
+      if (isCurrent()) {
+        inflight.delete(deviceId);
+        const message = e instanceof Error ? e.message : String(e);
+        const nextUnsupported = isDeviceProvidersUnsupportedError(e);
+        if (isProviderAccessDeniedError(e) || nextUnsupported || !isTemporaryCatalogFailure(message)) {
+          cache.delete(deviceId);
+          displayCache.delete(deviceId);
+          if (isProviderAccessDeniedError(e)) expiry.forget(deviceId);
+        }
+        notifyDeviceProviders(deviceId, {
+          status: 'error',
+          error: message,
+          unsupported: nextUnsupported,
+        });
+      }
+      throw e;
+    });
+  inflight.set(deviceId, p);
+  return p;
+}
+
+export interface UseDeviceProvidersResult {
+  providers: ProviderView[];
+  modelVisibilityOverrides?: Record<string, boolean>;
+  loading: boolean;
+  error: string | null;
+  unsupported: boolean;
+}
+
+export function useDeviceProviders(deviceId?: string): UseDeviceProvidersResult {
+  const initialFresh = deviceId ? getCachedDeviceProviders(deviceId) : null;
+  const initialPayload = initialFresh ?? (
+    deviceId ? getCachedDeviceProviders(deviceId, { allowRetainedDisplay: true }) : null
+  );
+  const [ownerDeviceId, setOwnerDeviceId] = useState<string | null>(
+    initialPayload ? (deviceId ?? null) : null,
+  );
+  const [payload, setPayload] = useState<DeviceProvidersPayload>(initialPayload ?? EMPTY_PAYLOAD);
+  const [loading, setLoading] = useState(() => !!deviceId && !initialFresh);
+  const [error, setError] = useState<string | null>(null);
+  const [unsupported, setUnsupported] = useState(false);
+
+  useEffect(() => {
+    if (!deviceId) {
+      setOwnerDeviceId(null);
+      setPayload(EMPTY_PAYLOAD);
+      setLoading(false);
+      setError(null);
+      setUnsupported(false);
+      return;
+    }
+    let cancelled = false;
+    let retryOwner = getDataOwnerGeneration();
+    let retryGeneration: number | undefined;
+    const retryCurrent = () => !cancelled && isDataOwnerGenerationCurrent(retryOwner)
+      && retryGeneration !== undefined && retryGeneration === (deviceGen.get(deviceId) ?? 0);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && retryCurrent()) {
+        void fetchDeviceProviders(deviceId).catch(() => undefined);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    const unsubscribe = subscribeDeviceProviders(deviceId, (event) => {
+      if (cancelled) return;
+      if (event.status === 'stale') {
+        retryOwner = getDataOwnerGeneration();
+        retryGeneration = deviceGen.get(deviceId) ?? 0;
+        setOwnerDeviceId(deviceId);
+        setLoading(false);
+        setError(null);
+        setUnsupported(false);
+        return;
+      }
+      if (event.status === 'loading') {
+        retryGeneration = undefined;
+        if (!event.retainDisplaySnapshot) setPayload(EMPTY_PAYLOAD);
+        setOwnerDeviceId(deviceId);
+        setLoading(true);
+        setError(null);
+        setUnsupported(false);
+        return;
+      }
+      if (event.status === 'error') {
+        retryOwner = getDataOwnerGeneration();
+        const errorCode = extractIpcError(new Error(event.error))?.code;
+        const recoverable = !event.unsupported && (
+          isTransientRemoteError(event.error) || isDeviceUnresponsiveRemoteError(event.error)
+          || errorCode === 'MODEL_VISIBILITY_NOT_READY'
+        );
+        retryGeneration = recoverable ? (deviceGen.get(deviceId) ?? 0) : undefined;
+        setOwnerDeviceId(deviceId);
+        if (!recoverable || errorCode === 'MODEL_VISIBILITY_NOT_READY') {
+          setPayload(EMPTY_PAYLOAD);
+        }
+        setLoading(false);
+        setError(event.error);
+        setUnsupported(event.unsupported);
+        return;
+      }
+      retryGeneration = undefined;
+      setOwnerDeviceId(deviceId);
+      setPayload({
+        providers: event.providers,
+        ...(event.modelVisibilityOverrides !== undefined
+          ? { modelVisibilityOverrides: event.modelVisibilityOverrides }
+          : {}),
+      });
+      setError(null);
+      setUnsupported(false);
+      setLoading(false);
+    });
+    const cleanup = () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      unsubscribe();
+    };
+    const cached = getCachedDeviceProviders(deviceId);
+    if (cached) {
+      setOwnerDeviceId(deviceId);
+      setPayload(cached);
+      setError(null);
+      setUnsupported(false);
+      setLoading(false);
+      return cleanup;
+    }
+    const retained = getCachedDeviceProviders(deviceId, { allowRetainedDisplay: true });
+    setOwnerDeviceId(deviceId);
+    setPayload(retained ?? EMPTY_PAYLOAD);
+    setLoading(true);
+    setError(null);
+    setUnsupported(false);
+    const remoteGeneration = deviceGen.get(deviceId) ?? 0;
+    fetchDeviceProviders(deviceId)
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        if ((deviceGen.get(deviceId) ?? 0) !== remoteGeneration) return;
+        const message = e instanceof Error ? e.message : String(e);
+        const nextUnsupported = isDeviceProvidersUnsupportedError(e);
+        if (nextUnsupported || !isTemporaryCatalogFailure(message)) setPayload(EMPTY_PAYLOAD);
+        setError(message);
+        setUnsupported(nextUnsupported);
+      })
+      .finally(() => {
+        if (cancelled || (deviceGen.get(deviceId) ?? 0) !== remoteGeneration) return;
+        setLoading(false);
+      });
+    return cleanup;
+  }, [deviceId]);
+
+  const ownsSelectedDevice = ownerDeviceId === (deviceId ?? null);
+  const syncCached = !ownsSelectedDevice && deviceId ? getCachedDeviceProviders(deviceId) : null;
+  const syncRetained =
+    !ownsSelectedDevice && deviceId && !syncCached
+      ? getCachedDeviceProviders(deviceId, { allowRetainedDisplay: true })
+      : null;
+  const selectedError = ownsSelectedDevice ? error : null;
+  const selectedUnsupported = ownsSelectedDevice ? unsupported : false;
+  const selectedPayload = ownsSelectedDevice
+    ? !(selectedError && selectedUnsupported)
+      ? payload
+      : EMPTY_PAYLOAD
+    : syncCached ?? syncRetained ?? EMPTY_PAYLOAD;
+
+  return {
+    providers: selectedPayload.providers,
+    ...(selectedPayload.modelVisibilityOverrides !== undefined
+      ? { modelVisibilityOverrides: selectedPayload.modelVisibilityOverrides }
+      : {}),
+    loading: !!deviceId && (ownsSelectedDevice ? loading : !syncCached),
+    error: selectedError,
+    unsupported: selectedUnsupported,
+  };
+}
+
+export async function prefetchDeviceProviders(deviceId: string): Promise<DeviceProvidersPayload | null> {
+  try {
+    return await fetchDeviceProviders(deviceId);
+  } catch (err) {
+    log.debug('prefetchDeviceProviders failed (non-fatal)', {
+      deviceId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+export function evictControlledDeviceProviders(taskDeviceId: string, recovered?: ReadonlySet<string>): void {
+  for (const key of new Set([...cache.keys(), ...displayCache.keys(), ...inflight.keys(), ...listeners.keys()])) {
+    if (parseModelCatalogKey(key)?.taskDeviceId === taskDeviceId && !recovered?.has(key)) evictDeviceProviders(key);
+  }
+}
+
+export function getMountedControlledDeviceProviderTargets(taskDeviceId: string): string[] {
+  return [...listeners.keys()].filter(key => parseModelCatalogKey(key)?.taskDeviceId === taskDeviceId);
+}
+
+export function getCachedControlledDeviceProviderTargets(taskDeviceId: string): string[] {
+  return [...cache.keys()].filter(key => parseModelCatalogKey(key)?.taskDeviceId === taskDeviceId && expiry.valid(key));
+}
+
+export function getCachedDeviceProviders(
+  deviceId: string,
+  options?: { allowRetainedDisplay?: boolean },
+): DeviceProvidersPayload | null {
+  if (!expiry.valid(deviceId)) return null;
+  return cache.get(deviceId) ?? (options?.allowRetainedDisplay ? displayCache.get(deviceId) ?? null : null);
+}
+
+export function hasDeviceProvidersInterest(deviceId: string): boolean {
+  return getInterestedDeviceProviderTargets(deviceId).length > 0;
+}
+
+export function getInterestedDeviceProviderTargets(deviceId: string): string[] {
+  return [...new Set([...inflight.keys(), ...listeners.keys()])].filter(key => {
+    const route = parseModelCatalogKey(key);
+    return key === deviceId || route?.taskDeviceId === deviceId || route?.agentDeviceId === deviceId;
+  });
+}
+
+export function hasSubscriptionShareCatalog(deviceId: string): boolean {
+  return subscriptionFetchedAt.has(deviceId);
+}
+
+export function isSubscriptionShareCatalogStale(deviceId: string, now = Date.now()): boolean {
+  return hasSubscriptionShareCatalog(deviceId)
+    && now - (subscriptionFetchedAt.get(deviceId) ?? 0) >= 60_000;
+}
+
+export function isDeviceProvidersGenerationCurrent(deviceId: string, generation: number): boolean {
+  return getDeviceProvidersGeneration(deviceId) === generation;
+}
+
+export function getDeviceProvidersGeneration(deviceId: string): number {
+  return deviceGen.get(deviceId) ?? 0;
+}
+
+let allEvictGen = 0;
+const routedProviderGenerations = new Map<string, number>();
+type RoutedProviderInvalidationListener = (
+  deviceId: string | null,
+  options?: { retainDisplaySnapshot?: boolean },
+) => void;
+const routedProviderInvalidationListeners = new Set<RoutedProviderInvalidationListener>();
+
+export function getRoutedProviderGeneration(deviceId: string): number {
+  return allEvictGen + (routedProviderGenerations.get(deviceId) ?? 0);
+}
+
+export function subscribeRoutedProviderInvalidation(
+  listener: RoutedProviderInvalidationListener,
+): () => void {
+  routedProviderInvalidationListeners.add(listener);
+  return () => { routedProviderInvalidationListeners.delete(listener); };
+}
+
+function notifyRoutedProviderInvalidation(
+  deviceId: string | null,
+  options?: { retainDisplaySnapshot?: boolean },
+): void {
+  for (const listener of [...routedProviderInvalidationListeners]) listener(deviceId, options);
+}
+
+export function evictDeviceProviders(
+  deviceId: string,
+  options?: {
+    retainDisplaySnapshot?: boolean;
+    directOnly?: boolean;
+    deferNotify?: boolean;
+    keepIdle?: boolean;
+  },
+): number {
+  const routedInvalidated = !options?.directOnly && !parseModelCatalogKey(deviceId);
+  if (!options?.directOnly) {
+    if (!parseModelCatalogKey(deviceId)) {
+      routedProviderGenerations.set(deviceId, getRoutedProviderGeneration(deviceId) + 1);
+    }
+    for (const key of new Set([...cache.keys(), ...displayCache.keys(), ...inflight.keys(), ...listeners.keys()])) {
+      const route = parseModelCatalogKey(key);
+      if (route && (route.taskDeviceId === deviceId || route.agentDeviceId === deviceId)) {
+        evictDeviceProviders(key, options);
+      }
+    }
+  }
+  if (options?.retainDisplaySnapshot) expiry.retain(deviceId);
+  const hasDisplay = options?.keepIdle === true
+    && options?.retainDisplaySnapshot === true
+    && displayCache.has(deviceId)
+    && expiry.valid(deviceId);
+  cache.delete(deviceId);
+  if (!options?.retainDisplaySnapshot || options?.keepIdle) {
+    clearRemoteDeviceProviderModelsAutoRefreshUnsupported(deviceId);
+  }
+  if (!options?.retainDisplaySnapshot) {
+    displayCache.delete(deviceId);
+    expiry.forget(deviceId);
+    subscriptionFetchedAt.delete(deviceId);
+  }
+  inflight.delete(deviceId);
+  deviceGen.set(deviceId, (deviceGen.get(deviceId) ?? 0) + 1);
+  const event: DeviceProvidersEvent = options?.keepIdle
+    ? hasDisplay
+      ? { status: 'stale' }
+      : { status: 'error', error: MODEL_CATALOG_TARGET_OFFLINE, unsupported: false }
+    : {
+        status: 'loading',
+        ...(options?.retainDisplaySnapshot ? { retainDisplaySnapshot: true } : {}),
+      };
+  if (options?.deferNotify) {
+    queueMicrotask(() => {
+      if (!cache.has(deviceId)) notifyDeviceProviders(deviceId, event);
+    });
+  } else notifyDeviceProviders(deviceId, event);
+  if (routedInvalidated) notifyRoutedProviderInvalidation(deviceId, options?.keepIdle ? undefined : options);
+  return deviceGen.get(deviceId)!;
+}
+
+export function evictAllDeviceProviders(): void {
+  allEvictGen += 1;
+  resetRemoteDeviceProviderModelsAutoRefresh();
+  const devices = new Set([
+    ...cache.keys(),
+    ...displayCache.keys(),
+    ...inflight.keys(),
+    ...listeners.keys(),
+    ...deviceGen.keys(),
+  ]);
+  for (const deviceId of devices) evictDeviceProviders(deviceId);
+  notifyRoutedProviderInvalidation(null);
+}

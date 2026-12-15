@@ -1,0 +1,74 @@
+export interface AgentIslandSessionPatch {
+  status?: unknown;
+  title?: unknown;
+  workingDir?: unknown;
+  projectDir?: unknown;
+  workspaceKind?: unknown;
+  hiddenAt?: unknown;
+  notificationsMuted?: unknown;
+}
+
+export function notifyAgentIslandSessionPatch(
+  sessionId: string,
+  patch: AgentIslandSessionPatch,
+): void {
+  void import('../agent-island/service.js')
+    .then(({ getAgentIslandService }) => {
+      const service = getAgentIslandService();
+      if (!service) return;
+      if (patch.notificationsMuted !== undefined) {
+        service.handleNotificationMuteChanged();
+      }
+      const { status } = patch;
+      if (status === 'active' || status === 'archived' || status === 'deleted') {
+        service.handleSessionStatusChanged(sessionId, status);
+        if (status !== 'active') return;
+      }
+      if (patch.hiddenAt !== undefined && patch.hiddenAt !== null) {
+        service.handleSessionClosed(sessionId);
+        return;
+      }
+      const hasMetadataPatch =
+        Object.prototype.hasOwnProperty.call(patch, 'title') ||
+        Object.prototype.hasOwnProperty.call(patch, 'workingDir') ||
+        Object.prototype.hasOwnProperty.call(patch, 'projectDir') ||
+        Object.prototype.hasOwnProperty.call(patch, 'workspaceKind');
+      if (!hasMetadataPatch) return;
+      service.handleSessionMetadataPatch(sessionId, {
+        title: toNullableString(patch.title),
+        workingDir: toNullableString(patch.workingDir),
+        projectDir: toNullableString(patch.projectDir),
+        workspaceKind: toNullableString(patch.workspaceKind),
+      });
+    })
+    .catch(() => undefined);
+}
+
+function toNullableString(value: unknown): string | null | undefined {
+  if (value === null || typeof value === 'string') return value;
+  return undefined;
+}
+
+export interface AgentIslandCompanionChangeSink {
+  companionChanged: (botId: string) => void;
+  groupChanged: (groupId: string) => void;
+  inboxFactsChanged: (sessionId: string) => void;
+}
+
+let companionChangeSink: AgentIslandCompanionChangeSink | null = null;
+
+export function setAgentIslandCompanionChangeSink(sink: AgentIslandCompanionChangeSink | null): void {
+  companionChangeSink = sink;
+}
+
+export function notifyAgentIslandBotGroupChanged(groupId: string): void {
+  companionChangeSink?.groupChanged(groupId);
+}
+
+export function notifyAgentIslandInboxFactsChanged(sessionId: string): void {
+  companionChangeSink?.inboxFactsChanged(sessionId);
+}
+
+export function notifyAgentIslandCompanionChanged(botId: string): void {
+  companionChangeSink?.companionChanged(botId);
+}

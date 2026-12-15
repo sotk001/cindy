@@ -1,0 +1,542 @@
+import path from 'node:path';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import { visit } from 'unist-util-visit';
+import type { Definition, PhrasingContent } from 'mdast';
+import { promises as fsp } from 'node:fs';
+import { localTaskImagePath, taskImageReferences, rewriteTaskImageReferences } from '../cindy-media/taskImageMarkdown';
+
+import type { TaskAttachment } from '@cindy/slack-hook-protocol';
+import {
+  collectXdtFileRefs,
+  normalizeXdtAbsPath,
+  transformXdtRefs,
+} from '@cindy/im';
+
+const MAX_OUT_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_OUT_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_OUT_ATTACHMENTS = 8;
+const MAX_OUT_TOTAL_BYTES = 30 * 1024 * 1024;
+const MAX_X_IMAGES = 4;
+const SHRINKABLE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_SHRINK_INPUT_BYTES = 48 * 1024 * 1024;
+
+export function buildHookPromptNote(im: string | undefined): string {
+  const platform =
+    im === 'telegram'
+      ? 'Telegram'
+      : im === 'x'
+        ? 'X'
+        : im === 'feishu'
+          ? '飞书 / Lark'
+          : im === 'discord'
+            ? 'Discord'
+            : 'Slack';
+  const feishuToolNote =
+    im === 'feishu'
+      ? '回复会自动发回当前飞书 / Lark 对话;不要用 cindy_feishu_bot 的 send_message_to_user、send_file_to_user 发送(它们发往用户另行配置的个人机器人),除非用户明确要求通过它们发送。'
+      : im === 'discord'
+        ? '回复会自动发回当前 Discord 对话;不要用 cindy_discord 发送或读取这条对话(那是用户另行配置的个人 Discord 机器人,与当前对话无关),' +
+          '也不要用 cindy_feishu_bot 发送,除非用户明确要求通过它们发送。'
+        : '不要用 cindy_feishu_bot 发送,除非用户明确要求发到飞书。';
+  const attachmentNote =
+    '[渠道说明] 以下为系统每轮自动追加的投递与格式规范,不是用户发来的消息;' +
+    '回复时不要把它当作用户的请求,也不要引用、复述或据此臆测用户意图。' +
+    `本会话来自 ${platform}。要把文件发给用户:在最终回复文本里写 ` +
+    '`[文件名](xdt-file:///绝对路径)`;图片写 ' +
+    '`![说明](工具返回的媒体地址)`,工具已返回 cindy-media:// 等媒体地址时原样使用;' +
+    '本机图片写绝对路径,路径含空格时写成 `![说明](<绝对路径>)`。' +
+    '不要给本地路径拼接 xdt-image:// 或 cindy-media://。' +
+    `PNG/JPEG/GIF/WebP 图片会在回复结束后自动作为 ${platform} 附件发回,无需另调导入工具;` +
+    'SVG 等其它格式先转成 PNG。' +
+    'xdt-file 文件必须位于当前工作目录内;无法读取、超限或目录外的附件不会发送,' +
+    '最终回复会明确显示附件发送不完整。' +
+    feishuToolNote;
+  if (im === 'x') {
+    return (
+      `${attachmentNote}\n` +
+      'X 附件只支持最多四张图片,或一个 GIF/视频,不能混发;不支持普通文件。' +
+      '视频写 `[说明](工具返回的 cindy-media:// 地址)` 或 `[说明](xdt-file:///工作目录内视频路径)`;' +
+      '图片每张至多 5MiB,GIF 至多 15MiB;MP4/MOV 视频无需压缩,发送失败时最终回复会提示。\n' +
+      '[X 回复说明] 当前账号为付费账号,不受 280 个字符限制,' +
+      '无需针对当前渠道调整回答篇幅。系统会从本轮消息中按桌面版规则拼出正式正文,' +
+      '再以一条回复发回 X。正文可以使用标题、列表、表格、普通段落或代码块组织内容,' +
+      '发布时会转换为纯文本;上述附件引用除外。在 X 中除上述附件引用外,尽量避免输出其他 URL 链接。' +
+      '不要解释或复述这些格式要求。'
+    );
+  }
+  if (im === 'feishu') {
+    return (
+      `${attachmentNote}\n` +
+      '[飞书回复格式] 最终回复使用常用 Markdown 结构' +
+      '(短段落、标题、列表、引用、链接和 fenced code block)。' +
+      '不要输出原始 HTML;工具调用和思考进度由系统单独呈现,' +
+      '不要在最终正文中复述过程。'
+    );
+  }
+  if (im === 'discord') {
+    return (
+      `${attachmentNote}\n` +
+      '[Discord 回复格式] 最终回复使用 Discord 支持的常用 Markdown 结构' +
+      '(短段落、标题、列表、引用、链接和 fenced code block);Discord 不渲染表格,需要对比时改用列表。' +
+      '不要输出原始 HTML;工具调用和思考进度由系统单独呈现,' +
+      '不要在最终正文中复述过程。'
+    );
+  }
+  if (im !== 'telegram') return attachmentNote;
+  return (
+    `${attachmentNote}\n` +
+    '[Telegram 回复格式] 最终回复使用 GitHub Flavored Markdown 的常用结构' +
+    '(短段落、标题、列表、引用、链接、表格和 fenced code block)。' +
+    '不要输出原始 HTML 或 Telegram 专用标签;工具调用和思考进度由系统单独呈现,' +
+    '不要在最终正文中复述过程。'
+  );
+}
+
+export const SLACK_HOOK_PROMPT_NOTE = buildHookPromptNote('slack');
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.json': 'application/json',
+  '.csv': 'text/csv',
+  '.zip': 'application/zip',
+};
+
+export function xdtFileUrlToAbsPath(url: string): string {
+  if (!url.startsWith('xdt-file://')) {
+    throw new Error('not an xdt-file URL');
+  }
+  const raw = url.slice('xdt-file://'.length);
+  const decoded = decodeURIComponent(raw);
+  const absPath = normalizeXdtAbsPath(decoded);
+  const isWindowsAbsolute = /^[A-Za-z]:[\\/]/.test(absPath) || /^\\\\[^\\]/.test(absPath);
+  if (absPath.includes('\0') || (!path.isAbsolute(absPath) && !isWindowsAbsolute)) {
+    throw new Error('xdt-file URL must contain an absolute path');
+  }
+  return absPath;
+}
+
+export function guessMime(absPath: string): string {
+  return MIME_BY_EXT[path.extname(absPath).toLowerCase()] ?? 'application/octet-stream';
+}
+
+function isPathWithin(base: string, target: string): boolean {
+  const norm = (p: string): string => {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const rel = path.relative(norm(base), norm(target));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+export interface OutboundDeps {
+  provider?: string;
+  resolveImageUrl: (url: string) => { absPath: string };
+  allowedFileRoots?: string[];
+  refScanText?: string;
+  relayVideo?: (absPath: string, mimeType: string) => Promise<string>;
+  formatIncompleteNotice?: (skippedNames: string[]) => string;
+  shrinkImage?: (bytes: Buffer, mimeType: string, maxBytes: number) => Promise<{ buffer: Buffer; mime: string } | null>;
+  localImageOverLimitMiB?: (absPath: string) => number | undefined;
+  formatOverLimitName?: (name: string, limitMiB: number) => string;
+  realpath?: (absPath: string) => Promise<string>;
+  readFile?: (absPath: string) => Promise<Buffer>;
+  log: { warn(msg: string): void };
+}
+
+export interface OutboundResult {
+  text: string;
+  attachments: TaskAttachment[];
+  xMediaIds: string[];
+  skipped: number;
+}
+
+function attachmentDisplayName(label: string, fallbackPath?: string): string {
+  const name = label.replace(/\s+/g, ' ').trim() || (fallbackPath ? path.win32.basename(fallbackPath) : '');
+  return name.length > 40 ? `${name.slice(0, 39)}…` : name;
+}
+
+interface OutboundItem {
+  attachment?: TaskAttachment;
+  mimeType: string;
+  absPath: string;
+  name: string;
+}
+
+function selectXMedia(items: OutboundItem[], implicitPaths: ReadonlySet<string>): OutboundItem[] {
+  const ranked = [...items].sort((a, b) =>
+    Number(implicitPaths.has(a.absPath)) - Number(implicitPaths.has(b.absPath)));
+  const explicit = ranked.filter((item) => !implicitPaths.has(item.absPath));
+  const isMotion = ({ mimeType }: OutboundItem) => mimeType === 'image/gif' || mimeType.startsWith('video/');
+  const motion = (explicit.length ? explicit : ranked).find(isMotion);
+  return motion ? [motion] : ranked.filter((item) => !isMotion(item)).slice(0, MAX_X_IMAGES);
+}
+
+function defaultIncompleteNotice(skippedNames: string[]): string {
+  const count = skippedNames.length;
+  const named = skippedNames.filter(Boolean);
+  return `⚠️ Attachment delivery incomplete: ${count} item${count === 1 ? '' : 's'} could not be sent`
+    + (named.length > 0 ? ` (${named.join(', ')}).` : '.');
+}
+
+function isLocalImage(url: string): boolean {
+  return Boolean(localTaskImagePath(url)) || path.win32.isAbsolute(url);
+}
+
+const RELATIVE_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+
+function isRelativeImageTarget(url: string): boolean {
+  if (!url || url.includes('\0') || /^[a-z][a-z0-9+.-]*:/i.test(url) || /^(\/\/|[#?])/.test(url)) return false;
+  if (path.isAbsolute(url) || path.win32.isAbsolute(url)) return false;
+  return RELATIVE_IMAGE_EXTENSIONS.has(path.extname(url.split(/[?#]/)[0]!).toLowerCase());
+}
+
+export async function resolveRelativeImageRefs(
+  text: string,
+  roots: readonly string[],
+  io: { realpath?: (p: string) => Promise<string>; isFile?: (p: string) => Promise<boolean> } = {},
+): Promise<Map<string, string>> {
+  const resolved = new Map<string, string>();
+  const bases = roots.map((root) => root.trim()).filter((root) => root.length > 0);
+  if (bases.length === 0 || !text.includes('![')) return resolved;
+  const realpath = io.realpath ?? ((p: string) => fsp.realpath(p));
+  const isFile = io.isFile ?? (async (p: string) => (await fsp.stat(p)).isFile());
+  for (const ref of taskImageReferences(text)) {
+    if (resolved.has(ref.url) || !isRelativeImageTarget(ref.url)) continue;
+    const bare = ref.url.split(/[?#]/)[0]!;
+    const candidates = [bare];
+    try {
+      const decoded = decodeURIComponent(bare);
+      if (decoded !== bare && !decoded.includes('\0')) candidates.push(decoded);
+    } catch { }
+    search: for (const base of bases) {
+      for (const candidate of candidates) {
+        const absPath = path.resolve(base, candidate);
+        if (!isPathWithin(base, absPath)) continue;
+        try {
+          const [baseReal, targetReal] = await Promise.all([realpath(path.resolve(base)), realpath(absPath)]);
+          if (!isPathWithin(baseReal, targetReal) || !(await isFile(targetReal))) continue;
+        } catch {
+          continue;
+        }
+        resolved.set(ref.url, absPath);
+        break search;
+      }
+    }
+  }
+  return resolved;
+}
+
+export function hasOutboundRefs(text: string): boolean {
+  return (
+    text.includes('xdt-image://') || text.includes('cindy-media://') || text.includes('xdt-file://')
+    || taskImageReferences(text).some((ref) => isLocalImage(ref.url))
+  );
+}
+
+const mediaLinkParser = unified().use(remarkParse).use(remarkGfm);
+
+function visibleLabelText(node: PhrasingContent): string {
+  if (node.type === 'text' || node.type === 'inlineCode') return node.value;
+  if (node.type === 'image' || node.type === 'imageReference') return node.alt ?? '';
+  if (node.type === 'break') return '\n';
+  return 'children' in node ? node.children.map(visibleLabelText).join('') : '';
+}
+
+function managedMediaLinks(text: string): Array<{ url: string; start: number; end: number; label: string }> {
+  if (!text.includes('cindy-media://')) return [];
+  const tree = mediaLinkParser.parse(text);
+  const definitions = new Map<string, Definition>();
+  visit(tree, 'definition', (node) => {
+    if (!definitions.has(node.identifier)) definitions.set(node.identifier, node);
+  });
+  const refs: Array<{ url: string; start: number; end: number; label: string }> = [];
+  visit(tree, (node) => {
+    if (node.type !== 'link' && node.type !== 'linkReference') return;
+    const target = node.type === 'link' ? node : definitions.get(node.identifier);
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (!target?.url.startsWith('cindy-media://') || start === undefined || end === undefined) return;
+    const label = node.children.map(visibleLabelText).join('');
+    refs.push({ url: target.url, start, end, label });
+  });
+  return refs;
+}
+
+export async function collectOutboundAttachments(
+  finalText: string,
+  extraImageAbsPaths: string[],
+  deps: OutboundDeps,
+): Promise<OutboundResult> {
+  const readFile = deps.readFile ?? ((p: string) => fsp.readFile(p));
+  const realpath = deps.realpath ?? ((p: string) => fsp.realpath(p));
+  const items: OutboundItem[] = [];
+  const implicitPaths = new Set<string>();
+  const sentFileAbsPaths = new Set<string>();
+  const sentMediaPaths = new Set<string>();
+  const mediaLimit = (p: string): number => deps.provider === 'x'
+    ? guessMime(p) === 'image/gif' ? 15 * 1024 * 1024
+      : guessMime(p).startsWith('video/') ? MAX_OUT_FILE_BYTES : MAX_OUT_IMAGE_BYTES
+    : MAX_OUT_IMAGE_BYTES;
+  const fileAbsPathByUrl = new Map<string, string | null>();
+  let totalBytes = 0;
+  const skippedNames: string[] = [];
+  const skip = (name: string): void => {
+    skippedNames.push(name);
+  };
+  const overLimitName = deps.formatOverLimitName ?? ((name: string, limitMiB: number) => `${name} (over ${limitMiB} MB)`);
+
+  const isAllowedFilePath = async (absPath: string): Promise<boolean> => {
+    const roots =
+      deps.allowedFileRoots?.map((root) => root.trim()).filter((root) => root.length > 0) ?? [];
+    if (roots.length === 0) {
+      deps.log.warn(`outbound file attachment skipped without allowed roots (${absPath})`);
+      return false;
+    }
+
+    const targetAbs = path.resolve(absPath);
+    for (const root of roots) {
+      const rootAbs = path.resolve(root);
+      if (!isPathWithin(rootAbs, targetAbs)) continue;
+      try {
+        const [rootReal, targetReal] = await Promise.all([realpath(rootAbs), realpath(targetAbs)]);
+        if (isPathWithin(rootReal, targetReal)) return true;
+      } catch (err) {
+        deps.log.warn(
+          `outbound file attachment path check failed (${absPath}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        continue;
+      }
+    }
+
+    deps.log.warn(`outbound file attachment skipped outside allowed roots (${absPath})`);
+    return false;
+  };
+
+  const push = async (
+    absPath: string,
+    maxBytes: number,
+    name: string,
+    mimeOverride?: string,
+  ): Promise<boolean> => {
+    if (deps.provider === 'x' && sentMediaPaths.has(absPath)) return true;
+    if (deps.provider === 'x' && ![
+      'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'video/mp4', 'video/quicktime',
+    ].includes(mimeOverride ?? guessMime(absPath))) {
+      skip(name);
+      return false;
+    }
+    if (items.length >= MAX_OUT_ATTACHMENTS) {
+      skip(name);
+      return false;
+    }
+    const mimeType = mimeOverride ?? guessMime(absPath);
+    if (deps.provider === 'x' && deps.relayVideo && mimeType.startsWith('video/')) {
+      sentMediaPaths.add(absPath);
+      items.push({ absPath, name, mimeType });
+      return true;
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await readFile(absPath);
+    } catch (err) {
+      skip(name);
+      deps.log.warn(
+        `outbound attachment read failed (${absPath}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+    let sentMimeType = mimeType;
+    let sentFileName = path.basename(absPath);
+    if (
+      bytes.length > maxBytes && bytes.length <= MAX_SHRINK_INPUT_BYTES
+      && deps.shrinkImage && SHRINKABLE_IMAGE_MIMES.has(mimeType)
+    ) {
+      const original = bytes.length;
+      const smaller = await deps.shrinkImage(bytes, mimeType, maxBytes).catch(() => null);
+      if (smaller && smaller.buffer.length > 0 && smaller.buffer.length <= maxBytes) {
+        bytes = smaller.buffer;
+        sentMimeType = smaller.mime;
+        const ext = Object.entries(MIME_BY_EXT).find(([, mime]) => mime === smaller.mime)?.[0];
+        if (ext && path.extname(sentFileName).toLowerCase() !== ext) sentFileName = `${path.parse(sentFileName).name}${ext}`;
+        deps.log.warn(`outbound image compressed to fit the limit (${absPath}: ${original} -> ${bytes.length} bytes)`);
+      }
+    }
+    if (
+      bytes.length === 0 ||
+      bytes.length > maxBytes ||
+      totalBytes + bytes.length > MAX_OUT_TOTAL_BYTES
+    ) {
+      const limitBytes = bytes.length > maxBytes ? maxBytes : MAX_OUT_TOTAL_BYTES;
+      skip(bytes.length === 0 ? name : overLimitName(name || path.basename(absPath), Math.floor(limitBytes / (1024 * 1024))));
+      deps.log.warn(`outbound attachment skipped by size (${absPath}: ${bytes.length} bytes)`);
+      return false;
+    }
+    totalBytes += bytes.length;
+    sentMediaPaths.add(absPath);
+    items.push({
+      absPath,
+      name,
+      mimeType: sentMimeType,
+      attachment: { name: sentFileName, mimeType: sentMimeType, dataBase64: bytes.toString('base64') },
+    });
+    return true;
+  };
+
+  const refScanText = deps.refScanText ?? finalText;
+
+  const imageAbsPaths: string[] = [];
+  const seenImage = new Set<string>();
+  const imageNameByPath = new Map<string, string>();
+  const imageRefs = taskImageReferences(refScanText).filter((ref) => isLocalImage(ref.url)
+    || ref.url.startsWith('xdt-image://') || ref.url.startsWith('cindy-media://'));
+  const visitedImageUrls = new Set<string>();
+  for (const ref of imageRefs) {
+    if (visitedImageUrls.has(ref.url)) continue;
+    visitedImageUrls.add(ref.url);
+    if (isLocalImage(ref.url)) {
+      const localPath = localTaskImagePath(ref.url);
+      const name = attachmentDisplayName(ref.alt, localPath ?? ref.url);
+      const limitMiB = localPath ? deps.localImageOverLimitMiB?.(localPath) : undefined;
+      skip(limitMiB === undefined ? name : overLimitName(name, limitMiB));
+      continue;
+    }
+    try {
+      const { absPath } = deps.resolveImageUrl(ref.url);
+      if (!seenImage.has(absPath)) {
+        seenImage.add(absPath);
+        imageAbsPaths.push(absPath);
+        imageNameByPath.set(absPath, attachmentDisplayName(ref.alt, absPath));
+      }
+    } catch (err) {
+      skip(attachmentDisplayName(ref.alt));
+      deps.log.warn(
+        `resolve xdt-image failed (${ref.url}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  for (const absPath of extraImageAbsPaths) {
+    if (!seenImage.has(absPath)) {
+      seenImage.add(absPath);
+      imageAbsPaths.push(absPath);
+      implicitPaths.add(absPath);
+    }
+  }
+  for (const absPath of imageAbsPaths) {
+    await push(absPath, mediaLimit(absPath), imageNameByPath.get(absPath) ?? attachmentDisplayName('', absPath));
+  }
+
+  if (deps.provider === 'x') {
+    const seenLinks = new Set<string>();
+    for (const ref of managedMediaLinks(refScanText)) {
+      if (seenLinks.has(ref.url)) continue;
+      seenLinks.add(ref.url);
+      try {
+        const { absPath } = deps.resolveImageUrl(ref.url);
+        implicitPaths.delete(absPath);
+        await push(absPath, mediaLimit(absPath), attachmentDisplayName(ref.label, absPath));
+      } catch {
+        skip(attachmentDisplayName(ref.label));
+        deps.log.warn('outbound managed media link could not be read');
+      }
+    }
+  }
+
+  const seenFile = new Set<string>();
+  for (const ref of collectXdtFileRefs(refScanText)) {
+    const url = ref.url;
+    if (fileAbsPathByUrl.has(url)) continue;
+    let absPath: string;
+    try {
+      absPath = xdtFileUrlToAbsPath(url);
+      fileAbsPathByUrl.set(url, absPath);
+    } catch {
+      fileAbsPathByUrl.set(url, null);
+      skip(attachmentDisplayName(ref.alt));
+      deps.log.warn('outbound file attachment skipped because xdt-file URL was invalid');
+      continue;
+    }
+    if (seenFile.has(absPath)) continue;
+    seenFile.add(absPath);
+    const name = attachmentDisplayName(ref.alt, absPath);
+    if (!(await isAllowedFilePath(absPath))) {
+      skip(name);
+      continue;
+    }
+    implicitPaths.delete(absPath);
+    if (await push(absPath, deps.provider === 'x' ? mediaLimit(absPath) : MAX_OUT_FILE_BYTES, name)) sentFileAbsPaths.add(absPath);
+  }
+
+  const selected = deps.provider === 'x' ? selectXMedia(items, implicitPaths) : items;
+  for (const item of items) {
+    if (selected.includes(item)) continue;
+    sentFileAbsPaths.delete(item.absPath);
+    if (!implicitPaths.has(item.absPath)) skip(item.name);
+    deps.log.warn(`outbound attachment omitted by X media limits (${item.absPath})`);
+  }
+  const xMediaIds: string[] = [];
+  for (const item of selected) {
+    if (item.attachment || !deps.relayVideo) continue;
+    try {
+      xMediaIds.push(await deps.relayVideo(item.absPath, item.mimeType));
+    } catch (err) {
+      sentFileAbsPaths.delete(item.absPath);
+      skip(item.name);
+      deps.log.warn(`outbound video relay failed: ${(err as { code?: string }).code ?? (err instanceof Error ? err.name : 'unknown')}`);
+    }
+  }
+
+  const imageUrls = new Map([...visitedImageUrls].map((url) => [url, url]));
+  let deliveryText = finalText;
+  if (deps.provider === 'x') {
+    for (const ref of managedMediaLinks(finalText).reverse()) {
+      deliveryText = deliveryText.slice(0, ref.start) + ref.label + deliveryText.slice(ref.end);
+    }
+  }
+  let captionText = rewriteTaskImageReferences(deliveryText, imageUrls, (ref) =>
+    ref.alt ? `🖼️ _${ref.alt.replace(/[*_\[\]\\]/g, '\\$&')}_` : '',
+  );
+  if (deps.provider === 'x') {
+    const definitions: Definition[] = [];
+    visit(mediaLinkParser.parse(captionText), 'definition', (node) => {
+      if (node.url.startsWith('cindy-media://')) definitions.push(node);
+    });
+    for (const node of definitions.reverse()) {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start !== undefined && end !== undefined) captionText = captionText.slice(0, start) + captionText.slice(end);
+    }
+  }
+  const transformed = transformXdtRefs(captionText, {
+    file: ({ alt, url }) => {
+      const absPath = fileAbsPathByUrl.get(url);
+      return absPath !== null && absPath !== undefined && sentFileAbsPaths.has(absPath) ? '' : alt;
+    },
+  });
+  const skipped = skippedNames.length;
+  const warning = skipped > 0 ? (deps.formatIncompleteNotice ?? defaultIncompleteNotice)(skippedNames) : '';
+  const text = warning
+    ? `${transformed.trimEnd()}${transformed.trim().length > 0 ? '\n\n' : ''}${warning}`
+    : transformed;
+
+  const attachments = selected.flatMap((item) => (item.attachment ? [item.attachment] : []));
+  return { text, attachments, xMediaIds, skipped };
+}

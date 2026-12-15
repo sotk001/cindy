@@ -1,0 +1,214 @@
+import fs from 'node:fs';
+import { EventEmitter } from 'node:events';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createGhostProductionCallbacks } from './ghostProductionCallbacksFixture.js';
+import { GhostManager } from '../GhostManager.js';
+import { GhostMutationCoordinator } from '../ghostMutationCoordinator.js';
+import { LibraryBindingStore, assertLibraryMetaOwner } from '../libraryBinding.js';
+import { migrateGhostLibrary } from '../libraryMigrate.js';
+import { requireCurrentPluginInteraction } from '../pluginInteractionCommandsCore.js';
+import { captureLibraryRelocationReceipt, finishLibraryRelocation } from '../pluginLibraryCommandsCore.js';
+import { ghostInstallApprovalToken, type InstalledGhost } from '../../../shared/ghost.js';
+import { deliveryNamespaceFields, installedGhostMutationTargetToken, resolvePluginLibraryStorageKey } from '../../../shared/pluginIdentity.js';
+
+const load = createGhostProductionCallbacks<{
+  relocateGhostLibraryTo: (id: string, candidate: string) => Promise<{ ok: boolean }>;
+  relocate: (event: { sender: { isDestroyed(): boolean } }, id: string, candidate: string) => Promise<{ ok: boolean }>;
+  bind: (event: unknown, id: string, candidate: string) => Promise<{ ok: boolean }>;
+  unbind: (event: unknown, id: string) => Promise<{ ok: boolean }>;
+  revert: (event: unknown, id: string) => Promise<{ ok: boolean }>;
+}>({ functions: ['beginGhostMutation', 'ghostInstallMutationTargetFor', 'ghostLibraryDeleteTargetFor',
+  'libraryStorageKeyFor', 'withGhostLibraryMutation', 'relocateGhostLibraryToLocked', 'relocateGhostLibraryTo'],
+  callbacks: { relocate: ['ipcMain.handle', 'ghosts:library-relocate'],
+    bind: ['ipcMain.handle', 'ghosts:library-bind'], unbind: ['ipcMain.handle', 'ghosts:library-unbind'],
+    revert: ['ipcMain.handle', 'ghosts:library-revert-default'] } });
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((finish) => { resolve = finish; });
+  return { promise, resolve };
+}
+const directories: string[] = [];
+afterEach(() => { for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }); });
+
+function harness() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-library-mutation-'));
+  directories.push(directory);
+  const userPath = (...parts: string[]) => path.join(directory, ...parts);
+  const authority = { hold: false, lifetime: 1 };
+  const sender = Object.assign(new EventEmitter(), { isDestroyed: () => false });
+  const manager = new GhostManager({ getRootDir: () => userPath('ghosts'), getOwnerContextKey: () => 'owner' });
+  const binding = new LibraryBindingStore({ getFile: () => userPath('libraries-binding.json'),
+    assertCurrent: requireCurrentPluginInteraction, getManagedRoots: () => [], getDefaultRoot: (id) => userPath('libraries', id) });
+  const ghost: InstalledGhost = { manifest: { schemaVersion: 3, id: 'helper', name: 'Helper', version: '1', kind: 'chip',
+    entry: 'main.js', library: true }, namespace: 'acme', dir: userPath('ghosts', 'helper'),
+    enabled: true, approval: { state: 'approved', revision: 'original' } };
+  vi.spyOn(manager, 'readInstalledInstanceTarget').mockImplementation(() => {
+    const approval = ghost.approval;
+    return approval.state === 'approved' ? { ...ghost, approval, instanceKey: 'helper', namespaceState: 'confirmed' } : null;
+  });
+  const root = userPath('libraries', 'helper');
+  fs.mkdirSync(path.join(root, '.cindy-library'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.cindy-library', 'meta.json'), JSON.stringify({ version: 1, ghostId: 'helper', createdAt: 1 }));
+  fs.writeFileSync(path.join(root, 'data.sqlite'), 'original data');
+  const candidate = userPath('chosen');
+  fs.mkdirSync(candidate);
+  const copied = deferred(), resume = deferred();
+  const slot = { setRelocating: vi.fn(), disposeGhost: vi.fn(async () => {}) };
+  const refreshGrant = vi.fn(async () => requireCurrentPluginInteraction());
+  const api = load({ fs, path, getGhostManager: () => manager, findGhostForInstanceId: () => ghost,
+    ghostInstallApprovalToken, deliveryNamespaceFields, installedGhostMutationTargetToken, resolvePluginLibraryStorageKey,
+    getActiveAppSession: () => ({ mode: 'cloud', dataOwnerId: 'owner', generation: 1 }),
+    activeOwnerScopeKey: () => 'owner', isAppSessionBoundaryPending: () => authority.hold,
+    captureGhostMutationOwner: () => { if (authority.hold) throw new Error('PRECONDITION_FAILED'); },
+    getDataOwnerLifetime: () => authority.lifetime, isGhostAvailableForActiveSession: () => true,
+    ghostMutationCoordinator: new GhostMutationCoordinator(),
+    getGhostLibrarySlot: () => slot, assertTrustedAppRendererEvent: () => {}, isGhostInstanceId: () => true,
+    getGhostLibraryBindingStore: () => binding, ownerScopedUserDataPath: userPath,
+    assertLibraryMetaOwner, migrateGhostLibrary, captureLibraryRelocationReceipt, finishLibraryRelocation,
+    app: { getPath: () => userPath('managed') },
+    statfsFreeBytes: async () => 1e12, refreshMivoLibraryExtraDirGrant: refreshGrant,
+    createBetterSqliteDatabase: (file: string) => ({ backup: async (to: string) => {
+      await fs.promises.copyFile(file, to); copied.resolve(); await resume.promise;
+    }, prepare: () => ({ get: () => ({ quick_check: 'ok' }) }), close: () => {} }),
+    throwIpcError: (code: string) => { throw new Error(code); }, log: { warn: vi.fn(), info: vi.fn() },
+  });
+  return { ...api, ghost, manager, binding, candidate, userPath, copied, resume, slot, authority, refreshGrant, sender };
+}
+
+describe('Host Library mutation isolation', () => {
+  it('holds the existing mutation lane until copying and binding commit finish', async () => {
+    const fixture = harness();
+    const relocating = fixture.relocateGhostLibraryTo('helper', fixture.candidate);
+    await fixture.copied.promise;
+    let archived = false;
+    const archive = fixture.manager.runExclusiveMutation(async () => {
+      archived = true;
+      await fixture.binding.relocateBinding('helper', '_ns__archive__helper');
+      fixture.ghost.approval = { state: 'approved', revision: 'replacement' };
+    });
+    await Promise.resolve();
+    const archiveWaited = !archived;
+    fixture.resume.resolve();
+    await expect(relocating).resolves.toMatchObject({ ok: true });
+    await archive;
+    expect(archiveWaited).toBe(true);
+    expect(await fixture.binding.getBinding('helper')).toBeNull();
+    const retained = await fixture.binding.getBinding('_ns__archive__helper');
+    expect(retained).not.toBeNull();
+    expect(fs.readFileSync(path.join(retained!.root, '_ns__archive__helper', 'data.sqlite'), 'utf8')).toBe('original data');
+  });
+
+  it('rejects a settings operation queued for an installation that was replaced', async () => {
+    const fixture = harness(), entered = deferred(), release = deferred();
+    const replacement = fixture.manager.runExclusiveMutation(async () => {
+      entered.resolve(); await release.promise;
+      fixture.ghost.approval = { state: 'approved', revision: 'replacement' };
+    });
+    await entered.promise;
+    const relocating = fixture.relocateGhostLibraryTo('helper', fixture.candidate);
+    const rejected = expect(relocating).rejects.toThrow('PRECONDITION_FAILED');
+    fixture.resume.resolve();
+    release.resolve();
+    await replacement;
+    await rejected;
+    expect(await fixture.binding.getBinding('helper')).toBeNull();
+    expect(fs.existsSync(path.join(fixture.candidate, 'helper'))).toBe(false);
+  });
+
+  it.each(['copy', 'binding-only'] as const)('acknowledges a committed %s relocation across a hold without granting new access', async (kind) => {
+    const fixture = harness();
+    const root = fixture.userPath('libraries', 'helper');
+    if (kind === 'binding-only') fs.renameSync(root, fixture.userPath('saved-source'));
+    const set = fixture.binding.setBinding.bind(fixture.binding);
+    vi.spyOn(fixture.binding, 'setBinding').mockImplementation(async (...args) => {
+      const result = await set(...args);
+      expect(result.ok).toBe(true);
+      fixture.authority.hold = true;
+      return result;
+    });
+    fixture.resume.resolve();
+    await expect(fixture.relocate({ sender: fixture.sender }, 'helper', fixture.candidate)).resolves.toEqual({ ok: true });
+    expect(await fixture.binding.getBinding('helper')).toMatchObject({ root: fixture.candidate });
+    expect(fixture.slot.disposeGhost).toHaveBeenCalledTimes(2);
+    expect(fixture.slot.setRelocating).toHaveBeenLastCalledWith('helper', false);
+    expect(fixture.refreshGrant).not.toHaveBeenCalled();
+    if (kind === 'copy') {
+      expect(fs.readFileSync(path.join(root, 'data.sqlite'), 'utf8')).toBe('original data');
+      expect(fs.readFileSync(path.join(fixture.candidate, 'helper', 'data.sqlite'), 'utf8')).toBe('original data');
+    }
+  });
+
+  it('does not switch bindings when a hold starts before the commit', async () => {
+    const fixture = harness();
+    const relocation = fixture.relocate({ sender: fixture.sender }, 'helper', fixture.candidate);
+    const rejected = expect(relocation).rejects.toThrow('PRECONDITION_FAILED');
+    await fixture.copied.promise;
+    fixture.authority.hold = true;
+    fixture.resume.resolve();
+    await rejected;
+    expect(await fixture.binding.getBinding('helper')).toBeNull();
+    expect(fs.readFileSync(fixture.userPath('libraries', 'helper', 'data.sqlite'), 'utf8')).toBe('original data');
+    expect(fixture.refreshGrant).not.toHaveBeenCalled();
+  });
+
+  it('refreshes grants after a relocation that remains current', async () => {
+    const fixture = harness();
+    fixture.resume.resolve();
+    await expect(fixture.relocate({ sender: fixture.sender }, 'helper', fixture.candidate)).resolves.toEqual({ ok: true });
+    expect(fixture.refreshGrant).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['lifetime', 'document', 'approval'] as const)('rejects delivery of a committed relocation after %s changes', async (boundary) => {
+    const fixture = harness();
+    const set = fixture.binding.setBinding.bind(fixture.binding);
+    vi.spyOn(fixture.binding, 'setBinding').mockImplementation(async (...args) => {
+      const result = await set(...args);
+      expect(result.ok).toBe(true);
+      fixture.authority.hold = true;
+      if (boundary === 'approval') fixture.ghost.approval = { state: 'approved', revision: 'replacement' };
+      else if (boundary === 'document') fixture.sender.emit('render-process-gone');
+      else fixture.authority.lifetime++;
+      return result;
+    });
+    fixture.resume.resolve();
+    await expect(fixture.relocate({ sender: fixture.sender }, 'helper', fixture.candidate)).rejects.toThrow('PERMISSION_DENIED');
+    expect(await fixture.binding.getBinding('helper')).toMatchObject({ root: fixture.candidate });
+    expect(fixture.slot.disposeGhost).toHaveBeenCalledTimes(2);
+    expect(fixture.refreshGrant).not.toHaveBeenCalled();
+  });
+
+  it.each(['bind', 'unbind', 'revert'] as const)('rejects stale queued %s before touching the Library', async (operation) => {
+    const fixture = harness(), entered = deferred(), release = deferred();
+    const replacement = fixture.manager.runExclusiveMutation(async () => {
+      entered.resolve(); await release.promise;
+      fixture.ghost.approval = { state: 'approved', revision: 'replacement' };
+    });
+    await entered.promise;
+    const updating = fixture[operation](undefined, 'helper', fixture.candidate);
+    const rejected = expect(updating).rejects.toThrow('PRECONDITION_FAILED');
+    release.resolve();
+    await replacement;
+    await rejected;
+    expect(fixture.slot.disposeGhost).not.toHaveBeenCalled();
+    expect(await fixture.binding.getBinding('helper')).toBeNull();
+  });
+
+  it('binds, unbinds and reverts through the shared lane without nesting it', async () => {
+    const fixture = harness();
+    await expect(fixture.bind(undefined, 'helper', fixture.candidate)).resolves.toMatchObject({ ok: true });
+    expect(await fixture.binding.getBinding('helper')).not.toBeNull();
+    await expect(fixture.unbind(undefined, 'helper')).resolves.toMatchObject({ ok: true });
+    expect(await fixture.binding.getBinding('helper')).toBeNull();
+    fixture.resume.resolve();
+    await expect(fixture.relocateGhostLibraryTo('helper', fixture.candidate)).resolves.toMatchObject({ ok: true });
+    const metadata = path.join(fixture.candidate, 'helper', '.cindy-library');
+    fs.mkdirSync(metadata, { recursive: true });
+    fs.writeFileSync(path.join(metadata, 'meta.json'), JSON.stringify({ version: 1, ghostId: 'helper', createdAt: 1 }));
+    await expect(fixture.revert(undefined, 'helper')).resolves.toEqual({ ok: true });
+    expect(await fixture.binding.getBinding('helper')).toBeNull();
+    expect(fs.readFileSync(fixture.userPath('libraries', 'helper', 'data.sqlite'), 'utf8')).toBe('original data');
+  });
+});

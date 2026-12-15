@@ -1,0 +1,164 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AppState } from 'react-native';
+import { useAuth } from '@/auth/AuthContext';
+import {
+  getMobileAuthOwner,
+  isMobileAuthOwnerCurrent,
+} from '@/auth/authOwnerGeneration';
+import { subscribeRemoteProjectAliasesChanged } from '@/device-link/DeviceLinkContext';
+import { useDeviceLinkTargetsAvailability } from '@/device-link/deviceLinkStateStore';
+import { useDeviceLinkActions } from '@/device-link/useDeviceLinkActions';
+import { startFocusedTopicSubscription } from '@/device-link/focusedTopicSubscription';
+import { useUnresponsiveDevices } from '@/device-link/unresponsiveDevicesStore';
+import { isHostProjectOrderChannelMissing } from '@cindy/maker-shared/project-order-sync';
+import {
+  parseHostProjectAliases,
+  PROJECT_ALIASES_LIST_CHANNEL,
+  type RemoteProjectAliasIndex,
+} from '@cindy/maker-shared/mobile-home';
+
+const EMPTY: RemoteProjectAliasIndex = new Map();
+
+export function useRemoteProjectAliases(
+  deviceIds: readonly string[],
+): RemoteProjectAliasIndex {
+  const { accountGeneration } = useAuth();
+  const { invoke, subscribe, unsubscribe } = useDeviceLinkActions();
+  const sortedIds = useMemo(() => [...new Set(deviceIds.filter(Boolean))].sort(), [deviceIds]);
+  const idsKey = JSON.stringify(sortedIds);
+  const { status, connectionEpoch, availabilityKey } = useDeviceLinkTargetsAvailability(sortedIds, { includeRecovering: true });
+  const unresponsive = useUnresponsiveDevices();
+  const reachableKey = JSON.stringify(
+    sortedIds.filter((id, index) => {
+      if (unresponsive.has(id)) return false;
+      const entry = availabilityKey.split('|')[index] ?? '';
+      const parts = entry.split(':');
+      return parts.at(-2) !== 'false' && parts.at(-1) !== '1';
+    }),
+  );
+  const binding = JSON.stringify([
+    accountGeneration,
+    reachableKey,
+    status,
+    connectionEpoch,
+  ]);
+  const current = useRef(binding);
+  current.current = binding;
+  const [state, setState] = useState<{
+    owner: number;
+    devices: ReadonlyMap<string, RemoteProjectAliasIndex>;
+  }>({ owner: accountGeneration, devices: new Map() });
+
+  useEffect(() => {
+    if (status !== 'online') return;
+    const ids = JSON.parse(reachableKey) as string[];
+    const owner = getMobileAuthOwner();
+    let disposed = false;
+    const valid = () =>
+      !disposed &&
+      current.current === binding &&
+      isMobileAuthOwnerCurrent(owner);
+    const pending = new Set<string>();
+    const dirty = new Set<string>();
+    const attempts = new Map<string, number>();
+    const timers = new Map<string, ReturnType<typeof setTimeout>>();
+    const refresh = async (id: string): Promise<void> => {
+      if (!valid() || !ids.includes(id)) return;
+      if (pending.has(id)) {
+        dirty.add(id);
+        return;
+      }
+      pending.add(id);
+      clearTimeout(timers.get(id));
+      try {
+        do {
+          dirty.delete(id);
+          let aliases: RemoteProjectAliasIndex;
+          try {
+            aliases = parseHostProjectAliases(
+              id,
+              await invoke(id, PROJECT_ALIASES_LIST_CHANNEL, [], {
+                background: true,
+              }),
+            );
+          } catch (error) {
+            if (!valid()) return;
+            if (isHostProjectOrderChannelMissing(error)) aliases = EMPTY;
+            else {
+              const attempt = (attempts.get(id) ?? 0) + 1;
+              attempts.set(id, attempt);
+              if (attempt < 3)
+                timers.set(
+                  id,
+                  setTimeout(() => {
+                    void refresh(id);
+                  }, 2000),
+                );
+              return;
+            }
+          }
+          if (!valid()) return;
+          if (dirty.has(id)) continue;
+          attempts.delete(id);
+          setState((previous) => ({
+            owner: accountGeneration,
+            devices: new Map(
+              previous.owner === accountGeneration ? previous.devices : [],
+            ).set(id, aliases),
+          }));
+        } while (dirty.has(id));
+      } finally {
+        pending.delete(id);
+      }
+    };
+    const off = subscribeRemoteProjectAliasesChanged((id) => {
+      attempts.delete(id);
+      void refresh(id);
+    });
+    const initialRefreshStarted = new Set<string>();
+    const stops = ids.map((deviceId) => {
+      let subscribedOnce = false;
+      return startFocusedTopicSubscription({
+        deviceId,
+        owner: 'project-aliases',
+        topic: 'sessions',
+        unsubscribe,
+        subscribe: async (...args) => {
+          await subscribe(...args);
+          const isInitialSubscribe = !subscribedOnce;
+          subscribedOnce = true;
+          if (isInitialSubscribe && initialRefreshStarted.has(deviceId)) return;
+          if (valid()) void refresh(deviceId);
+        },
+      });
+    });
+    const refreshAll = () => {
+      attempts.clear();
+      for (const id of ids) {
+        initialRefreshStarted.add(id);
+        void refresh(id);
+      }
+    };
+    refreshAll();
+    const app = AppState.addEventListener('change', (next) => {
+      if (next === 'active') refreshAll();
+    });
+    return () => {
+      disposed = true;
+      off();
+      app.remove();
+      stops.forEach((stop) => stop());
+      timers.forEach(clearTimeout);
+    };
+  }, [binding, invoke, subscribe, unsubscribe]);
+
+  return useMemo(() => {
+    if (state.owner !== accountGeneration) return EMPTY;
+    const aliases = new Map<string, string>();
+    for (const id of JSON.parse(idsKey) as string[]) {
+      for (const [key, alias] of state.devices.get(id) ?? [])
+        aliases.set(key, alias);
+    }
+    return aliases;
+  }, [state, accountGeneration, idsKey]);
+}

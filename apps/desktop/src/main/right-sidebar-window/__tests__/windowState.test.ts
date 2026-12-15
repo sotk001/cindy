@@ -1,0 +1,75 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mocks = vi.hoisted(() => ({
+  options: vi.fn(),
+  manage: vi.fn(),
+  windowStateKeeper: vi.fn(),
+  installWindowHiddenBroadcast: vi.fn(),
+}));
+
+vi.mock('electron', async () => {
+  const stub = await import('../../../test/vitest/electron-stub');
+  return { ...stub, BrowserWindow: class extends stub.BrowserWindow {
+    constructor(options: unknown) { super(); mocks.options(options); }
+  } };
+});
+vi.mock('electron-window-state', () => ({ default: mocks.windowStateKeeper }));
+vi.mock('../../logger.js', () => ({
+  createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
+}));
+vi.mock('../../windowFocusClassifier.js', () => ({ markAppContentWindow: vi.fn() }));
+vi.mock('../../window-behavior-settings-store.js', () => ({
+  readWindowBehaviorSettings: () => ({ swallowActivationClick: true }),
+}));
+vi.mock('../../secondary-windows.js', () => ({ installExternalLinkGuards: vi.fn() }));
+vi.mock('../../selection-context-menu.js', () => ({ installSelectionContextMenu: vi.fn() }));
+vi.mock('../../appearance-settings-ipc.js', () => ({ applyAppearanceToWindow: vi.fn() }));
+vi.mock('../registry.js', () => ({ markRsbWindowWebContentsId: vi.fn() }));
+vi.mock('../../windowHiddenBroadcast.js', () => ({
+  installWindowHiddenBroadcast: mocks.installWindowHiddenBroadcast,
+}));
+
+import { HOST_CLIENT_MODE_ARGUMENT } from '../../../shared/windowSlashCommands';
+import { setHostClientMode } from '../../host-client-mode';
+import { createRightSidebarWindow } from '../window';
+
+describe('createRightSidebarWindow window state', () => {
+  beforeEach(() => {
+    mocks.windowStateKeeper.mockReturnValue({
+      x: 100,
+      y: 120,
+      width: 520,
+      height: 860,
+      manage: mocks.manage,
+    });
+    vi.stubGlobal('MAIN_WINDOW_VITE_DEV_SERVER_URL', undefined);
+    vi.stubGlobal('MAIN_WINDOW_VITE_NAME', 'main_window');
+  });
+
+  afterEach(() => {
+    setHostClientMode(false);
+    vi.clearAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([true, false])('passes the desktop mode to the sidebar preload (%s)', client => {
+    setHostClientMode(client);
+    createRightSidebarWindow();
+    expect(mocks.options.mock.lastCall?.[0].webPreferences.additionalArguments)
+      .toEqual(client ? [HOST_CLIENT_MODE_ARGUMENT] : []);
+  });
+
+  it('restores geometry without restoring modes that can reveal the hidden prewarm window', () => {
+    const win = createRightSidebarWindow();
+
+    expect(mocks.windowStateKeeper).toHaveBeenCalledWith({
+      defaultWidth: 520,
+      defaultHeight: 860,
+      file: 'right-sidebar-window-state.json',
+      maximize: false,
+      fullScreen: false,
+    });
+    expect(mocks.manage).toHaveBeenCalledWith(win);
+    expect(mocks.installWindowHiddenBroadcast).toHaveBeenCalledWith(win);
+  });
+});

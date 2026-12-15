@@ -1,0 +1,237 @@
+import fs from 'node:fs';
+import { gzipSync } from 'node:zlib';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineConfig, loadEnv, type Plugin } from 'vite';
+import { desktopClientBuildEnv } from '../../scripts/shared/client-endpoint-build-env.mjs';
+import { cindyRuntimeSourcePlugin } from './cindy-runtime-source';
+import { zodLocaleSideEffectsPlugin } from './zod-locale-side-effects';
+import { SUPPORTED_LOCALES } from './src/shared/locale';
+
+const configDir = path.dirname(fileURLToPath(import.meta.url));
+
+function emitMainI18nLocalesPlugin(desktopRoot: string): Plugin {
+  const localesRoot = path.join(desktopRoot, 'src', 'renderer', 'i18n', 'locales');
+  return {
+    name: 'cindy-main-i18n-locales',
+    generateBundle() {
+      for (const locale of SUPPORTED_LOCALES) {
+        if (locale === 'en') continue;
+        const srcPath = path.join(localesRoot, locale, 'common.json');
+        this.emitFile({
+          type: 'asset',
+          fileName: `i18n-locales/${locale}.json.gz`,
+          source: gzipSync(fs.readFileSync(srcPath), { level: 9 }),
+        });
+      }
+    },
+  };
+}
+function emitMainProviderModelsPlugin(desktopRoot: string): Plugin {
+  const catalogPath = path.resolve(
+    desktopRoot,
+    '../../packages/model-providers/catalog/provider-models.json',
+  );
+  const normTarget = catalogPath.replace(/\\/g, '/');
+  const VIRTUAL_ID = '\0cindy-main-provider-models';
+  return {
+    name: 'cindy-main-provider-models-sidecar',
+    enforce: 'pre',
+    buildStart() {
+      this.addWatchFile(catalogPath);
+    },
+    async resolveId(source, importer, options) {
+      if (!source.endsWith('provider-models.json') && source !== '@cindy/model-providers/provider-model-catalog') {
+        return null;
+      }
+      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+      if (resolved && resolved.id.split('?')[0].replace(/\\/g, '/') === normTarget) {
+        return VIRTUAL_ID;
+      }
+      return null;
+    },
+    load(id) {
+      if (id !== VIRTUAL_ID) return null;
+      return [
+        "import fs from 'node:fs';",
+        "import path from 'node:path';",
+        'let cached;',
+        'function load() {',
+        '  if (!cached) {',
+        "    cached = JSON.parse(fs.readFileSync(path.join(__dirname, 'catalog', 'provider-models.json'), 'utf8'));",
+        '  }',
+        '  return cached;',
+        '}',
+        'export default new Proxy({}, {',
+        '  get(_target, prop, receiver) { return Reflect.get(load(), prop, receiver); },',
+        '  has(_target, prop) { return Reflect.has(load(), prop); },',
+        '  ownKeys() { return Reflect.ownKeys(load()); },',
+        '  getOwnPropertyDescriptor(_target, prop) { return Reflect.getOwnPropertyDescriptor(load(), prop); },',
+        '});',
+      ].join('\n');
+    },
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'catalog/provider-models.json',
+        source: fs.readFileSync(catalogPath, 'utf8'),
+      });
+    },
+  };
+}
+
+function unzipperOptionalS3Plugin(): Plugin {
+  return {
+    name: 'cindy-unzipper-optional-s3',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!id.replaceAll('\\', '/').endsWith('/unzipper/lib/Open/index.js')) return null;
+      const lazy = code.replace(/\brequire\((['"])@aws-sdk\/client-s3\1\)/g,
+        "require('node:module').createRequire(__filename)('@aws-sdk/client-s3')");
+      return lazy === code ? null : { code: lazy, map: null };
+    },
+  };
+}
+
+const loginFixturesStub = path.resolve(
+  configDir,
+  '../../packages/auth-client/fixtures/loginScenarios.production-stub.ts',
+);
+
+const DEV_WATCH_BUILD_DELAY_MS = 250;
+
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), 'VITE_');
+  const configuredClientEnv = desktopClientBuildEnv({ allowEnvOverride: false });
+  const readViteEnv = (key: keyof typeof configuredClientEnv): string =>
+    env[key] || process.env[key] || configuredClientEnv[key];
+  const allEnv = loadEnv(mode, process.cwd(), '');
+  const readMainEnv = (key: string): string => allEnv[key] || process.env[key] || '';
+  const readMainEnvPreservingEmpty = (key: string): string =>
+    Object.prototype.hasOwnProperty.call(process.env, key)
+      ? (process.env[key] ?? '')
+      : (allEnv[key] ?? '');
+  return {
+    plugins: [
+      cindyRuntimeSourcePlugin(path.resolve(configDir, '../..'), mode === 'development'),
+      zodLocaleSideEffectsPlugin(),
+      unzipperOptionalS3Plugin(),
+      emitMainI18nLocalesPlugin(configDir),
+      emitMainProviderModelsPlugin(configDir),
+    ],
+    resolve: {
+      alias:
+        mode === 'production'
+          ? [{ find: '@cindy/auth-client/fixtures', replacement: loginFixturesStub }]
+          : [],
+    },
+    define: {
+      __CINDY_PRO__: JSON.stringify(process.env.CINDY_PRO === '1'),
+      'import.meta.env.VITE_CINDY_ORCA_TEAM_MODE': JSON.stringify(readMainEnv('VITE_CINDY_ORCA_TEAM_MODE')),
+      'import.meta.env.VITE_CINDY_AUTH_REGION': JSON.stringify(
+        readViteEnv('VITE_CINDY_AUTH_REGION'),
+      ),
+      'import.meta.env.VITE_ENDPOINT_MANIFEST_BASE_URL': JSON.stringify(
+        readViteEnv('VITE_ENDPOINT_MANIFEST_BASE_URL'),
+      ),
+      'import.meta.env.VITE_ENDPOINT_MANIFEST_PEER_BASE_URL': JSON.stringify(
+        readViteEnv('VITE_ENDPOINT_MANIFEST_PEER_BASE_URL'),
+      ),
+      'process.env.XDT_LOG_UPLOAD_TARGET': JSON.stringify(readMainEnv('XDT_LOG_UPLOAD_TARGET')),
+      'process.env.TRIAGE_BOT_TOKEN': JSON.stringify(readMainEnv('TRIAGE_BOT_TOKEN')),
+      'process.env.XDT_FILO_GOOGLE_CLIENT_ID': JSON.stringify(
+        readMainEnv('XDT_FILO_GOOGLE_CLIENT_ID'),
+      ),
+      'process.env.XDT_FILO_GOOGLE_CLIENT_SECRET': JSON.stringify(
+        readMainEnv('XDT_FILO_GOOGLE_CLIENT_SECRET'),
+      ),
+      'process.env.CINDY_WEBAUTHN_APPLE_TEAM_ID': JSON.stringify(
+        readMainEnvPreservingEmpty('CINDY_WEBAUTHN_APPLE_TEAM_ID').trim(),
+      ),
+      'process.env.XDT_VOICE_INPUT_DICTIONARY_TEXT_DEBUG': JSON.stringify(
+        readMainEnv('XDT_VOICE_INPUT_DICTIONARY_TEXT_DEBUG'),
+      ),
+      'process.env.XDT_VOICE_INPUT_ASR_PROVIDER': JSON.stringify(
+        readMainEnv('XDT_VOICE_INPUT_ASR_PROVIDER'),
+      ),
+      'process.env.XDT_UTILITY_MODEL_PROVIDER': JSON.stringify(
+        readMainEnv('XDT_UTILITY_MODEL_PROVIDER'),
+      ),
+      'process.env.XDT_UTILITY_MODEL': JSON.stringify(readMainEnv('XDT_UTILITY_MODEL')),
+      'process.env.XDT_UTILITY_MODEL_PROVIDER_CHAIN': JSON.stringify(
+        readMainEnv('XDT_UTILITY_MODEL_PROVIDER_CHAIN'),
+      ),
+      'process.env.XDT_VOICE_INPUT_REFINER_PROVIDER': JSON.stringify(
+        readMainEnv('XDT_VOICE_INPUT_REFINER_PROVIDER'),
+      ),
+      'process.env.XDT_VOICE_INPUT_REFINER_MODEL': JSON.stringify(
+        readMainEnv('XDT_VOICE_INPUT_REFINER_MODEL'),
+      ),
+      'process.env.XDT_VOICE_INPUT_REFINER_KEEPALIVE_MS': JSON.stringify(
+        readMainEnv('XDT_VOICE_INPUT_REFINER_KEEPALIVE_MS'),
+      ),
+      'process.env.XDT_VOICE_INPUT_DISABLE_REFINER_PREWARM': JSON.stringify(
+        readMainEnv('XDT_VOICE_INPUT_DISABLE_REFINER_PREWARM'),
+      ),
+      'process.env.XDT_VOICE_INPUT_REFINER_TIMING': JSON.stringify(
+        readMainEnv('XDT_VOICE_INPUT_REFINER_TIMING'),
+      ),
+      'process.env.XDT_VOICE_INPUT_DISABLE_PRECONNECT': JSON.stringify(
+        readMainEnv('XDT_VOICE_INPUT_DISABLE_PRECONNECT'),
+      ),
+    },
+    build: {
+      watch:
+        mode === 'development' ? { buildDelay: DEV_WATCH_BUILD_DELAY_MS } : undefined,
+      commonjsOptions: {
+        ignore: ['@aws-sdk/client-s3'],
+      },
+      rollupOptions: {
+        output: {
+          manualChunks(id: string) {
+            const norm = id.replace(/\\/g, '/');
+            if (norm.includes('/packages/browser-control-runtime/')) {
+              return 'browser-control-runtime';
+            }
+            if (norm.includes('/packages/opencli-vendor/')) {
+              return norm.endsWith('/cli-manifest.json') || norm.endsWith('/cindy/catalog.ts') || norm.endsWith('/cindy/selection.json') ? 'browser-recipe-catalog' : 'browser-recipes';
+            }
+            return undefined;
+          },
+        },
+        external: [
+          'original-fs',
+          'sqlite',
+          'node:sqlite',
+          'bufferutil',
+          'utf-8-validate',
+          'better-sqlite3',
+          'protobufjs',
+          'protobufjs/minimal',
+          '@parcel/watcher',
+          'sharp',
+          'ssh2',
+          'cpu-features',
+          'ssh-config',
+          'ws',
+          'ws/lib/receiver',
+          'ws/lib/sender',
+          'discord.js',
+          'zlib-sync',
+          'node-pty',
+          'exceljs',
+        ],
+        onwarn(warning, defaultHandler) {
+          if (
+            warning.code === 'EVAL' &&
+            typeof warning.id === 'string' &&
+            warning.id.replace(/\\/g, '/').includes('/gray-matter/lib/engines.js')
+          ) {
+            return;
+          }
+          defaultHandler(warning);
+        },
+      },
+    },
+  };
+});

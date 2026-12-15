@@ -1,0 +1,66 @@
+import {
+  readComposerDocumentDraftSync,
+  readComposerDraftSync,
+  saveComposerDocumentDraft,
+  saveComposerDraft,
+} from '@/session/composerDraftStore';
+import {
+  appendComposerNode,
+  composerDocumentProjectedText,
+  mentionComposerNode,
+  textComposerDocument,
+} from '@/session/composerDocument';
+import { serializeAtResource } from '@/session/composerPalette';
+import { imageMimeFromUrl } from '@/session/remoteMediaDiskCache';
+
+const SHARE_MIME_BY_EXT: Record<string, string> = {
+  pdf: 'application/pdf',
+  zip: 'application/zip',
+  json: 'application/json',
+  mp4: 'video/mp4',
+  mov: 'video/quicktime',
+  m4v: 'video/x-m4v',
+  webm: 'video/webm',
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  wav: 'audio/wav',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  flac: 'audio/flac',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  csv: 'text/csv',
+  html: 'text/html',
+};
+
+export function shareMimeForFileName(name: string): string {
+  const fromImage = imageMimeFromUrl(name);
+  if (fromImage) return fromImage;
+  const ext = /\.([a-z0-9]+)$/i.exec(name)?.[1]?.toLowerCase();
+  return (ext && SHARE_MIME_BY_EXT[ext]) || 'application/octet-stream';
+}
+
+export function mergePathIntoComposerDraft(
+  sessionId: string,
+  relPath: string,
+  kind: 'file' | 'dir' = 'file',
+): string {
+  const existing = readComposerDraftSync(sessionId) ?? '';
+  const token = serializeAtResource({ type: kind, relPath });
+  if (existing.includes(token)) return existing;
+  const currentDocument = readComposerDocumentDraftSync(sessionId) ?? textComposerDocument(existing);
+  const separated = existing.length > 0 && !existing.endsWith(' ') && !existing.endsWith('\n')
+    ? appendComposerNode(currentDocument, { type: 'text', text: ' ' })
+    : currentDocument;
+  const withMention = appendComposerNode(
+    separated,
+    mentionComposerNode({ type: kind, relPath }),
+  );
+  const mergedDocument = appendComposerNode(withMention, { type: 'text', text: ' ' });
+  const merged = composerDocumentProjectedText(mergedDocument);
+  saveComposerDocumentDraft(sessionId, mergedDocument);
+  saveComposerDraft(sessionId, merged);
+  return merged;
+}
+
+export { base64ToUint8Array, decodeGzipBase64Text } from '@/utils/gzipBase64';

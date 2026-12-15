@@ -1,0 +1,847 @@
+import { app, ipcMain, nativeImage, Notification, type BrowserWindow } from 'electron';
+import type { FeishuIM } from '@cindy/im';
+import * as path from 'node:path';
+
+import { markSessionNeedsAttention } from './appBadgeService';
+import { getMobileNotifyGeneration, sendMobileSessionNotify } from './device-link';
+import type { PermissionAlert, QuestionAlert } from './device-link/mobileNotify';
+import { notificationPreview } from './notificationPreview';
+import { companionAvatarThumbnail } from './agent-island/companionIdentity';
+import { getDeepLinkMainWindow, openMainWindowChatMessage, openMainWindowSession } from './deepLink';
+import { isSessionNotificationsMutedSync } from './localDb/sessionFlagRegistry';
+import type { ChatMessageNotification } from './maker-ipc/chatMessageNotifications';
+import { readSessionNotificationPreview, type SessionNotificationPreview } from './localDb/sessionNotificationPreview';
+import { drainSessionActiveTurnWrites, getSessionNotificationTurnSignal } from './localDb/sessionActiveTurn';
+import { assertTrustedAppRendererEvent } from './security/trustedAppRenderer';
+import { captureDataOwnerBroadcastScope, isDataOwnerBroadcastScopeCurrent } from './device-link/broadcast-tap';
+import { drainPersistQueue } from './messagePersistBroadcaster.desktop';
+import { getInputHandoffNoticeOwnership } from './im/shared/inputHandoffChannelNotice';
+import { createLogger } from './logger';
+import { isLocalPrivacyScreenActive } from './remote-desktop/privacyScreenPresence';
+import { dismissLocalDesktopNotification, showLocalDesktopNotification } from './localDesktopNotification';
+import {
+  getNotificationImageLabel,
+  getSessionExternalNotificationText,
+  getSessionNotificationBody,
+  getTeammateNotificationFallback,
+  getSessionNotificationUntitled,
+  type SessionEventKind,
+} from './sessionNotificationCopy';
+
+export type { SessionEventKind } from './sessionNotificationCopy';
+
+const log = createLogger('notificationService');
+let desktopNotificationsEnabled = true;
+let shouldSilenceTaskNotification: (kind: SessionEventKind) => boolean = () => false;
+
+export function getDesktopNotificationsEnabled(): boolean {
+  return desktopNotificationsEnabled;
+}
+
+export function showPrivacyScreenNotification(title: string, body: string, openSettings: () => void): void {
+  showSettingsNotification(title, body, openSettings);
+}
+
+export function showSettingsNotification(title: string, body: string, openSettings: () => void): void {
+  if (!desktopNotificationsEnabled || isLocalPrivacyScreenActive() || !Notification.isSupported()) return;
+  try {
+    const notification = new Notification({ title, body });
+    notification.on('click', () => openSettings());
+    showLocalDesktopNotification(notification);
+  } catch (error) {
+    log.warn('Could not show settings notification', error);
+  }
+}
+
+export async function showDesktopChatMessage(payload: ChatMessageNotification, current: () => boolean): Promise<void> {
+  const visible = () => {
+    if (payload.threadRootId) return false;
+    const window = getDeepLinkMainWindow();
+    if (!window?.isFocused() || !window.isVisible()) return false;
+    try { return new URL(window.webContents.getURL()).hash.split('?')[0] === `#/bots/groups/${payload.groupId}`; }
+    catch { return false; }
+  };
+  if (!current() || !desktopNotificationsEnabled || isLocalPrivacyScreenActive() || visible() || !Notification.isSupported()) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const thumbnail = await Promise.race([
+    companionAvatarThumbnail(payload.avatar).catch(() => undefined),
+    new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 600); }),
+  ]).finally(() => clearTimeout(timer));
+  if (!current() || !desktopNotificationsEnabled || isLocalPrivacyScreenActive() || visible()) return;
+  const icon = thumbnail ? nativeImage.createFromBuffer(Buffer.from(thumbnail, 'base64')) : undefined;
+  const notification = new Notification({ title: payload.conversationKind === 'direct' ? payload.senderName : [payload.groupName,payload.threadName].filter(Boolean).join(' · '),
+    body: payload.conversationKind === 'direct' ? payload.preview : [payload.senderName,payload.preview].filter(Boolean).join(': '),
+    ...(icon && !icon.isEmpty() ? { icon } : devNotificationIcon ? { icon: devNotificationIcon } : {}),
+  });
+  notification.on('click', () => {
+    if (current()) {
+      if (payload.conversationKind === 'direct') openMainWindowChatMessage(payload.groupId, payload.messageId, payload.threadRootId, 'direct');
+      else openMainWindowChatMessage(payload.groupId, payload.messageId, payload.threadRootId);
+    }
+  });
+  showLocalDesktopNotification(notification);
+}
+
+const devNotificationIcon = !app.isPackaged
+  ? (() => {
+      const p = path.join(__dirname, '../../resources/icon.png');
+      const img = nativeImage.createFromPath(p);
+      return img.isEmpty() ? undefined : img;
+    })()
+  : undefined;
+
+const CLIENT_NOTIFICATION_NAME = 'Cindy';
+
+interface ShowSessionEventPayload {
+  sessionId: string;
+  title: string;
+  kind: SessionEventKind;
+  inputHandoffRequestId?: string;
+  channels?: { desktop?: boolean; feishu?: boolean; mobile?: boolean };
+  markAttention?: boolean;
+  remoteDeviceId?: string;
+  alertEventId?: string;
+}
+
+interface ReplyNotificationScope {
+  latest?: { notification: Notification; dismiss: () => void };
+  active: Set<Notification>;
+  nextOrder: number;
+  shownOrder: number;
+}
+const replyNotificationScopes = new Map<string, ReplyNotificationScope>();
+
+interface InteractionNotification {
+  active: boolean;
+  dismiss?: () => void;
+  release: () => void;
+}
+const interactionNotifications = new Map<string, Set<InteractionNotification>>();
+
+function sessionDesktopNotificationKey(sessionId: string, deviceId?: string): string {
+  const owner = captureDataOwnerBroadcastScope();
+  return JSON.stringify([owner.ownerScopeKey ?? owner.ownerStamp ?? null, deviceId ?? null, sessionId]);
+}
+
+function trackInteractionNotification(sessionId: string, deviceId?: string): InteractionNotification | undefined {
+  if (process.platform !== 'darwin' || !sessionId) return undefined;
+  const key = sessionDesktopNotificationKey(sessionId, deviceId);
+  const entries = interactionNotifications.get(key) ?? new Set<InteractionNotification>();
+  const entry: InteractionNotification = {
+    active: true,
+    release: () => {
+      entry.active = false;
+      entries.delete(entry);
+      if (entries.size === 0 && interactionNotifications.get(key) === entries) interactionNotifications.delete(key);
+    },
+  };
+  entries.add(entry);
+  interactionNotifications.set(key, entries);
+  return entry;
+}
+
+export function dismissSessionInteractionNotifications(sessionId: string, deviceId?: string): void {
+  const entries = interactionNotifications.get(sessionDesktopNotificationKey(sessionId, deviceId));
+  if (!entries) return;
+  for (const entry of [...entries]) {
+    entry.release();
+    entry.dismiss?.();
+  }
+}
+type NotifiedReply = { eventId: string } | { fallbackSentAt: number };
+const MAX_NOTIFIED_DEDUP_KEYS = 2048;
+const notifiedReplies = new Map<string, NotifiedReply>();
+function rememberBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > MAX_NOTIFIED_DEDUP_KEYS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+interface NotifiedAlert {
+  id: string;
+  order: { source: 'turn' | 'delivery'; value: number };
+  arrivedAt: number;
+  content: string;
+  kind: 'error' | 'needs-reply';
+  senderId: number | undefined;
+  senders?: ReadonlySet<number>;
+  alias?: true;
+  anchorId?: string;
+}
+const NOTIFIED_ALERTS_PER_KEY = 8;
+const CROSS_WINDOW_ALERT_WINDOW_MS = 1_000;
+const notifiedAlerts = new Map<string, NotifiedAlert[]>();
+interface PendingAlertDelivery {
+  alertEventId: string;
+  order: NotifiedAlert['order'];
+  arrivedAt: number;
+  senderId: number | undefined;
+  kind: 'error' | 'needs-reply';
+}
+const pendingAlertDeliveries = new Map<string, Map<string, PendingAlertDelivery[]>>();
+let nextAlertDeliveryOrder = 0;
+const pendingFeishuReplies = new Set<string>();
+const pendingFeishuFallbacks = new Map<string, number>();
+type ReplyNotificationChannel = 'desktop' | 'mobile' | 'feishu';
+
+function replyNotificationKey(scope: string | number, sessionId: string, channel: ReplyNotificationChannel): string {
+  return `${scope}:${sessionId}:${channel}`;
+}
+
+function alertOrder(alertEventId: string, deliveryOrder: number): NotifiedAlert['order'] {
+  const turn = /^turn:(\d{1,16})(?::|$)/.exec(alertEventId)?.[1];
+  if (turn !== undefined) {
+    const value = Number(turn);
+    if (Number.isSafeInteger(value) && value > 0) return { source: 'turn', value };
+  }
+  return { source: 'delivery', value: deliveryOrder };
+}
+
+function alertContentKey(alertEventId: string): string {
+  return alertEventId.replace(/^turn:\d{1,16}:/, '');
+}
+
+function readAlertSenderId(event: unknown): number | undefined {
+  if (!event || typeof event !== 'object') return undefined;
+  const id = (event as { sender?: { id?: unknown } }).sender?.id;
+  return typeof id === 'number' && Number.isSafeInteger(id) ? id : undefined;
+}
+
+type NotifiedAlertMatch =
+  | { matched: 'exact' }
+  | { matched: 'cross-window'; order: NotifiedAlert['order']; anchorId: string };
+
+function senderHasNotJoinedAlert(alert: NotifiedAlert, senderId: number | undefined): boolean {
+  if (alert.senders) {
+    if (senderId === undefined) return alert.senders.size > 0;
+    return !alert.senders.has(senderId);
+  }
+  return alert.senderId !== senderId;
+}
+
+function rememberJoinedSender(key: string, anchorId: string, senderId: number | undefined): void {
+  if (senderId === undefined) return;
+  const current = notifiedAlerts.get(key);
+  if (!current) return;
+  const index = current.findIndex(alert => alert.id === anchorId && alert.alias !== true);
+  if (index < 0) return;
+  const alert = current[index]!;
+  const previous = alert.senders ?? new Set(alert.senderId === undefined ? [] : [alert.senderId]);
+  if (previous.has(senderId)) return;
+  const senders = new Set(previous);
+  senders.add(senderId);
+  const next = current.slice();
+  next[index] = { ...alert, senders };
+  rememberBoundedMapEntry(notifiedAlerts, key, next);
+}
+
+function anchorIdForAlert(alert: NotifiedAlert): string {
+  return alert.alias === true && alert.anchorId !== undefined ? alert.anchorId : alert.id;
+}
+
+function pendingDeliveriesFor(key: string, content: string): PendingAlertDelivery[] {
+  return pendingAlertDeliveries.get(key)?.get(content) ?? [];
+}
+
+function trackPendingAlertDelivery(key: string, delivery: PendingAlertDelivery): void {
+  const byContent = new Map(pendingAlertDeliveries.get(key) ?? []);
+  const content = alertContentKey(delivery.alertEventId);
+  const bucket = byContent.get(content) ?? [];
+  byContent.set(content, [...bucket, delivery]);
+  pendingAlertDeliveries.set(key, byContent);
+}
+
+function releasePendingAlertDelivery(key: string, delivery: PendingAlertDelivery): void {
+  const current = pendingAlertDeliveries.get(key);
+  if (!current) return;
+  const content = alertContentKey(delivery.alertEventId);
+  const bucket = current.get(content);
+  if (!bucket) return;
+  const nextBucket = bucket.filter(item => item !== delivery);
+  const byContent = new Map(current);
+  if (nextBucket.length === 0) byContent.delete(content);
+  else byContent.set(content, nextBucket);
+  if (byContent.size === 0) pendingAlertDeliveries.delete(key);
+  else pendingAlertDeliveries.set(key, byContent);
+}
+
+const SAME_FAILURE_TURN_SKEW_MS = 50;
+
+function sameFailureTurn(leftId: string, rightId: string): boolean {
+  const left = alertOrder(leftId, 0);
+  const right = alertOrder(rightId, 0);
+  if (left.source !== 'turn' || right.source !== 'turn') return true;
+  return Math.abs(left.value - right.value) <= SAME_FAILURE_TURN_SKEW_MS;
+}
+
+function inflightCrossWindowPartner(
+  key: string,
+  delivery: PendingAlertDelivery,
+): PendingAlertDelivery | undefined {
+  const content = alertContentKey(delivery.alertEventId);
+  const ordered = pendingDeliveriesFor(key, content)
+    .filter(pending => pending.kind === delivery.kind && sameFailureTurn(pending.alertEventId, delivery.alertEventId))
+    .slice()
+    .sort((left, right) => left.arrivedAt - right.arrivedAt || left.alertEventId.localeCompare(right.alertEventId));
+  const partnerOf = new Map<PendingAlertDelivery, PendingAlertDelivery>();
+  for (const pending of ordered) {
+    const partner = ordered.find(earlier =>
+      earlier !== pending
+      && earlier.arrivedAt <= pending.arrivedAt
+      && !partnerOf.has(earlier)
+      && differentAlertSender(earlier.senderId, pending.senderId)
+      && Math.abs(pending.arrivedAt - earlier.arrivedAt) < CROSS_WINDOW_ALERT_WINDOW_MS,
+    );
+    if (partner) {
+      partnerOf.set(pending, partner);
+      partnerOf.set(partner, pending);
+    }
+  }
+  return partnerOf.get(delivery);
+}
+
+function differentAlertSender(left: number | undefined, right: number | undefined): boolean {
+  return left !== undefined && right !== undefined && left !== right;
+}
+
+function matchNotifiedAlert(
+  key: string,
+  alertEventId: string | undefined,
+  arrivedAt: number,
+  senderId: number | undefined,
+  kind: 'error' | 'needs-reply',
+): NotifiedAlertMatch | undefined {
+  if (!alertEventId) return undefined;
+  const current = notifiedAlerts.get(key);
+  if (!current) return undefined;
+  const exact = current.find(alert => alert.id === alertEventId);
+  if (exact) {
+    rememberJoinedSender(key, anchorIdForAlert(exact), senderId);
+    return { matched: 'exact' };
+  }
+  const content = alertContentKey(alertEventId);
+  const cross = current.find(alert =>
+    alert.alias !== true
+    && alert.kind === kind
+    && alert.content === content
+    && sameFailureTurn(alert.id, alertEventId)
+    && senderHasNotJoinedAlert(alert, senderId)
+    && Math.abs(arrivedAt - alert.arrivedAt) < CROSS_WINDOW_ALERT_WINDOW_MS,
+  );
+  return cross ? { matched: 'cross-window', order: cross.order, anchorId: cross.id } : undefined;
+}
+
+function rememberAlert(
+  key: string,
+  alertEventId: string,
+  order: NotifiedAlert['order'],
+  arrivedAt: number,
+  senderId: number | undefined,
+  kind: 'error' | 'needs-reply',
+  alias = false,
+  anchorId?: string,
+): void {
+  const current = notifiedAlerts.get(key) ?? [];
+  if (current.some(alert => alert.id === alertEventId)) return;
+  const entry: NotifiedAlert = {
+    id: alertEventId,
+    order,
+    arrivedAt,
+    content: alertContentKey(alertEventId),
+    senderId,
+    ...(senderId === undefined ? {} : { senders: new Set<number>([senderId]) }),
+    kind,
+    ...(alias ? { alias: true as const, ...(anchorId !== undefined ? { anchorId } : {}) } : {}),
+  };
+  const newerAt = current.findIndex(alert => alert.order.source === order.source && alert.order.value > order.value);
+  const next = newerAt === -1
+    ? [...current, entry]
+    : [...current.slice(0, newerAt), entry, ...current.slice(newerAt)];
+  rememberBoundedMapEntry(
+    notifiedAlerts,
+    key,
+    next.length > NOTIFIED_ALERTS_PER_KEY ? next.slice(-NOTIFIED_ALERTS_PER_KEY) : next,
+  );
+}
+
+function wasReplyNotified(key: string, eventId: string | undefined): boolean {
+  const notified = notifiedReplies.get(key);
+  if (!notified) return false;
+  if (!eventId) return !('eventId' in notified);
+  if ('eventId' in notified) return notified.eventId === eventId;
+  const startedAt = /^turn:(\d+):\d+$/.exec(eventId)?.[1];
+  if (startedAt && Number(startedAt) < notified.fallbackSentAt) {
+    rememberBoundedMapEntry(notifiedReplies, key, { eventId });
+    return true;
+  }
+  return false;
+}
+
+function isFeishuReplyPending(key: string, eventId: string | undefined): boolean {
+  if (pendingFeishuReplies.has(`${key}:${eventId ?? 'pending'}`)) return true;
+  const fallbackSentAt = pendingFeishuFallbacks.get(key);
+  if (fallbackSentAt === undefined || !eventId) return false;
+  const startedAt = /^turn:(\d+):\d+$/.exec(eventId)?.[1];
+  return startedAt !== undefined && Number(startedAt) < fallbackSentAt;
+}
+const NOTIFICATION_PREVIEW_WAIT_MS = 1_000;
+
+export function showDesktopSessionEvent(
+  getWindow: () => BrowserWindow | null,
+  payload: Pick<ShowSessionEventPayload, 'sessionId' | 'title' | 'kind'> & {
+    deviceId?: string;
+    messageClientId?: string;
+    body?: string;
+    teammate?: boolean;
+    avatarJpeg?: string;
+    markAttention?: boolean;
+  },
+): boolean {
+  const { sessionId, title, kind } = payload;
+  const isLocalSession = !!sessionId && payload.markAttention !== false;
+  if (isLocalSession) markSessionNeedsAttention(sessionId);
+  if (isLocalSession && isSessionNotificationsMutedSync(sessionId)) return false;
+  const safeTitle = title?.trim() || sessionId.slice(0, 8) || getSessionNotificationUntitled();
+  const owner = captureDataOwnerBroadcastScope();
+  const replyKey = process.platform === 'darwin' && kind === 'done' && sessionId
+    ? sessionDesktopNotificationKey(sessionId, payload.deviceId)
+    : undefined;
+  const interaction = kind === 'needs-reply' ? trackInteractionNotification(sessionId, payload.deviceId) : undefined;
+  try {
+    return showDesktopToast(safeTitle, kind, () => {
+      if (!isDataOwnerBroadcastScopeCurrent(owner)) return;
+      if (sessionId) openMainWindowSession(sessionId, {
+        ...(payload.deviceId ? { deviceId: payload.deviceId } : {}),
+        ...(payload.messageClientId ? { messageClientId: payload.messageClientId } : {}),
+      });
+    }, payload.body, payload.teammate, payload.avatarJpeg, !sessionId, replyKey, interaction);
+  } catch (error) {
+    interaction?.release();
+    throw error;
+  }
+}
+
+export function showDeviceSessionDesktopEvent(
+  getWindow: () => BrowserWindow | null,
+  event: { sessionId: string; deviceId: string; title: string | null; deviceName: string | null; kind: SessionEventKind },
+): void {
+  if (!desktopNotificationsEnabled) return;
+  showDesktopSessionEvent(getWindow, {
+    sessionId: event.sessionId,
+    deviceId: event.deviceId,
+    title: [event.title ?? getSessionNotificationUntitled(), event.deviceName].filter(Boolean).join(' · '),
+    kind: event.kind,
+    markAttention: false,
+  });
+}
+
+export interface NotificationServiceDeps {
+  shouldSilenceTaskNotification?: (kind: SessionEventKind) => boolean;
+  isTaskAlertShownElsewhere?: (kind: 'done' | 'error' | 'needs-reply') => boolean;
+  pendingInteractionAlert?: (sessionId: string) => { permission?: PermissionAlert; question?: QuestionAlert } | undefined;
+  getWindow: () => BrowserWindow | null;
+  feishuIm: FeishuIM;
+}
+
+export function initNotificationService(deps: NotificationServiceDeps): void {
+  const { getWindow, feishuIm } = deps;
+  shouldSilenceTaskNotification = deps.shouldSilenceTaskNotification ?? (() => false);
+
+  ipcMain.handle('notification:set-desktop-enabled', (_event, enabled: unknown) => {
+    if (typeof enabled !== 'boolean') {
+      throw new TypeError('notification desktop enabled must be a boolean');
+    }
+    desktopNotificationsEnabled = enabled;
+    return { ok: true as const };
+  });
+
+  ipcMain.handle(
+    'notification:show-session-event',
+    async (event, payload: ShowSessionEventPayload): Promise<void> => {
+      assertTrustedAppRendererEvent(event);
+      const alertEventId = takeUsableAlertEventId(payload);
+      const alertDeliveryOrder = alertEventId === undefined ? undefined : nextAlertDeliveryOrder++;
+      const alertArrivedAt = alertEventId === undefined ? undefined : Date.now();
+      const alertSenderId = alertEventId === undefined ? undefined : readAlertSenderId(event);
+      assertValidSessionEventPayload(payload);
+      const { sessionId, title, kind, channels } = payload;
+      const markAttention = payload.markAttention !== false;
+      const generation = getMobileNotifyGeneration();
+      const signal = kind === 'done' ? getSessionNotificationTurnSignal(sessionId) : undefined;
+      if (signal && !signal.ended) return;
+      const ownerScope = captureDataOwnerBroadcastScope();
+      const safeTitle = title.trim() || sessionId.slice(0, 8);
+      const wantDesktop = (channels?.desktop ?? true) && deps.isTaskAlertShownElsewhere?.(kind) !== true;
+      const wantFeishu = channels?.feishu === true;
+      if (markAttention) markSessionNeedsAttention(sessionId);
+      if (markAttention && isSessionNotificationsMutedSync(sessionId)) return;
+
+      const interactionDelivery = kind === 'needs-reply' && wantDesktop
+        ? trackInteractionNotification(sessionId, payload.remoteDeviceId) : undefined;
+
+      const pendingAlert = kind !== 'done' && wantDesktop && alertEventId !== undefined && alertArrivedAt !== undefined && alertDeliveryOrder !== undefined
+        ? {
+            alertEventId,
+            order: alertOrder(alertEventId, alertDeliveryOrder),
+            arrivedAt: alertArrivedAt,
+            senderId: alertSenderId,
+            kind,
+          } satisfies PendingAlertDelivery
+        : undefined;
+      const pendingAlertKey = pendingAlert === undefined
+        ? undefined
+        : replyNotificationKey(ownerScope.ownerScopeKey ?? JSON.stringify(ownerScope.ownerStamp ?? null), sessionId, 'desktop');
+      if (pendingAlert && pendingAlertKey) trackPendingAlertDelivery(pendingAlertKey, pendingAlert);
+
+      void (async () => {
+        let preview: SessionNotificationPreview | undefined;
+        const releasePending = () => {
+          if (pendingAlert && pendingAlertKey) releasePendingAlertDelivery(pendingAlertKey, pendingAlert);
+          interactionDelivery?.release();
+        };
+        let teammateBotId: string | undefined;
+        let postDrainPreviewReady = false;
+        let detail: string | undefined;
+        let avatarJpeg: string | undefined;
+        if (kind === 'done' || wantDesktop || channels?.mobile === true) {
+          let finished = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const readAvatar = async (identity: SessionNotificationPreview) => {
+            if (!wantDesktop) return;
+            const avatar = identity.teammateAvatar;
+            const jpeg = avatar?.kind === 'jpeg' ? avatar.value
+              : avatar?.kind === 'preset' ? await companionAvatarThumbnail(`cindy://avatar/preset/${avatar.value}`) : undefined;
+            if (!finished) avatarJpeg = jpeg;
+          };
+          const routeRead = kind !== 'done'
+            ? readSessionNotificationPreview(sessionId, false, true).then(
+              async (identity) => { if (!finished) { teammateBotId = identity.teammateBotId; preview = identity; await readAvatar(identity); } },
+              () => undefined)
+            : undefined;
+          try {
+            await Promise.race([
+              Promise.all([(async () => {
+                if (kind !== 'done') return;
+                if (kind === 'done') {
+                  const identity = await readSessionNotificationPreview(sessionId, false);
+                  preview = { teammateName: identity.teammateName };
+                  teammateBotId = identity.teammateBotId;
+                }
+                if (finished || !isDataOwnerBroadcastScopeCurrent(ownerScope)) return;
+                await drainPersistQueue();
+                if (kind === 'done') await drainSessionActiveTurnWrites(sessionId);
+                if (finished || !isDataOwnerBroadcastScopeCurrent(ownerScope)) return;
+                if (kind === 'done') {
+                  preview = await readSessionNotificationPreview(sessionId);
+                  postDrainPreviewReady = true;
+                  detail = preview.reply?.text;
+                  await readAvatar(preview);
+                }
+              })(), routeRead]),
+              new Promise<void>((resolve) => { timer = setTimeout(resolve, NOTIFICATION_PREVIEW_WAIT_MS); }),
+            ]);
+          } catch (err) {
+            log.warn('[notification] preview unavailable; using fallback', err);
+          } finally {
+            finished = true;
+            clearTimeout(timer);
+          }
+        }
+        if (!isDataOwnerBroadcastScopeCurrent(ownerScope) || interactionDelivery?.active === false) {
+          releasePending();
+          return;
+        }
+        const currentSignal = kind === 'done' ? getSessionNotificationTurnSignal(sessionId) : undefined;
+        if (kind === 'done') {
+          if (currentSignal?.id !== signal?.id || (currentSignal && !currentSignal.ended)) {
+            releasePending();
+            return;
+          }
+        }
+        if (postDrainPreviewReady && preview?.suppress) {
+          if (kind !== 'done' || !signal?.ended || currentSignal?.id !== signal.id) {
+            releasePending();
+            return;
+          }
+          detail = undefined;
+        }
+        const teammate = !!preview?.teammateName;
+        const notificationTitle = preview?.teammateName ?? safeTitle;
+        const eventId = signal?.id ?? preview?.eventId;
+        const usableAlertEventId = kind === 'done' ? undefined : alertEventId;
+        const usableAlertOrder = usableAlertEventId !== undefined && alertDeliveryOrder !== undefined
+          ? alertOrder(usableAlertEventId, alertDeliveryOrder)
+          : undefined;
+        const mobileEventId = preview?.eventId ?? signal?.fallbackEventId;
+        const ownerKey = ownerScope.ownerScopeKey ?? JSON.stringify(ownerScope.ownerStamp ?? null);
+        const desktopKey = replyNotificationKey(ownerKey, sessionId, 'desktop');
+        const mobileKey = replyNotificationKey(generation, sessionId, 'mobile');
+        const feishuKey = replyNotificationKey(ownerKey, sessionId, 'feishu');
+        if (markAttention && isSessionNotificationsMutedSync(sessionId)) {
+          releasePending();
+          return;
+        }
+        const fallbackBody = teammate && kind === 'done' ? getTeammateNotificationFallback() : undefined;
+        const mobileTeammateBotId = preview?.teammateBotId ?? teammateBotId;
+        const inflightPartner = pendingAlert
+          ? inflightCrossWindowPartner(desktopKey, pendingAlert)
+          : undefined;
+        const priorAlert = kind !== 'done' && usableAlertEventId !== undefined && alertArrivedAt !== undefined
+          ? matchNotifiedAlert(desktopKey, usableAlertEventId, alertArrivedAt, alertSenderId, kind)
+          : undefined;
+        const partnerAlreadyDecided = inflightPartner !== undefined && (notifiedAlerts.get(desktopKey)?.some(alert =>
+          alert.id === inflightPartner.alertEventId || alert.anchorId === inflightPartner.alertEventId,
+        ) ?? false);
+        const collapsedIntoInflight = priorAlert === undefined && partnerAlreadyDecided;
+        if (wantDesktop && (kind === 'done'
+          ? !wasReplyNotified(desktopKey, eventId)
+          : priorAlert === undefined && !collapsedIntoInflight)) {
+          try {
+            const accepted = showDesktopSessionEvent(getWindow, {
+              sessionId, title: notificationTitle, kind, teammate, markAttention, avatarJpeg,
+              deviceId: payload.remoteDeviceId,
+              messageClientId: preview?.reply?.clientId,
+              body: teammate ? notificationPreview(detail ?? '', 240, getNotificationImageLabel()) || fallbackBody : undefined,
+            });
+            if (kind === 'done' && accepted) {
+              rememberBoundedMapEntry(notifiedReplies, desktopKey, eventId ? { eventId } : { fallbackSentAt: Date.now() });
+            } else if (accepted && kind !== 'done' && usableAlertEventId && usableAlertOrder && alertArrivedAt !== undefined) {
+              rememberAlert(desktopKey, usableAlertEventId, usableAlertOrder, alertArrivedAt, alertSenderId, kind);
+            }
+          } catch (err) {
+            log.warn('[notification] desktop reply notification failed (non-fatal)', err);
+          }
+        } else if (
+          wantDesktop
+          && kind !== 'done'
+          && usableAlertEventId
+          && alertArrivedAt !== undefined
+          && (priorAlert?.matched === 'cross-window' || collapsedIntoInflight)
+        ) {
+          const anchorId = priorAlert?.matched === 'cross-window' ? priorAlert.anchorId : inflightPartner!.alertEventId;
+          const anchorOrder = priorAlert?.matched === 'cross-window' ? priorAlert.order : inflightPartner!.order;
+          rememberJoinedSender(desktopKey, anchorId, alertSenderId);
+          rememberAlert(
+            desktopKey,
+            usableAlertEventId,
+            anchorOrder,
+            alertArrivedAt,
+            alertSenderId,
+            kind,
+            true,
+            anchorId,
+          );
+        }
+        releasePending();
+        if (channels?.mobile === true && (kind !== 'done' || !wasReplyNotified(mobileKey, eventId))) {
+          try {
+            const waiting = kind === 'needs-reply' && !payload.remoteDeviceId
+              ? deps.pendingInteractionAlert?.(sessionId) : undefined;
+            const permission = waiting?.permission;
+            const question = permission ? undefined : waiting?.question;
+            const phoneEventId = (kind === 'done' ? undefined : usableAlertEventId)
+              ?? (permission ? `permission:${permission.requestId}` : question ? `question:${question.requestId}` : mobileEventId);
+            const accepted = sendMobileSessionNotify({
+              sessionId, title: notificationTitle, kind, generation, ...(detail ? { detail } : {}),
+              ...(fallbackBody ? { fallbackBody } : {}), ...(phoneEventId ? { eventId: phoneEventId } : {}),
+              ...(permission ? { permission } : {}), ...(question ? { question } : {}),
+              ...(kind === 'done' ? { reply: true } : {}),
+              ...(mobileTeammateBotId ? { teammateBotId: mobileTeammateBotId } : {}),
+              ...(preview?.teammateAvatar ? { teammateAvatar: preview.teammateAvatar } : {}),
+              ...(markAttention ? {} : { muteExempt: true }),
+              ...(payload.remoteDeviceId ? { remoteDeviceId: payload.remoteDeviceId } : {}),
+            });
+            if (kind === 'done' && accepted) {
+              rememberBoundedMapEntry(notifiedReplies, mobileKey, eventId ? { eventId } : { fallbackSentAt: Date.now() });
+            }
+          } catch (err) {
+            log.warn('[notification] mobile reply notification failed (non-fatal)', err);
+          }
+        }
+        if (wantFeishu && kind === 'done' && !wasReplyNotified(feishuKey, eventId)) {
+          const pendingKey = `${feishuKey}:${eventId ?? 'pending'}`;
+          if (!isFeishuReplyPending(feishuKey, eventId)) {
+            pendingFeishuReplies.add(pendingKey);
+            if (!eventId) pendingFeishuFallbacks.set(feishuKey, Date.now());
+            try {
+              const body = teammate ? notificationPreview(detail ?? '', 240, getNotificationImageLabel()) || fallbackBody : undefined;
+              const accepted = await sendFeishuMessage(feishuIm, notificationTitle, kind, body);
+              if (accepted) {
+                rememberBoundedMapEntry(notifiedReplies, feishuKey, eventId ? { eventId } : { fallbackSentAt: Date.now() });
+              }
+            } finally {
+              pendingFeishuReplies.delete(pendingKey);
+              if (!eventId) pendingFeishuFallbacks.delete(feishuKey);
+            }
+          }
+        }
+      })().catch((err) => log.warn('[notification] reply notification failed (non-fatal)', err))
+        .finally(() => interactionDelivery?.release());
+
+      if (wantFeishu && kind !== 'done') {
+        if (payload.inputHandoffRequestId) {
+          const ownership = getInputHandoffNoticeOwnership(sessionId, payload.inputHandoffRequestId);
+          if (!ownership || await ownership.catch(err => {
+            log.warn('[notification] handoff routing unavailable', err);
+            return true;
+          })) return;
+          if (!isDataOwnerBroadcastScopeCurrent(ownerScope) || getWindow()?.isFocused()
+            || isSessionNotificationsMutedSync(sessionId)) return;
+        }
+        await sendFeishuMessage(feishuIm, safeTitle, kind);
+      }
+    },
+  );
+}
+
+const SESSION_EVENT_KINDS: ReadonlySet<string> = new Set(['done', 'error', 'needs-reply']);
+const SESSION_ID_MAX_LENGTH = 256;
+const SESSION_TITLE_MAX_LENGTH = 1024;
+const ALERT_EVENT_ID_MAX_LENGTH = 256;
+
+function takeUsableAlertEventId(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const record = payload as { alertEventId?: unknown; kind?: unknown };
+  const id = record.alertEventId;
+  const usable = record.kind !== 'done'
+    && typeof id === 'string'
+    && id.length > 0
+    && id.length <= ALERT_EVENT_ID_MAX_LENGTH;
+  if (!usable && id !== undefined) delete record.alertEventId;
+  return usable ? id : undefined;
+}
+
+function assertValidSessionEventPayload(
+  payload: unknown,
+): asserts payload is ShowSessionEventPayload {
+  const p = payload as Partial<ShowSessionEventPayload> | null;
+  if (
+    !p ||
+    typeof p !== 'object' ||
+    typeof p.sessionId !== 'string' ||
+    p.sessionId.length === 0 ||
+    p.sessionId.length > SESSION_ID_MAX_LENGTH ||
+    typeof p.title !== 'string' ||
+    p.title.length > SESSION_TITLE_MAX_LENGTH ||
+    typeof p.kind !== 'string' ||
+    !SESSION_EVENT_KINDS.has(p.kind) ||
+    (p.channels !== undefined && (typeof p.channels !== 'object' || p.channels === null)) ||
+    (p.markAttention !== undefined && typeof p.markAttention !== 'boolean') ||
+    (p.remoteDeviceId !== undefined && (typeof p.remoteDeviceId !== 'string'
+      || p.remoteDeviceId.length === 0 || p.remoteDeviceId.length > SESSION_ID_MAX_LENGTH)) ||
+    (p.inputHandoffRequestId !== undefined && (
+      p.kind !== 'needs-reply' || typeof p.inputHandoffRequestId !== 'string'
+      || p.inputHandoffRequestId.length === 0 || p.inputHandoffRequestId.length > 256
+    ))
+  ) {
+    throw new TypeError('invalid session event payload');
+  }
+}
+
+function showDesktopToast(
+  safeTitle: string, kind: SessionEventKind, onClick: () => void, previewBody?: string,
+  teammate = false, avatarJpeg?: string, keepSystemSound = false, replyKey?: string,
+  interaction?: InteractionNotification,
+): boolean {
+  const body = previewBody ?? getSessionNotificationBody(kind);
+
+  if (isLocalPrivacyScreenActive()) {
+    interaction?.release();
+    return false;
+  }
+
+  if (!Notification.isSupported()) {
+    interaction?.release();
+    log.warn('[notification] Notification.isSupported() === false, skip');
+    return false;
+  }
+
+  const avatar = avatarJpeg ? nativeImage.createFromBuffer(Buffer.from(avatarJpeg, 'base64')) : undefined;
+  const notif = new Notification({
+    title: teammate && safeTitle.trim().toLowerCase() === 'cindy'
+      ? CLIENT_NOTIFICATION_NAME : `${CLIENT_NOTIFICATION_NAME} · ${safeTitle}`,
+    body,
+    silent: !keepSystemSound && shouldSilenceTaskNotification(kind),
+    ...(avatar && !avatar.isEmpty() ? { icon: avatar } : devNotificationIcon ? { icon: devNotificationIcon } : {}),
+  });
+  const replyScope = replyKey ? replyNotificationScopes.get(replyKey) ?? {
+    active: new Set<Notification>(), nextOrder: 0, shownOrder: 0,
+  } as ReplyNotificationScope : undefined;
+  const replyOrder = replyScope ? ++replyScope.nextOrder : 0;
+  if (replyScope && replyKey) {
+    replyScope.active.add(notif);
+    replyNotificationScopes.set(replyKey, replyScope);
+  }
+
+  const release = () => {
+    interaction?.release();
+    if (replyScope && replyKey) {
+      replyScope.active.delete(notif);
+      if (replyScope.latest?.notification === notif) delete replyScope.latest;
+      if (replyScope.active.size === 0 && replyNotificationScopes.get(replyKey) === replyScope) {
+        replyNotificationScopes.delete(replyKey);
+      }
+    }
+  };
+  const dismiss = () => {
+    try { dismissLocalDesktopNotification(notif); }
+    catch (error) { log.warn('[notification] failed to dismiss notification:', error); }
+  };
+
+  notif.on('click', () => {
+    onClick();
+  });
+  notif.on('failed', (_e, error) => {
+    log.warn('[notification] failed to show:', error);
+  });
+  if (interaction) {
+    interaction.dismiss = dismiss;
+    notif.on('show', () => { if (!interaction.active) dismiss(); });
+  }
+  if (replyScope) {
+    notif.on('show', () => {
+      if (!replyScope.active.has(notif) || replyOrder < replyScope.shownOrder) {
+        dismiss();
+        return;
+      }
+      const previous = replyScope.latest;
+      replyScope.latest = { notification: notif, dismiss };
+      replyScope.shownOrder = replyOrder;
+      if (previous?.notification !== notif) previous?.dismiss();
+    });
+  }
+  return showLocalDesktopNotification(notif, release);
+}
+
+async function sendFeishuMessage(
+  feishuIm: FeishuIM,
+  safeTitle: string,
+  kind: SessionEventKind,
+  teammateBody?: string,
+): Promise<boolean> {
+  const ownerOpenId = feishuIm.getOwnerOpenId();
+  if (!ownerOpenId) {
+    log.warn('[notification] feishu skipped: no bot owner bound (user must DM the bot once)');
+    return false;
+  }
+  try {
+    if (teammateBody) {
+      await feishuIm.sendText(ownerOpenId, `${safeTitle}\n${teammateBody}`);
+    } else {
+      await feishuIm.sendMarkdownText(
+        ownerOpenId,
+        getSessionExternalNotificationText(safeTitle, kind),
+      );
+    }
+    return true;
+  } catch (err) {
+    const r = (err as { response?: { data?: unknown; status?: number } }).response;
+    log.warn(
+      `[notification] feishu send failed status=${r?.status ?? 'n/a'} body=${JSON.stringify(r?.data ?? null)} target=...${ownerOpenId.slice(-8)}`,
+    );
+    return false;
+  }
+}

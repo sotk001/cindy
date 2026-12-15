@@ -1,0 +1,755 @@
+import { copilotModelsUrl, openAiSpecializedModelDefaults } from './modelDiscovery.js';
+import { previousModelGenerations, generationCapabilities } from './modelGeneration.js';
+import { alignModelApiRoute, providerInterfaceModelRoute, hasDeclaredProviderInterface, providerBaseUrlForApi } from './providerInterfaceRoutes.js';
+import { defaultWireProtocol, providerWireProtocolForApi } from './wireProtocol.js';
+import { nativeModelAgents } from './modelProtocol.js';
+import { isMimoTokenPlanProvider } from './mimoPresentation.js';
+import { resolveCatalogModelNativeApi, resolveModelNativeApi } from './modelRegistry.js';
+import { providerEndpointBindings, bindProviderEndpoint, bindProviderPresetRuntime, canonicalProviderEndpoint } from './providerEndpointTemplate.js';
+import { PI_MODEL_APIS, isProviderVideoApi } from "./types.js";
+import { providerModelRecord, providerModelGenerationRecord, providerPresetModelRecord, providerModelMetadata } from "./providerModelCatalog.js";
+import { BUNDLED_CATALOG, BUILTIN_PROVIDERS } from './builtin.js';
+import { providerMediaField } from "./providerMediaModels.js";
+import {
+  expandedRegistryEntries,
+  resolveModelMetadata,
+  applyModelMetadata,
+  mergeModelMetadata,
+  pickModelMetadata,
+  catalogModelMetadata,
+  runtimeUserModelMetadata,
+  findBaseModel,
+  type ModelMetadata,
+} from "./modelMetadataLayers.js";
+import {
+  piNativeCatalogModelDefaults,
+  piNativeCatalogRouteMatches,
+} from "./piNativeCatalog.js";
+
+import type {
+  AgentKind,
+  CatalogModel,
+  CustomProviderConfig,
+  Effort,
+  Provider,
+  ProviderRuntimeModelConfig,
+  ProviderWireProtocol,
+  RoutingDescriptor,
+} from "./types.js";
+import type { ModelRegistry } from "./modelAccessBean.js";
+import { isLoopbackProviderUrl } from "./provider-url.js";
+import {
+  clampEffortToSupported,
+  modelDefaultEffort,
+  defaultEffortForCapabilities,
+} from "./effortResolution.js";
+
+export const DEFAULT_CUSTOM_CONTEXT_WINDOW = 500_000;
+
+export const LEGACY_XAI_CUSTOM_PROVIDER_RUNTIME_ID = "custom:xai";
+export const XAI_API_CUSTOM_PROVIDER_ID = "xai-api";
+
+export function runtimeCustomProviderId(providerId: string): string {
+  return providerId === "xai"
+    ? LEGACY_XAI_CUSTOM_PROVIDER_RUNTIME_ID
+    : providerId;
+}
+
+export function storedCustomProviderId(providerId: string): string {
+  return providerId === LEGACY_XAI_CUSTOM_PROVIDER_RUNTIME_ID
+    ? "xai"
+    : providerId;
+}
+
+function withoutTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === "/") end -= 1;
+  return value.slice(0, end);
+}
+
+function isOfficialXaiApiUpstream(upstream: string | undefined): boolean {
+  try {
+    const url = new URL(upstream ?? "");
+    return (
+      url.protocol === "https:" &&
+      url.hostname === "api.x.ai" &&
+      (url.pathname === "/v1" || url.pathname === "/v1/")
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function projectXaiApiImageModels(
+  providers: readonly Provider[],
+): readonly Provider[] {
+  const xaiSource = providers.find((provider) => provider.id === "xai");
+  if (
+    !xaiSource?.imageModels?.length ||
+    !providers.some((provider) => provider.id === XAI_API_CUSTOM_PROVIDER_ID)
+  ) {
+    return providers;
+  }
+  const sourceImageModels = xaiSource.imageModels;
+  let changed = false;
+  const projected = providers.map((provider) => {
+    if (
+      provider.id !== XAI_API_CUSTOM_PROVIDER_ID ||
+      provider.source !== "user" ||
+      provider.auth.method !== "apiKey" ||
+      provider.imageModels?.length ||
+      !Object.values(provider.routing).some((routing) =>
+        isOfficialXaiApiUpstream(routing?.upstream),
+      )
+    ) {
+      return provider;
+    }
+    changed = true;
+    return { ...provider, imageModels: [...sourceImageModels] };
+  });
+  return changed ? projected : providers;
+}
+
+export function xaiApiOfficialRuntimeAgents(
+  provider: Provider | undefined,
+): readonly AgentKind[] {
+  if (!provider) return [];
+  return AGENT_ORDER.filter((agent) =>
+    isOfficialXaiApiUpstream(provider.routing[agent]?.upstream),
+  );
+}
+
+interface RegistryEffortMetadata {
+  efforts: Effort[];
+  defaultEffort: Effort | null;
+}
+
+function toRegistryEffortMetadata(
+  entry: {
+    efforts?: readonly Effort[];
+    defaultEffort?: Effort | null;
+    perAgent?: Partial<
+      Record<
+        string,
+        { efforts?: readonly Effort[]; defaultEffort?: Effort | null }
+      >
+    >;
+  },
+  agent: AgentKind,
+): RegistryEffortMetadata | undefined {
+  const perAgent = entry.perAgent?.[agent];
+  const efforts = perAgent?.efforts ?? entry.efforts;
+  if (!efforts) return undefined;
+  const declaredDefault = modelDefaultEffort(entry);
+  const defaultEffort =
+    efforts.length === 0 || declaredDefault === null
+      ? null
+      : declaredDefault !== undefined
+        ? (clampEffortToSupported(declaredDefault, efforts) as Effort)
+        : defaultEffortForCapabilities(efforts);
+  return { efforts: [...efforts], defaultEffort };
+}
+
+function consensusRegistryEffortMetadata(
+  entries: readonly ModelRegistry["models"][number][],
+  agent: AgentKind,
+): RegistryEffortMetadata | undefined {
+  const uniqueEntries = [
+    ...new Map(entries.map((entry) => [entry.id, entry])).values(),
+  ];
+  const metadata = uniqueEntries.map((entry) =>
+    toRegistryEffortMetadata(entry, agent),
+  );
+  const first = metadata[0];
+  if (
+    !first ||
+    metadata.some(
+      (value) =>
+        !value ||
+        value.defaultEffort !== first.defaultEffort ||
+        value.efforts.length !== first.efforts.length ||
+        value.efforts.some((effort, index) => effort !== first.efforts[index]),
+    )
+  ) {
+    return undefined;
+  }
+  return first;
+}
+
+function registryEffortMetadata(
+  registry: ModelRegistry | null | undefined,
+  modelId: string,
+  agent: AgentKind,
+): RegistryEffortMetadata | undefined {
+  if (agent === "pi" || !registry) return undefined;
+
+  const exactMatches = expandedRegistryEntries(registry).filter((entry) =>
+    entry.routes.some(
+      (route) =>
+        route.agents.includes(agent) &&
+        (entry.id === modelId || route.modelId === modelId),
+    ),
+  );
+  if (exactMatches.length > 0) {
+    return consensusRegistryEffortMetadata(exactMatches, agent);
+  }
+
+  const stripped = new Set<string>();
+  for (const prefix of ["openai/", "xd/", "chatgpt/"]) {
+    if (modelId.startsWith(prefix)) stripped.add(modelId.slice(prefix.length));
+  }
+  if (stripped.size === 0) return undefined;
+  const fallbackMatches = expandedRegistryEntries(registry).filter((entry) =>
+    entry.routes.some(
+      (route) =>
+        route.agents.includes(agent) &&
+        (stripped.has(entry.id) || stripped.has(route.modelId)),
+    ),
+  );
+  return consensusRegistryEffortMetadata(fallbackMatches, agent);
+}
+
+function registrySupportsFastMode(
+  registry: ModelRegistry | null | undefined,
+  modelId: string,
+  agent: AgentKind,
+): boolean {
+  if (agent !== "codex" || !registry) return false;
+
+  const matches = expandedRegistryEntries(registry).filter((entry) =>
+    entry.routes.some(
+      (route) => route.agents.includes(agent) && route.modelId === modelId,
+    ),
+  );
+  return (
+    matches.length > 0 &&
+    matches.every(
+      (entry) =>
+        (entry.perAgent?.[agent]?.supportsFastMode ??
+          entry.supportsFastMode) === true,
+    )
+  );
+}
+
+const AGENT_ORDER: readonly AgentKind[] = ["claude-code", "codex", "pi"];
+
+function toCatalogModel(
+  m: ProviderRuntimeModelConfig,
+  providerId: string,
+  agent: AgentKind,
+  modelRegistry: ModelRegistry | null | undefined,
+  providerDefaults?: ModelMetadata,
+  metadataProviderId = providerId,
+  generationDefaults?: ModelMetadata,
+  liveMetadata?: ModelMetadata,
+): CatalogModel {
+  const discoveredMetadata = liveMetadata
+    ? mergeModelMetadata(m.discoveredMetadata, liveMetadata) : m.discoveredMetadata;
+  const efforts: Effort[] =
+    m.reasoning === true
+      ? [...(m.reasoningEfforts ?? [])]
+      : [];
+  const registryEfforts =
+    m.reasoning !== undefined || (modelRegistry?.schemaVersion ?? 0) >= 4
+      ? undefined
+      : registryEffortMetadata(modelRegistry, m.id, agent);
+  const supportsFastMode =
+    (modelRegistry?.schemaVersion ?? 0) < 4 &&
+    registrySupportsFastMode(modelRegistry, m.id, agent);
+  const effectiveEfforts = registryEfforts?.efforts ?? efforts;
+  const defaultEffort =
+    registryEfforts !== undefined
+      ? registryEfforts.defaultEffort
+      : m.reasoning === true &&
+          m.reasoningDefaultEffort &&
+          effectiveEfforts.includes(m.reasoningDefaultEffort)
+        ? m.reasoningDefaultEffort
+        : defaultEffortForCapabilities(effectiveEfforts);
+  const model: CatalogModel = {
+    userModelConfig: { ...m },
+    id: m.id,
+    discoveredMetadata,
+    ...(m.discoveredSource ? { discoveredSource: m.discoveredSource } : {}),
+    ...(m.opaqueModelId ? { opaqueModelId: true as const } : {}),
+    ...(m.discoveredCost ? { cost: m.discoveredCost } : {}),
+    nameExplicit: m.nameExplicit,
+    name: m.name,
+    ...(agent === "pi" && m.piApi ? { piApi: m.piApi } : {}),
+    ...(m.route ? { route: { ...m.route } } : {}),
+    contextWindow: m.contextWindow ?? DEFAULT_CUSTOM_CONTEXT_WINDOW,
+    ...(m.contextWindow !== undefined ? { contextWindowVerified: true } : {}),
+    ...(m.contextWindow !== undefined ? { contextWindowExplicit: true } : {}),
+    efforts: effectiveEfforts,
+    defaultEffort,
+    group: `custom:${providerId}`,
+    defaultEnabled: m.defaultEnabled ?? true,
+    ...(m.supportsImageInput === true ? { supportsImageInput: true } : {}),
+    ...(m.thinkingToggle === true ? { thinkingToggle: true } : {}),
+    ...(supportsFastMode ? { supportsFastMode: true } : {}),
+  };
+  const user = runtimeUserModelMetadata(m);
+  const resolved =
+    (modelRegistry?.schemaVersion ?? 0) >= 4 ||
+    m.discoveredMetadata || liveMetadata || m.selectedInterface ||
+    providerDefaults || (generationDefaults && Object.keys(generationDefaults).length > 0)
+      ? resolveModelMetadata(
+          modelRegistry ?? undefined,
+          metadataProviderId,
+          m.id,
+          discoveredMetadata,
+          pickModelMetadata(user),
+          agent,
+          providerDefaults,
+          undefined,
+          generationDefaults,
+          m.selectedInterface?.defaults,
+        )
+      : pickModelMetadata(user);
+  const effortsDeclared =
+    agent === "pi" ||
+    m.reasoning !== undefined ||
+    registryEfforts !== undefined ||
+    resolved.efforts !== undefined;
+  const projected = applyModelMetadata(model, resolved);
+  return effortsDeclared ? projected : { ...projected, effortsUnknown: true };
+}
+
+export { defaultWireProtocol };
+
+function toRouting(
+  agent: AgentKind,
+  baseUrl: string,
+  requestPath: string | undefined,
+  headers: Record<string, string> | undefined,
+  headersState: "configured" | "unknown" | undefined,
+  strategy: "api-key-header" | "oauth-token" | "oauth-passthrough" | "provider-oauth-header" | "none",
+  modelsUrl?: string,
+  wireProtocol?: ProviderWireProtocol,
+  piCatalogProviderId?: string,
+  supportsImageGeneration?: boolean,
+): RoutingDescriptor {
+  const r: RoutingDescriptor = {
+    upstream: baseUrl,
+    authStrategy: strategy,
+    ...(agent === "codex" && strategy !== "oauth-passthrough" &&
+    (wireProtocol ?? defaultWireProtocol(agent)) === "openai-responses"
+      ? { supportsResponsesCustomTools: false }
+      : {}),
+    ...(agent === "codex" && supportsImageGeneration === true
+      ? { supportsImageGeneration: true }
+      : {}),
+    ...(strategy === "none" &&
+    (!isLoopbackProviderUrl(baseUrl) ||
+      (modelsUrl !== undefined && !isLoopbackProviderUrl(modelsUrl)))
+      ? { disabled: true }
+      : {}),
+    ...(requestPath ? { requestPath } : {}),
+    ...(wireProtocol &&
+    (agent === "pi" || wireProtocol !== defaultWireProtocol(agent))
+      ? { wireProtocol }
+      : {}),
+  };
+  if (headers && Object.keys(headers).length > 0) {
+    r.headerOverride = { ...headers };
+    r.headerOverrideState = "configured";
+  } else if (headersState === "unknown") {
+    r.headerOverrideState = "unknown";
+  }
+  if (modelsUrl) r.modelsUrl = modelsUrl;
+  if (piCatalogProviderId) r.piCatalogProviderId = piCatalogProviderId;
+  return r;
+}
+
+export interface BuildUserProviderOptions {
+  modelRegistry?: ModelRegistry | null;
+  presets?: readonly import("./types.js").ProviderPreset[];
+  getDiscoveredModelMetadata?: (
+    agent: AgentKind,
+    model: ProviderRuntimeModelConfig,
+    routing: RoutingDescriptor,
+  ) => (ModelMetadata & Pick<CatalogModel, 'supportsUltrafastMode'>) | undefined;
+}
+
+export function buildUserProvider(
+  config: CustomProviderConfig,
+  options: BuildUserProviderOptions = {},
+): Provider {
+  const runtimeProviderId = runtimeCustomProviderId(config.id);
+  const oauth = config.auth?.method === "oauth" ? config.auth.oauth : undefined;
+  const nativeCodex = config.auth?.method === "oauth" && config.auth.native === "codex";
+  const native = config.auth?.method === "oauth" ? config.auth.native : undefined;
+  const isOAuth = oauth !== undefined || !!native;
+  const noAuth = config.auth?.method === "none";
+  const strategy = nativeCodex ? "oauth-passthrough" : native ? "provider-oauth-header" : isOAuth ? "oauth-token" : noAuth ? "none" : "api-key-header";
+  const routing: Partial<Record<AgentKind, RoutingDescriptor>> = {};
+  const models: Partial<Record<AgentKind, CatalogModel[]>> = {};
+  const agents: AgentKind[] = [];
+  for (const agent of AGENT_ORDER) {
+    const rt = config.runtimes[agent];
+    if (!rt) continue;
+    agents.push(agent);
+    const preset = options.presets?.find(
+      (preset) => preset.id === rt.catalogPresetId,
+    );
+    const presetRuntimeSource = preset?.runtimes[agent];
+    const presetBindings = presetRuntimeSource
+      ? providerEndpointBindings(presetRuntimeSource.baseUrl, rt.baseUrl) : null;
+    const presetRuntime = presetRuntimeSource && presetBindings
+      ? bindProviderPresetRuntime(presetRuntimeSource, rt.baseUrl) : presetRuntimeSource;
+    const resolvedBaseUrl = presetBindings && presetRuntimeSource
+      ? bindProviderEndpoint(presetRuntimeSource.baseUrl, presetBindings, rt.baseUrl)
+      : rt.baseUrl;
+    routing[agent] = toRouting(
+      agent,
+      resolvedBaseUrl,
+      rt.requestPath,
+      rt.headers,
+      rt.headersState,
+      strategy,
+      presetRuntime?.modelsUrl ?? rt.modelsUrl,
+      rt.wireProtocol,
+      rt.piCatalogProviderId,
+      rt.supportsImageGeneration,
+    );
+    if (rt.catalogPresetId) routing[agent]!.catalogPresetId = rt.catalogPresetId;
+    if (rt.imageApi === "openai-images") routing[agent]!.imageApi = rt.imageApi;
+    if (isProviderVideoApi(rt.videoApi)) routing[agent]!.videoApi = rt.videoApi;
+    const followsPreset =
+      presetRuntime &&
+      withoutTrailingSlashes(resolvedBaseUrl) ===
+        withoutTrailingSlashes(presetRuntime.baseUrl) &&
+      (rt.wireProtocol ?? defaultWireProtocol(agent)) ===
+        (presetRuntime.wireProtocol ?? defaultWireProtocol(agent)) &&
+      (rt.requestPath ?? "") === (presetRuntime.requestPath ?? "");
+    if (followsPreset && preset && rt.models.every(model => !model.route?.baseUrl ||
+        withoutTrailingSlashes(model.route.baseUrl) === withoutTrailingSlashes(resolvedBaseUrl))) {
+      routing[agent]!.usagePresetId = preset.id;
+    } else if (rt.models.length > 0 && rt.models.every((model) =>
+      model.discoveredSource?.kind === 'magpie' &&
+      (!model.route?.baseUrl ||
+        withoutTrailingSlashes(model.route.baseUrl) === withoutTrailingSlashes(resolvedBaseUrl)))) {
+      routing[agent]!.usagePresetId = 'magpie';
+    }
+    const discoverCopilotRoute = rt.catalogPresetId === 'github-copilot' && !rt.requestPath
+      && !!copilotModelsUrl(resolvedBaseUrl);
+    const presetApis = new Set<ProviderRuntimeModelConfig['api']>(followsPreset ? presetRuntime.models.map(model => model.api ?? model.piApi) : []);
+    const presetApi = presetApis.size === 1 ? [...presetApis][0] : undefined;
+    const interfaceRegistry = options.modelRegistry ?? BUNDLED_CATALOG.modelRegistry;
+    const openCodeInferenceBase = preset?.id === 'opencode' ? 'https://opencode.ai/inference/openai/v1'
+      : preset?.id === 'opencode-go' ? 'https://opencode.ai/inference/go/openai/v1' : undefined;
+    const bundledOpenCodeRuntime = openCodeInferenceBase
+      ? BUNDLED_CATALOG.presets?.find(item => item.id === preset?.id)?.runtimes[agent]
+      : undefined;
+    const followsBundledOpenCode = bundledOpenCodeRuntime &&
+      withoutTrailingSlashes(resolvedBaseUrl) === withoutTrailingSlashes(bundledOpenCodeRuntime.baseUrl) &&
+      (rt.wireProtocol ?? defaultWireProtocol(agent)) === (bundledOpenCodeRuntime.wireProtocol ?? defaultWireProtocol(agent));
+    const registrySources = [BUNDLED_CATALOG.modelRegistry, options.modelRegistry].filter(
+      (source): source is ModelRegistry => source != null,
+    );
+    const publicGenerationCandidates = registrySources.flatMap(source =>
+      (source.baseModels ?? []).flatMap(base => {
+        const protocol = resolveCatalogModelNativeApi(source, base.id);
+        return [base.id, ...base.aliases].map(id => ({ id, protocol, metadata: base.defaults }));
+      }),
+    );
+    const presetGenerationModels = followsPreset ? [...new Set(rt.models.flatMap(model =>
+      previousModelGenerations(model.id, presetRuntime.models, candidate => candidate.id),
+    ))] : [];
+    const generationModels = [...presetGenerationModels, ...rt.models];
+    const resolvedModels = generationModels.map((storedModel) => {
+      const interfaceDefault = (options.modelRegistry?.schemaVersion ?? 0) < 6 && followsPreset && !storedModel.api && !storedModel.piApi && !storedModel.route
+        ? presetRuntime.models.find(model => model.id === storedModel.id) : undefined;
+      const configuredModel = interfaceDefault ? { ...storedModel,
+        ...(interfaceDefault.api ? { api: interfaceDefault.api } : {}),
+        ...(agent === 'pi' && interfaceDefault.piApi ? { piApi: interfaceDefault.piApi } : {}),
+        ...(interfaceDefault.route ? { route: { ...interfaceDefault.route } } : {}),
+      } : storedModel;
+      const boundConfiguredModel = configuredModel.route
+        ? { ...configuredModel, route: {
+          ...configuredModel.route,
+          baseUrl: canonicalProviderEndpoint(presetRuntimeSource?.baseUrl ?? '', configuredModel.route.baseUrl)
+            ?? configuredModel.route.baseUrl,
+        } }
+        : configuredModel;
+      const interfaceModel = rt.requestPath ? boundConfiguredModel : providerInterfaceModelRoute(
+        boundConfiguredModel, agent, rt.catalogPresetId, resolvedBaseUrl, false, interfaceRegistry,
+      );
+      const bundledModel = followsPreset && followsBundledOpenCode && !rt.requestPath &&
+        !interfaceModel.api && !interfaceModel.piApi && !interfaceModel.route && !interfaceModel.interfaceUnavailable &&
+        (!storedModel.interfaceId || storedModel.interfaceId === 'auto')
+        ? bundledOpenCodeRuntime.models.find(model => model.id === storedModel.id && model.route?.baseUrl === openCodeInferenceBase)
+        : undefined;
+      let routedModel = interfaceModel;
+      if (bundledModel) {
+        const registryRoutes = interfaceRegistry?.models.flatMap(entry => entry.routes
+          .filter(route => route.providerId === rt.catalogPresetId && route.modelId === storedModel.id)
+          .map(route => ({ route, retired: entry.status === 'retired' }))) ?? [];
+        const registryControlsRoute = registryRoutes.length > 1 || registryRoutes.some(({ route, retired }) =>
+          retired || route.interfaces !== undefined || (agent !== 'pi' && !route.agents.includes(agent)),
+        ) || interfaceRegistry?.interfaceProfiles?.some(profile => profile.providerId === rt.catalogPresetId &&
+          (profile.modelIds?.includes(storedModel.id) || (profile.retired && !profile.modelIds &&
+            [...profile.inputBaseUrls, profile.baseUrl].some(url =>
+              withoutTrailingSlashes(url) === withoutTrailingSlashes(resolvedBaseUrl),
+            ))));
+        routedModel = registryControlsRoute
+          ? { ...interfaceModel, interfaceUnavailable: true }
+          : { ...interfaceModel, api: bundledModel.api, route: bundledModel.route };
+      }
+      const m = rt.requestPath ? routedModel : alignModelApiRoute(
+        routedModel, resolvedBaseUrl, rt.wireProtocol ?? defaultWireProtocol(agent),
+      );
+      const presetModel = followsPreset
+        ? presetRuntime.models.find((model) => model.id === m.id) ?? bundledModel
+        : undefined;
+      const sameRoute =
+        m.route?.baseUrl === presetModel?.route?.baseUrl &&
+        m.route?.wireProtocol === presetModel?.route?.wireProtocol &&
+        m.route?.requestPath === presetModel?.route?.requestPath;
+      const presetDefaults =
+        presetModel && sameRoute
+          ? mergeModelMetadata(presetModel.discoveredMetadata, pickModelMetadata({
+              ...presetModel,
+              efforts:
+                presetModel.reasoning === false
+                  ? []
+                  : presetModel.reasoningEfforts,
+              defaultEffort: presetModel.reasoningDefaultEffort,
+            }))
+          : undefined;
+      const catalogDefaults =
+        agent === "pi" && rt.piCatalogProviderId && !m.route &&
+        piNativeCatalogRouteMatches(rt.piCatalogProviderId, resolvedBaseUrl, rt.wireProtocol)
+          ? piNativeCatalogModelDefaults(rt.piCatalogProviderId, m.id)
+          : undefined;
+      const wire = m.route?.wireProtocol ?? rt.wireProtocol ?? defaultWireProtocol(agent);
+      const imported = !(m.route?.requestPath ?? rt.requestPath)
+        ? providerModelRecord(m.id, m.route?.baseUrl ?? resolvedBaseUrl,
+            m.api ?? (agent === 'pi' ? m.piApi ?? wire : wire),
+            !m.api && !m.piApi && !m.route)
+          ?? (hasDeclaredProviderInterface(m, agent, rt.catalogPresetId, resolvedBaseUrl, options.modelRegistry ?? BUNDLED_CATALOG.modelRegistry)
+            ? providerPresetModelRecord(rt.catalogPresetId, m.id, undefined, m.route?.baseUrl ?? resolvedBaseUrl) : undefined)
+          ?? (followsPreset && sameRoute && m.api && presetModel?.api === m.api
+            ? providerPresetModelRecord(preset?.id, m.id, m.api, m.route?.baseUrl ?? resolvedBaseUrl) : undefined)
+          ?? providerModelGenerationRecord(m.id, m.route?.baseUrl ?? resolvedBaseUrl, m.api ?? m.piApi ?? wire, followsPreset ? preset?.id : undefined)
+        : undefined;
+      const keepExistingApi = imported?.inheritedFrom && registrySources.some(source => findBaseModel(source, m.id));
+      const discoveredApi = m.discoveredMetadata?.nativeApi;
+      const copilotApi = discoverCopilotRoute && !m.api && !m.piApi && !m.route
+        && !presetModel && (!imported || imported.inheritedFrom)
+        && (discoveredApi === 'openai-responses' || discoveredApi === 'openai-completions' || discoveredApi === 'anthropic-messages')
+        ? discoveredApi : undefined;
+      const importedApi = copilotApi ?? (imported && !keepExistingApi &&
+        PI_MODEL_APIS.some(api => api === imported.execution.pi.api)
+          ? imported.execution.pi.api as NonNullable<ProviderRuntimeModelConfig['piApi']>
+          : !m.route && presetApi ? presetApi
+          : wire === 'google-generative-ai' ? 'google-generative-ai' : undefined);
+      const protocol = m.api ?? m.piApi ?? importedApi ?? (wire === 'openai-chat' ? 'openai-completions' : wire);
+      return { storedModel, m, sameRoute, presetDefaults, catalogDefaults, wire, imported, importedApi, protocol };
+    });
+    models[agent] = resolvedModels.slice(generationModels.length - rt.models.length).map(({
+      storedModel, m, sameRoute, presetDefaults, catalogDefaults, wire, imported, importedApi, protocol,
+    }) => {
+      const generationCandidates: Array<{ id: string; metadata: ModelMetadata }> =
+        publicGenerationCandidates.filter(candidate => candidate.protocol === protocol);
+      if (imported?.inheritedFrom && imported.execution.pi.api === protocol) generationCandidates.push({
+        id: imported.inheritedFrom, metadata: providerModelMetadata(imported),
+      });
+      for (const resolvedCandidate of previousModelGenerations(m.id, resolvedModels, candidate => candidate.m.id)) {
+        const { m: candidate, protocol: candidateProtocol } = resolvedCandidate;
+        if (candidateProtocol !== protocol ||
+            withoutTrailingSlashes(candidate.route?.baseUrl ?? resolvedBaseUrl) !== withoutTrailingSlashes(m.route?.baseUrl ?? resolvedBaseUrl) ||
+            (candidate.route?.requestPath ?? rt.requestPath) !== (m.route?.requestPath ?? rt.requestPath)) continue;
+        const candidateRow = providerModelRecord(candidate.id, candidate.route?.baseUrl ?? resolvedBaseUrl, candidateProtocol);
+        generationCandidates.push({ id: candidate.id, metadata: mergeModelMetadata(
+          ...registrySources.map(source => resolveCatalogModelNativeApi(source, candidate.id) === candidateProtocol
+            ? findBaseModel(source, candidate.id)?.defaults : undefined),
+          candidateRow ? providerModelMetadata(candidateRow) : undefined,
+          candidate.discoveredMetadata,
+          runtimeUserModelMetadata(candidate),
+        ) });
+      }
+      const generationDefaults = mergeModelMetadata(
+        ...previousModelGenerations(m.id, generationCandidates, candidate => candidate.id)
+          .map(candidate => generationCapabilities(candidate.metadata)),
+      );
+      const exactRelayDefaults = imported?.inheritedFrom === m.id && !registrySources.some(source =>
+        findBaseModel(source, m.id) || source?.models.some(entry =>
+          entry.id === m.id || entry.routes.some(route => route.modelId === m.id),
+        ),
+      ) ? mergeModelMetadata(providerModelMetadata(imported), {
+        defaultEffort: m.discoveredMetadata?.defaultEffort,
+      }) : undefined;
+      const baseDefaults = (imported || catalogDefaults)
+        ? findBaseModel(options.modelRegistry ?? BUNDLED_CATALOG.modelRegistry, m.id)?.defaults
+        : undefined;
+      const openAiSpecialized = openAiSpecializedModelDefaults(m.id, m.route?.baseUrl ?? resolvedBaseUrl);
+      const defaults = imported || catalogDefaults || presetDefaults || openAiSpecialized
+        ? mergeModelMetadata(
+            openAiSpecialized,
+            imported && !imported.inheritedFrom ? providerModelMetadata(imported) : exactRelayDefaults,
+            catalogDefaults,
+            baseDefaults?.mode === 'realtime' ? { modalities: baseDefaults.modalities } : undefined,
+            presetDefaults,
+          )
+        : undefined;
+      const registry = options.modelRegistry ?? undefined;
+      const resolveDeclaration = (source: ModelRegistry | undefined) => {
+        const baseModel = findBaseModel(source, m.id);
+        const routeNativeApi = resolveModelNativeApi(source, config.id, m.id, projected.mode);
+        return routeNativeApi !== undefined ? routeNativeApi
+          : resolveCatalogModelNativeApi(source, baseModel?.id ?? m.id, projected.mode);
+      };
+      const liveMetadata = options.getDiscoveredModelMetadata?.(agent, m, routing[agent]!);
+      const projected = toCatalogModel(
+        m,
+        m.selectedInterface?.providerId ?? (followsPreset && sameRoute ? preset!.id : config.id),
+        agent,
+        options.modelRegistry ?? (m.selectedInterface ? BUNDLED_CATALOG.modelRegistry : undefined),
+        defaults,
+        nativeCodex ? 'openai' : undefined,
+        generationDefaults,
+        liveMetadata,
+      );
+      const currentDeclaration = resolveDeclaration(registry);
+      const declaration = currentDeclaration !== undefined ? currentDeclaration
+        : projected.nativeApi !== undefined ? projected.nativeApi
+        : resolveDeclaration(BUNDLED_CATALOG.modelRegistry);
+      const nativeApi = providerMediaField(projected.mode) && storedModel.nativeApi !== undefined
+        ? storedModel.nativeApi : declaration;
+      return {
+        ...(imported?.cost ? { cost: imported.cost } : {}),
+        ...projected,
+        ...(openAiSpecialized?.mode === 'web_search'
+          ? { mode: openAiSpecialized.mode, interfaceUnavailable: true } : {}),
+        ...(agent === 'pi' && m.thinkingToggle === undefined && m.reasoning !== false &&
+          projected.efforts.length === 0 && imported?.thinkingToggle && !imported.inheritedFrom &&
+          imported === providerModelRecord(m.id, m.route?.baseUrl ?? resolvedBaseUrl, m.api ?? m.piApi ?? wire)
+          ? { thinkingToggle: true } : {}),
+        ...(m.interfaceUnavailable ? { interfaceUnavailable: true, availableInterfaces: m.availableInterfaces } : {}),
+        ...(m.selectedInterface ? { selectedInterface: { ...m.selectedInterface, defaults: catalogModelMetadata(projected) }, availableInterfaces: m.availableInterfaces,
+          ...(m.selectedInterface.nativeApis !== undefined ? { nativeApis: m.selectedInterface.nativeApis } : {}) } : {}),
+        ...(agent === 'codex' && nativeCodex
+          ? { supportsUltrafastMode: storedModel.supportsUltrafastMode === true }
+          : agent === 'codex' && liveMetadata?.supportsUltrafastMode !== undefined
+            ? { supportsUltrafastMode: projected.supportsFastMode === true && liveMetadata.supportsUltrafastMode }
+            : {}),
+        ...(nativeApi !== undefined ? { nativeApi } : {}),
+        userModelConfig: structuredClone(storedModel),
+        ...(m.api ? { api: m.api, ...(agent === 'pi' ? { piApi: m.api } : {}) } : {}),
+        ...(importedApi && !m.piApi && !m.api ? {
+          api: importedApi, ...(agent === 'pi' ? { piApi: importedApi } : {}),
+          ...(!m.route && providerWireProtocolForApi(importedApi) && providerWireProtocolForApi(importedApi) !== wire ? { route: {
+            baseUrl: providerBaseUrlForApi(resolvedBaseUrl, importedApi),
+            wireProtocol: providerWireProtocolForApi(importedApi)!,
+          } } : {}),
+        } : {}),
+        ...(rt.catalogPresetId ? { catalogPresetId: rt.catalogPresetId } : {}),
+      };
+    });
+    if (agent === 'claude-code' && rt.supportsDeferredTools === true &&
+      (rt.wireProtocol ?? defaultWireProtocol(agent)) === 'anthropic-messages' &&
+      models[agent]!.every(model => (!model.route || model.route.wireProtocol === 'anthropic-messages') &&
+        (!model.api || model.api === 'anthropic-messages'))) {
+      routing[agent]!.supportsDeferredTools = true;
+    }
+  }
+  if (native === 'claude' || native === 'xai') {
+    const identity = BUILTIN_PROVIDERS.find((provider) => provider.id === (native === 'claude' ? 'anthropic' : 'xai'))!;
+    return {
+      ...identity,
+      id: runtimeProviderId,
+      name: config.name,
+      source: 'user',
+      ...(native === 'claude' ? { agents: [] } : {}),
+      auth: { method: 'oauth', native },
+      routing: Object.fromEntries(Object.entries(identity.routing).map(([agent, route]) => [
+        agent, {
+          ...route,
+          authStrategy: 'provider-oauth-header',
+          ...(native === 'claude' && agent === 'claude-code'
+            ? { headerDelete: [...new Set([...(route.headerDelete ?? []), 'x-api-key'])] }
+            : {}),
+        },
+      ])),
+      imageModels: undefined,
+      imageDefaults: undefined,
+      videoModels: undefined,
+      videoDefaults: undefined,
+    };
+  }
+  if (nativeCodex) {
+    const identity = BUILTIN_PROVIDERS.find((provider) => provider.id === 'openai')!;
+    return {
+      ...identity,
+      id: runtimeProviderId,
+      name: config.name,
+      source: 'user',
+      auth: { method: 'oauth', native: 'codex' },
+      models: { ...identity.models, codex: models.codex ?? [] },
+      imageModels: undefined,
+      imageDefaults: undefined,
+    };
+  }
+  for (const agent of agents) for (const model of models[agent] ?? []) {
+    if (!providerMediaField(model.mode) && model.userModelConfig?.defaultEnabled === undefined) {
+      model.defaultEnabled = nativeModelAgents({ id: config.id, routing, source: 'user' }, { [agent]: model }).includes(agent);
+    }
+  }
+  const mediaLists: Partial<
+    Pick<
+      Provider,
+      "imageModels" | "videoModels" | "audioModels" | "embeddingModels"
+    >
+  > = {};
+  const imageAgents = agents.filter((agent) => routing[agent]?.imageApi === "openai-images");
+  const videoAgents = agents.filter((agent) => routing[agent]?.videoApi !== undefined);
+  for (const [agent, list] of Object.entries(models)) {
+    for (const model of list ?? []) {
+      const field = providerMediaField(model.mode);
+      if (!field) continue;
+      const mediaRoutes = field === 'imageModels' || field === 'videoModels';
+      const owners = field === "imageModels" ? imageAgents : field === "videoModels" ? videoAgents : [];
+      const items = (mediaLists[field] ??= []);
+      const existing = items.find((item) => item.id === model.id);
+      if (existing && mediaRoutes) {
+        existing.sourceAgents = [...(existing.sourceAgents ?? []), agent as AgentKind];
+        const preferred = existing.sourceAgents.filter(candidate => owners.includes(candidate));
+        const candidates = preferred.length ? preferred : existing.sourceAgents;
+        if (candidates.length === 1) existing.sourceAgent = candidates[0];
+        else delete existing.sourceAgent;
+      }
+      if (!existing)
+        items.push({
+          ...pickModelMetadata(model),
+          id: model.id,
+          name: model.name,
+          mode: model.mode,
+          defaultEnabled: model.defaultEnabled,
+          discoveredMetadata: model.discoveredMetadata,
+          sourceAgent: agent as AgentKind,
+          ...(mediaRoutes ? { sourceAgents: [agent as AgentKind] } : {}),
+          ...(model.modalities ? { modalities: model.modalities } : {}),
+          ...(model.description ? { description: model.description } : {}),
+        });
+    }
+  }
+  return {
+    ...mediaLists,
+    id: runtimeProviderId,
+    name: config.name,
+    source: "user",
+    agents,
+    auth: isOAuth
+      ? { method: "oauth", ...(nativeCodex ? { native: "codex" as const } : { oauth }) }
+      : noAuth
+        ? { method: "none" }
+        : { method: "apiKey" },
+    ...(isOAuth ? {} : {
+      access: !noAuth && isMimoTokenPlanProvider({ routing, models })
+        ? { kind: 'subscription' as const, product: 'MiMo Token Plan' }
+        : { kind: 'api' as const },
+    }),
+    routing,
+    models,
+  };
+}

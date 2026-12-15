@@ -1,0 +1,1256 @@
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ReactNode,
+  type RefObject,
+} from 'react';
+
+import {
+  MIN_SPLIT_CHILD_FRACTION,
+  tabGroupIdFromPanelKind,
+  transferSplitFraction,
+  transferSplitFractionRelay,
+  type Layout,
+  type LayoutNode,
+  type PaneNode,
+} from '../../shared/layoutTree';
+import { RIGHT_SIDEBAR_MIN_WIDTH } from '../hooks/useRightSidebarResize';
+import { SidebarPresentationContext, useSidebarPresentation } from './sidebarPresentation';
+import { sidebarExpansionWidth } from './sidebarExpansion';
+import { installGhostDevTools } from '../cindy-brain/ghostDevTools';
+import { ensureGhostPanelsRegistered, useGhostPanelsSync } from '../cindy-brain/ghostPanels';
+import type { InstalledGhost } from '../../shared/ghost';
+import { registerBuiltinPanels } from '../panels/builtinPanels';
+import {
+  getPanelKind,
+  getPanelRegistryVersion,
+  isPanelKindParked,
+  subscribePanelRegistry,
+  type PanelDefinition,
+} from '../panels/registry';
+import { installLayoutDevTools } from './layoutDevTools';
+import { PanelMaximizeContext, type PanelMaximizeState } from './panelMaximize';
+import {
+  PaneAtWindowLeftProvider,
+  PaneAtWindowTopProvider,
+  PaneFillProvider,
+} from './panePlacement';
+import { PaneWidthProvider, useContentAvailableWidth } from './paneWidths';
+
+const AVAILABLE_WIDTH_FALLBACK = 1200;
+const CHAT_MIN_PX = 400;
+const ROOT_WIDTH_SELF_HEAL_SETTLE_MS = 120;
+const NON_CHAT_FLOOR_PX = 120;
+export const RIGHT_TABS_AUTO_COLLAPSE_FLOOR_PX = RIGHT_SIDEBAR_MIN_WIDTH;
+const GRID_PANE_MIN_HEIGHT_PX = 120;
+
+function isPanelKindMounted(kind: string): boolean {
+  return getPanelKind(kind) !== null;
+}
+
+function isPanelKindVisible(kind: string): boolean {
+  return isPanelKindMounted(kind) && !isPanelKindParked(kind);
+}
+
+function containsChat(node: LayoutNode): boolean {
+  if (node.type === 'pane') return node.panelKind === 'chat-main';
+  return node.children.some((child) => containsChat(child.node));
+}
+
+const PanelHost = memo(function PanelHost({
+  node,
+  definition,
+  visible,
+  fill = false,
+  atWindowTop = true,
+  atWindowLeft = true,
+}: {
+  node: PaneNode;
+  definition: PanelDefinition | null;
+  visible: boolean;
+  fill?: boolean;
+  atWindowTop?: boolean;
+  atWindowLeft?: boolean;
+}): ReactNode {
+  if (!definition || !visible) return null;
+  const Component = definition.Component;
+  return (
+    <PaneAtWindowTopProvider value={atWindowTop}>
+      <PaneAtWindowLeftProvider value={atWindowLeft}>
+        <PaneFillProvider value={fill}>
+          <Component paneId={node.id} />
+        </PaneFillProvider>
+      </PaneAtWindowLeftProvider>
+    </PaneAtWindowTopProvider>
+  );
+});
+
+interface SplitChildEntry {
+  treeIndex: number;
+  fraction: number;
+  share: number;
+  parked: boolean;
+  node: LayoutNode;
+}
+
+interface ActiveSplitLedger {
+  entries: SplitChildEntry[];
+  mounted: SplitChildEntry[];
+  scale: number;
+}
+
+function isLayoutNodeVisible(node: LayoutNode): boolean {
+  if (node.type === 'pane') return isPanelKindVisible(node.panelKind);
+  return node.children.some((child) => isLayoutNodeVisible(child.node));
+}
+
+function isLayoutNodeMounted(node: LayoutNode): boolean {
+  if (node.type === 'pane') return isPanelKindMounted(node.panelKind);
+  return node.children.some((child) => isLayoutNodeMounted(child.node));
+}
+
+function activeSplitLedger(children: { fraction: number; node: LayoutNode }[]): ActiveSplitLedger {
+  const mountedChildren = children
+    .map((c, treeIndex) => ({ treeIndex, fraction: c.fraction, node: c.node }))
+    .filter((e) => isLayoutNodeMounted(e.node));
+  const visible = mountedChildren.filter((e) => isLayoutNodeVisible(e.node));
+  const scale = visible.reduce((sum, e) => sum + e.fraction, 0);
+  const mounted: SplitChildEntry[] = mountedChildren.map((e) =>
+    isLayoutNodeVisible(e.node)
+      ? {
+          ...e,
+          share: scale > 0 ? e.fraction / scale : 1 / Math.max(1, visible.length),
+          parked: false,
+        }
+      : { ...e, share: 0, parked: true },
+  );
+  return { scale, mounted, entries: mounted.filter((e) => !e.parked) };
+}
+
+function visibleSplitChildren(
+  children: { fraction: number; node: LayoutNode }[],
+): SplitChildEntry[] {
+  return activeSplitLedger(children).entries;
+}
+
+export function effectiveChatMinPx(available: number, nonChatFloorPx = 0): number {
+  if (!(available > 0)) return CHAT_MIN_PX;
+  return Math.min(CHAT_MIN_PX, Math.max(0, available - Math.max(0, nonChatFloorPx)));
+}
+
+function paneMinPx(node: LayoutNode): number {
+  if (node.type === 'pane' && node.panelKind === 'chat-main') return CHAT_MIN_PX;
+  if (node.type === 'pane') return NON_CHAT_FLOOR_PX;
+  const childMins = node.children.map((child) => paneMinPx(child.node));
+  return node.direction === 'row'
+    ? childMins.reduce((sum, value) => sum + value, 0)
+    : Math.max(NON_CHAT_FLOOR_PX, ...childMins);
+}
+
+const CHAT_MIN_HEIGHT_PX = 200;
+function paneMinHeightPx(node: LayoutNode): number {
+  if (node.type === 'pane') return node.panelKind === 'chat-main' ? CHAT_MIN_HEIGHT_PX : GRID_PANE_MIN_HEIGHT_PX;
+  const childMins = node.children.map((child) => paneMinHeightPx(child.node));
+  return node.direction === 'column'
+    ? childMins.reduce((sum, value) => sum + value, 0)
+    : Math.max(GRID_PANE_MIN_HEIGHT_PX, ...childMins);
+}
+
+export function normalizeSubMinFractions(
+  layout: Layout,
+  avail: number,
+  isRegistered: (kind: string) => boolean,
+): Layout | null {
+  if (layout.content.type !== 'split' || layout.content.direction !== 'row') return null;
+  const children = layout.content.children;
+  const chatIndex = children.findIndex((c) => containsChat(c.node));
+  if (chatIndex < 0) return null;
+  const nodeIsRegistered = (node: LayoutNode): boolean =>
+    node.type === 'pane'
+      ? isRegistered(node.panelKind)
+      : node.children.some((child) => nodeIsRegistered(child.node));
+  const scale = children
+    .filter((c) => nodeIsRegistered(c.node))
+    .reduce((sum, c) => sum + c.fraction, 0);
+  if (!(scale > 0)) return null;
+
+  let neededTotal = 0;
+  const bumps = new Map<number, number>();
+  children.forEach((child, index) => {
+    const node = child.node;
+    if (containsChat(node)) return;
+    if (!nodeIsRegistered(node)) return;
+    const minShare = paneMinPx(node) / avail;
+    const share = child.fraction / scale;
+    if (share >= minShare) return;
+    bumps.set(index, minShare);
+    neededTotal += minShare - share;
+  });
+  if (bumps.size === 0) return null;
+
+  const chatAfter = children[chatIndex].fraction / scale - neededTotal;
+  if (chatAfter * avail < CHAT_MIN_PX) return null;
+
+  const next = structuredClone(layout);
+  const nextChildren = (next.content as { children: { fraction: number }[] }).children;
+  for (const [index, target] of bumps) nextChildren[index].fraction = target * scale;
+  nextChildren[chatIndex].fraction = chatAfter * scale;
+  return next;
+}
+
+interface RootWidthState {
+  panelWidths: Record<string, string>;
+  splitWidths: Record<string, string>;
+}
+
+function computeRootWidths(
+  layout: Layout, live: Record<string, number> | null, anchoredWidth?: number,
+): RootWidthState {
+  const panelWidths: Record<string, string> = {};
+  const splitWidths: Record<string, string> = {};
+  if (layout.content.type !== 'split' || layout.content.direction !== 'row') {
+    return { panelWidths, splitWidths };
+  }
+  for (const entry of visibleSplitChildren(layout.content.children)) {
+    const node = entry.node;
+    if (containsChat(node)) continue;
+    const share = live?.[node.id] ?? entry.share;
+    const min = paneMinPx(node);
+    const savedPixels = !live && node.type === 'pane' ? node.preferredWidth : undefined;
+    const anchoredPixels = anchoredWidth === undefined ? null :
+      Math.max(min, Math.min(savedPixels ?? share * anchoredWidth, anchoredWidth - CHAT_MIN_PX));
+    const preferred = anchoredPixels === null
+      ? savedPixels === undefined ? `${share * 100}cqw` : `${savedPixels}px`
+      : node.type === 'pane' && node.panelKind === 'right-tabs'
+        ? `max(${anchoredPixels}px, calc(100cqw - ${anchoredWidth! - anchoredPixels}px))`
+        : `${anchoredPixels}px`;
+    const width = `clamp(${min}px, ${preferred}, calc(100cqw - ${CHAT_MIN_PX}px))`;
+    if (node.type === 'pane') panelWidths[node.panelKind] = width;
+    else splitWidths[node.id] = width;
+  }
+  return { panelWidths, splitWidths };
+}
+
+function StaticDivider({ direction, id }: { direction: 'row' | 'column'; id: string }): ReactNode {
+  return (
+    <div
+      aria-hidden
+      data-testid="layout-divider"
+      key={`divider-${id}`}
+      className={direction === 'row' ? 'layout-divider-v' : 'layout-divider-h'}
+    />
+  );
+}
+
+function isParkablePaneNode(node: LayoutNode): boolean {
+  if (node.type !== 'pane') return false;
+  const groupId = tabGroupIdFromPanelKind(node.panelKind);
+  return groupId !== null && groupId !== 'right';
+}
+
+function containsPanelKind(node: LayoutNode, kind: string): boolean {
+  if (node.type === 'pane') return node.panelKind === kind;
+  return node.children.some((child) => containsPanelKind(child.node, kind));
+}
+
+interface NodeViewProps {
+  node: LayoutNode;
+  fillPane?: boolean;
+  atWindowTop?: boolean;
+  atWindowLeft?: boolean;
+  liveFractions: Record<string, number> | null;
+  maximizedKind: string | null;
+  chatOnly?: boolean;
+  onLive: (live: Record<string, number> | null) => void;
+  onCommitted: (layout: Layout) => void;
+}
+
+function NodeView({
+  node,
+  fillPane = false,
+  atWindowTop = true,
+  atWindowLeft = true,
+  liveFractions,
+  maximizedKind,
+  chatOnly = false,
+  onLive,
+  onCommitted,
+}: NodeViewProps): ReactNode {
+  const splitRef = useRef<HTMLDivElement>(null);
+  if (node.type === 'pane') {
+    return (
+      <PanelHost
+        node={node}
+        definition={getPanelKind(node.panelKind)}
+        visible={isPanelKindMounted(node.panelKind)}
+        fill={fillPane}
+        atWindowTop={atWindowTop}
+        atWindowLeft={atWindowLeft}
+      />
+    );
+  }
+  const ledger = activeSplitLedger(node.children);
+  const rendered = chatOnly
+    ? ledger.entries.filter((entry) => containsChat(entry.node))
+    : ledger.mounted;
+  const items: ReactNode[] = [];
+  let previous: SplitChildEntry | null = null;
+  let activeIndex = -1;
+  rendered.forEach((entry) => {
+    if (!entry.parked) activeIndex += 1;
+    const i = entry.parked ? -1 : activeIndex;
+    const entryHasMaximized =
+      maximizedKind !== null && containsPanelKind(entry.node, maximizedKind);
+    if (previous !== null && !entry.parked && maximizedKind === null) {
+      items.push(
+        node.direction === 'column' ? (
+          <ColumnDivider
+            key={`divider-${entry.node.id}`}
+            splitId={node.id}
+            top={previous}
+            bottom={entry}
+            containerRef={splitRef}
+            shareScale={ledger.scale}
+            onLive={onLive}
+            onCommitted={onCommitted}
+          />
+        ) : (
+          <StaticDivider
+            key={`divider-${entry.node.id}`}
+            direction={node.direction}
+            id={entry.node.id}
+          />
+        ),
+      );
+    }
+    const share = liveFractions?.[entry.node.id] ?? entry.share;
+    const hiddenByMaximize = maximizedKind !== null && !entryHasMaximized;
+    const collapsed = hiddenByMaximize || entry.parked;
+    const childAtWindowTop =
+      atWindowTop &&
+      !entry.parked &&
+      (node.direction === 'row' || (maximizedKind !== null ? entryHasMaximized : i === 0));
+    const childAtWindowLeft =
+      atWindowLeft &&
+      !entry.parked &&
+      (node.direction === 'column' || (maximizedKind !== null ? entryHasMaximized : i === 0));
+    const fillsColumn = entryHasMaximized || (chatOnly && rendered.length === 1);
+    items.push(
+      <div
+        key={entry.node.id}
+        data-layout-node-id={entry.node.id}
+        aria-hidden={entry.parked || undefined}
+        inert={entry.parked || undefined}
+        className={`flex min-h-0 min-w-0 overflow-hidden ${
+          node.direction === 'column' ? 'w-full flex-col' : 'h-full flex-row'
+        } ${fillsColumn ? 'flex-1' : 'flex-none'}`}
+        style={
+          collapsed
+            ? node.direction === 'column'
+              ? { height: 0 }
+              : { width: 0 }
+            : fillsColumn
+              ? undefined
+              : { flexBasis: `${share * 100}%` }
+        }
+      >
+        <NodeView
+          node={entry.node}
+          fillPane
+          atWindowTop={childAtWindowTop}
+          atWindowLeft={childAtWindowLeft}
+          liveFractions={liveFractions}
+          maximizedKind={maximizedKind}
+          chatOnly={chatOnly}
+          onLive={onLive}
+          onCommitted={onCommitted}
+        />
+      </div>,
+    );
+    if (!entry.parked) previous = entry;
+  });
+  return (
+    <div
+      ref={splitRef}
+      data-layout-node-id={node.id}
+      className={`flex min-h-0 min-w-0 flex-1 ${node.direction === 'row' ? 'flex-row' : 'flex-col'}`}
+    >
+      {items}
+    </div>
+  );
+}
+
+interface RootDividerPropsExtra {
+  shareScale: number;
+}
+
+interface RootDividerProps extends RootDividerPropsExtra {
+  layout: Layout;
+  splitId: string;
+  left: SplitChildEntry;
+  right: SplitChildEntry;
+  visibleSiblings: SplitChildEntry[];
+  availableWidthHint: number | null;
+  availableWidthRootRef: RefObject<HTMLDivElement | null>;
+  onLive: (live: Record<string, number> | null) => void;
+  onCommitted: (layout: Layout) => void;
+  preserveChatWidth?: boolean;
+  nonChatFloorPx?: number;
+}
+
+interface RelayPlan {
+  sources: number[];
+  receiver: number;
+}
+
+
+function measuredPanePx(node: LayoutNode): number | null {
+  const width = rawPanePx(node);
+  return width !== null && width > 0 ? width : null;
+}
+
+function rawPanePx(node: LayoutNode): number | null {
+  const selector =
+    node.type === 'pane'
+      ? `[data-panel-drag-root="${node.panelKind}"]`
+      : `[data-layout-node-id="${node.id}"]`;
+  const el = document.querySelector(selector);
+  if (!el) return null;
+  const width = el.getBoundingClientRect().width;
+  return typeof width === 'number' && width >= 0 ? width : null;
+}
+
+function alignExpandedPaneFractions(layout: Layout, available: number): Layout | null {
+  if (layout.content.type !== 'split' || layout.content.direction !== 'row' || available <= 0) return null;
+  const ledger = activeSplitLedger(layout.content.children);
+  const chat = ledger.entries.find((entry) => containsChat(entry.node));
+  if (!chat) return null;
+  const widths = ledger.entries.filter((entry) => entry !== chat).map((entry) => ({
+    entry, width: measuredPanePx(entry.node),
+  }));
+  if (widths.some(({ width }) => width === null)) return null;
+  const next = structuredClone(layout);
+  if (next.content.type !== 'split') return null;
+  let used = 0;
+  for (const { entry, width } of widths) {
+    const fraction = Math.max(MIN_SPLIT_CHILD_FRACTION, width! / available * ledger.scale);
+    next.content.children[entry.treeIndex].fraction = fraction;
+    used += fraction;
+  }
+  const remaining = ledger.scale - used;
+  if (remaining < MIN_SPLIT_CHILD_FRACTION) return null;
+  next.content.children[chat.treeIndex].fraction = remaining;
+  return next;
+}
+
+function RootDivider({
+  layout,
+  splitId,
+  left,
+  right,
+  visibleSiblings,
+  availableWidthHint,
+  availableWidthRootRef,
+  shareScale,
+  onLive,
+  onCommitted,
+  preserveChatWidth = false,
+  nonChatFloorPx = 0,
+}: RootDividerProps): ReactNode {
+  const [hover, setHover] = useState(false);
+  const draggingRef = useRef(false);
+  const activeDragCancelRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    activeDragCancelRef.current?.();
+  }, []);
+
+  const commit = (amountToLeft: number, relay: RelayPlan | null, baseLayout?: Layout) => {
+    const treeAmount = amountToLeft * shareScale;
+    if (treeAmount === 0) return;
+    const compressingChat =
+      relay !== null && (relay.receiver === right.treeIndex ? treeAmount < 0 : treeAmount > 0);
+    try {
+      const current = baseLayout ?? window.electronAPI.layout.getStateSync().layout;
+      const op = compressingChat
+        ? transferSplitFractionRelay(
+            current,
+            splitId,
+            relay!.sources,
+            relay!.receiver,
+            Math.abs(treeAmount),
+          )
+        : treeAmount > 0
+          ? transferSplitFraction(current, splitId, right.treeIndex, left.treeIndex, treeAmount)
+          : transferSplitFraction(current, splitId, left.treeIndex, right.treeIndex, -treeAmount);
+      if (!op.applied) return;
+      if (op.layout.content.type === 'split' && op.layout.content.direction === 'row' &&
+          [left, right].some((entry) => entry.node.type === 'pane' && entry.node.panelKind === 'right-tabs')) {
+        const available = availableWidthRootRef.current?.getBoundingClientRect().width || availableWidthHint || 0;
+        const entry = activeSplitLedger(op.layout.content.children).entries.find(
+          (item) => item.node.type === 'pane' && item.node.panelKind === 'right-tabs');
+        if (entry?.node.type === 'pane' && available > 0) {
+          const chatMin = effectiveChatMinPx(available, nonChatFloorPx);
+          entry.node.preferredWidth = Math.round(Math.max(NON_CHAT_FLOOR_PX,
+            Math.min(entry.share * available, available - chatMin, 16000)));
+        }
+      }
+      onCommitted(op.layout);
+      void window.electronAPI.layout.set(op.layout).catch(() => undefined);
+    } catch {
+    }
+  };
+
+  const sideRoomShare = (
+    entry: SplitChildEntry,
+    available: number,
+    fallbackPx: number | null,
+  ): number => {
+    if (!(available > 0)) return 0;
+    const minPx = containsChat(entry.node)
+      ? effectiveChatMinPx(available, nonChatFloorPx)
+      : paneMinPx(entry.node);
+    const ledgerPx = entry.share * available;
+    const measured = measuredPanePx(entry.node);
+    const basisPx = measured ?? Math.min(ledgerPx, fallbackPx ?? ledgerPx);
+    const pxRoom = basisPx - minPx;
+    const floorRoom = shareScale > 0 ? (entry.fraction - MIN_SPLIT_CHILD_FRACTION) / shareScale : 0;
+    return Math.max(0, Math.min(pxRoom / available, floorRoom));
+  };
+
+  const chatShrinkPlan = (
+    chatEntry: SplitChildEntry,
+    otherSide: SplitChildEntry,
+    available: number,
+    siblings: SplitChildEntry[] = visibleSiblings,
+  ): { room: number; relay: RelayPlan } | null => {
+    if (!(available > 0)) return null;
+    const chatMin = effectiveChatMinPx(available, nonChatFloorPx);
+    const measured = rawPanePx(chatEntry.node);
+    if (measured === null || measured <= 0) return null;
+    const floorRoom = (entry: SplitChildEntry): number =>
+      shareScale > 0 ? Math.max(0, (entry.fraction - MIN_SPLIT_CHILD_FRACTION) / shareScale) : 0;
+    let sourcesRoom = floorRoom(chatEntry);
+    const idleSources: number[] = [];
+    for (const sibling of siblings) {
+      if (sibling === chatEntry || sibling === otherSide) continue;
+      const width = rawPanePx(sibling.node);
+      if (width !== null && width < 1) {
+        sourcesRoom += floorRoom(sibling);
+        idleSources.push(sibling.treeIndex);
+      }
+    }
+    const pxRoom = Math.max(0, measured - chatMin) / available;
+    return {
+      room: Math.min(pxRoom, sourcesRoom),
+      relay: { sources: [chatEntry.treeIndex, ...idleSources], receiver: otherSide.treeIndex },
+    };
+  };
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0 || draggingRef.current) return;
+    e.preventDefault();
+    draggingRef.current = true;
+    const startX = e.clientX;
+    const measuredAvailable = availableWidthRootRef.current?.getBoundingClientRect().width ?? 0;
+    const available =
+      availableWidthHint && availableWidthHint > 0
+        ? availableWidthHint
+        : measuredAvailable > 0
+          ? measuredAvailable
+          : AVAILABLE_WIDTH_FALLBACK;
+    const alignedLayout = (preserveChatWidth ? alignExpandedPaneFractions(layout, available) : null)
+      ?? normalizeSubMinFractions(layout, available, isPanelKindVisible);
+    const alignedLedger =
+      alignedLayout?.content.type === 'split' && alignedLayout.content.direction === 'row'
+        ? activeSplitLedger(alignedLayout.content.children)
+        : null;
+    const alignedLeft = alignedLedger?.entries.find((entry) => entry.treeIndex === left.treeIndex);
+    const alignedRight = alignedLedger?.entries.find((entry) => entry.treeIndex === right.treeIndex);
+    const dragBaseLayout = alignedLeft && alignedRight ? alignedLayout : undefined;
+    const startL = alignedLeft?.share ?? left.share;
+    const startR = alignedRight?.share ?? right.share;
+    const dragLeft = alignedLeft && alignedRight ? alignedLeft : left;
+    const dragRight = alignedLeft && alignedRight ? alignedRight : right;
+    const dragSiblings = alignedLeft && alignedRight && alignedLedger ? alignedLedger.entries : visibleSiblings;
+    const chatEntry = containsChat(dragLeft.node) ? dragLeft : containsChat(dragRight.node) ? dragRight : null;
+    const shrinkPlan = chatEntry
+      ? chatShrinkPlan(chatEntry, chatEntry === dragLeft ? dragRight : dragLeft, available, dragSiblings)
+      : null;
+    let dMin = -sideRoomShare(dragLeft, available, null);
+    let dMax = sideRoomShare(dragRight, available, null);
+    if (shrinkPlan && chatEntry === dragLeft) dMin = -shrinkPlan.room;
+    if (shrinkPlan && chatEntry === dragRight) dMax = shrinkPlan.room;
+    const relay: RelayPlan | null = shrinkPlan?.relay ?? null;
+    let lastD = 0;
+
+    document.body.classList.add('resizing-pane');
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.documentElement.style.cursor;
+    document.body.style.userSelect = 'none';
+    document.documentElement.style.cursor = 'col-resize';
+
+    let liveRafId: number | null = null;
+    let queuedLive: Record<string, number> | null = null;
+    const scheduleLive = (next: Record<string, number>) => {
+      if (liveRafId === null) {
+        onLive(next);
+        liveRafId = window.requestAnimationFrame(() => {
+          liveRafId = null;
+          if (queuedLive !== null) {
+            const latest = queuedLive;
+            queuedLive = null;
+            onLive(latest);
+          }
+        });
+      } else {
+        queuedLive = next;
+      }
+    };
+
+    const onMove = (me: PointerEvent) => {
+      const d = Math.min(dMax, Math.max(dMin, (me.clientX - startX) / available));
+      lastD = d;
+      scheduleLive({
+        ...(preserveChatWidth && alignedLedger ? Object.fromEntries(
+          alignedLedger.entries.map((entry) => [entry.node.id, entry.share]),
+        ) : {}),
+        [left.node.id]: startL + d, [right.node.id]: startR - d,
+      });
+    };
+    const finish = (commitIt: boolean) => {
+      activeDragCancelRef.current = null;
+      if (liveRafId !== null) {
+        window.cancelAnimationFrame(liveRafId);
+        liveRafId = null;
+      }
+      queuedLive = null;
+      draggingRef.current = false;
+      document.body.classList.remove('resizing-pane');
+      document.body.style.userSelect = prevUserSelect;
+      document.documentElement.style.cursor = prevCursor;
+      document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerup', onUp);
+      document.removeEventListener('pointercancel', onCancel);
+      if (commitIt && lastD !== 0) commit(lastD, relay, dragBaseLayout ?? undefined);
+      onLive(null);
+    };
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+    activeDragCancelRef.current = onCancel;
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onUp);
+    document.addEventListener('pointercancel', onCancel);
+  };
+
+  const onDoubleClick = () => {
+    const measuredAvailable = availableWidthRootRef.current?.getBoundingClientRect().width ?? 0;
+    const available =
+      availableWidthHint && availableWidthHint > 0
+        ? availableWidthHint
+        : measuredAvailable > 0
+          ? measuredAvailable
+          : AVAILABLE_WIDTH_FALLBACK;
+    const chatEntry = containsChat(left.node) ? left : containsChat(right.node) ? right : null;
+    const plan = chatEntry
+      ? chatShrinkPlan(chatEntry, chatEntry === left ? right : left, available)
+      : null;
+    const aligned = preserveChatWidth ? alignExpandedPaneFractions(layout, available) : null;
+    const alignedEntries = aligned?.content.type === 'split'
+      ? activeSplitLedger(aligned.content.children).entries : [];
+    const leftShare = alignedEntries.find((entry) => entry.treeIndex === left.treeIndex)?.share ?? left.share;
+    const rightShare = alignedEntries.find((entry) => entry.treeIndex === right.treeIndex)?.share ?? right.share;
+    let d = (leftShare + rightShare) / 2 - leftShare;
+    if (plan) {
+      const compressingChat = chatEntry === left ? d < 0 : d > 0;
+      if (compressingChat) {
+        d = chatEntry === left ? Math.max(d, -plan.room) : Math.min(d, plan.room);
+      }
+    }
+    commit(d, plan?.relay ?? null, aligned ?? undefined);
+  };
+
+  return (
+    <div
+      aria-hidden
+      data-testid="layout-divider"
+      className="layout-divider-v relative"
+      style={hover ? { background: 'hsl(var(--sidebar-action-icon))' } : undefined}
+    >
+      <div
+        className="absolute inset-y-0 left-[-3px] z-raised w-[7px] cursor-col-resize"
+        style={{ WebkitAppRegion: 'no-drag' } as CSSProperties}
+        onPointerEnter={() => setHover(true)}
+        onPointerLeave={() => setHover(false)}
+        onPointerDown={onPointerDown}
+        onDoubleClick={onDoubleClick}
+      />
+    </div>
+  );
+}
+
+interface ColumnDividerProps {
+  splitId: string;
+  top: SplitChildEntry;
+  bottom: SplitChildEntry;
+  containerRef: React.RefObject<HTMLDivElement | null>;
+  shareScale: number;
+  onLive: (live: Record<string, number> | null) => void;
+  onCommitted: (layout: Layout) => void;
+}
+
+function ColumnDivider({
+  splitId,
+  top,
+  bottom,
+  containerRef,
+  shareScale,
+  onLive,
+  onCommitted,
+}: ColumnDividerProps): ReactNode {
+  const [hover, setHover] = useState(false);
+  const draggingRef = useRef(false);
+  const activeDragCancelRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    activeDragCancelRef.current?.();
+  }, []);
+
+  const commit = (amountToTop: number) => {
+    const treeAmount = amountToTop * shareScale;
+    if (treeAmount === 0) return;
+    try {
+      const current = window.electronAPI.layout.getStateSync().layout;
+      const op =
+        treeAmount > 0
+          ? transferSplitFraction(current, splitId, bottom.treeIndex, top.treeIndex, treeAmount)
+          : transferSplitFraction(current, splitId, top.treeIndex, bottom.treeIndex, -treeAmount);
+      if (!op.applied) return;
+      onCommitted(op.layout);
+      void window.electronAPI.layout.set(op.layout).catch(() => undefined);
+    } catch {
+    }
+  };
+
+  const onPointerDown = (event: React.PointerEvent) => {
+    if (event.button !== 0 || draggingRef.current) return;
+    const available = containerRef.current?.getBoundingClientRect().height ?? 0;
+    if (!(available > 0)) return;
+    event.preventDefault();
+    draggingRef.current = true;
+    const startY = event.clientY;
+    const startTop = top.share;
+    const startBottom = bottom.share;
+    const topRoom = Math.max(
+      0,
+      Math.min(
+        startTop - paneMinHeightPx(top.node) / available,
+        shareScale > 0 ? (top.fraction - MIN_SPLIT_CHILD_FRACTION) / shareScale : 0,
+      ),
+    );
+    const bottomRoom = Math.max(
+      0,
+      Math.min(
+        startBottom - paneMinHeightPx(bottom.node) / available,
+        shareScale > 0 ? (bottom.fraction - MIN_SPLIT_CHILD_FRACTION) / shareScale : 0,
+      ),
+    );
+    let lastDelta = 0;
+
+    document.body.classList.add('resizing-pane');
+    const previousUserSelect = document.body.style.userSelect;
+    const previousCursor = document.documentElement.style.cursor;
+    document.body.style.userSelect = 'none';
+    document.documentElement.style.cursor = 'row-resize';
+
+    let liveRafId: number | null = null;
+    let queuedLive: Record<string, number> | null = null;
+    const scheduleLive = (next: Record<string, number>) => {
+      if (liveRafId === null) {
+        onLive(next);
+        liveRafId = window.requestAnimationFrame(() => {
+          liveRafId = null;
+          if (queuedLive !== null) {
+            const latest = queuedLive;
+            queuedLive = null;
+            onLive(latest);
+          }
+        });
+      } else {
+        queuedLive = next;
+      }
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const delta = Math.min(
+        bottomRoom,
+        Math.max(-topRoom, (moveEvent.clientY - startY) / available),
+      );
+      lastDelta = delta;
+      scheduleLive({ [top.node.id]: startTop + delta, [bottom.node.id]: startBottom - delta });
+    };
+    const finish = (commitChange: boolean) => {
+      activeDragCancelRef.current = null;
+      if (liveRafId !== null) {
+        window.cancelAnimationFrame(liveRafId);
+        liveRafId = null;
+      }
+      queuedLive = null;
+      draggingRef.current = false;
+      document.body.classList.remove('resizing-pane');
+      document.body.style.userSelect = previousUserSelect;
+      document.documentElement.style.cursor = previousCursor;
+      document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerup', onUp);
+      document.removeEventListener('pointercancel', onCancel);
+      if (commitChange && lastDelta !== 0) commit(lastDelta);
+      onLive(null);
+    };
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+    activeDragCancelRef.current = onCancel;
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onUp);
+    document.addEventListener('pointercancel', onCancel);
+  };
+
+  const onDoubleClick = () => {
+    const total = top.share + bottom.share;
+    commit(total / 2 - top.share);
+  };
+
+  return (
+    <div
+      aria-hidden
+      data-testid="layout-divider"
+      className="layout-divider-h relative"
+      style={hover ? { background: 'hsl(var(--sidebar-action-icon))' } : undefined}
+    >
+      <div
+        className="absolute inset-x-0 top-[-3px] z-raised h-[7px] cursor-row-resize"
+        style={{ WebkitAppRegion: 'no-drag' } as CSSProperties}
+        onPointerEnter={() => setHover(true)}
+        onPointerLeave={() => setHover(false)}
+        onPointerDown={onPointerDown}
+        onDoubleClick={onDoubleClick}
+      />
+    </div>
+  );
+}
+
+interface LayoutRootProps {
+  onInstalledGhostsChange?: (ghosts: InstalledGhost[]) => void;
+  suppressNonChatPanels?: boolean;
+  rightTabsCollapsed?: boolean;
+  sidebarExpansionReady?: boolean;
+  onRightTabsAutoCollapse?: () => void;
+}
+
+export function LayoutRoot({
+  onInstalledGhostsChange,
+  suppressNonChatPanels = false,
+  rightTabsCollapsed = false,
+  sidebarExpansionReady = true,
+  onRightTabsAutoCollapse,
+}: LayoutRootProps = {}): ReactNode {
+  registerBuiltinPanels();
+  ensureGhostPanelsRegistered();
+  installLayoutDevTools();
+  installGhostDevTools();
+
+  useGhostPanelsSync(onInstalledGhostsChange);
+  const ghostSyncVersion = useSyncExternalStore(subscribePanelRegistry, getPanelRegistryVersion);
+
+  const [layout, setLayout] = useState<Layout>(
+    () => window.electronAPI.layout.getStateSync().layout,
+  );
+  useEffect(() => window.electronAPI.layout.onChanged(({ layout: next }) => setLayout(next)), []);
+  const layoutRootRef = useRef<HTMLDivElement>(null);
+
+  const expansionEntries = layout.content.type === 'split' && layout.content.direction === 'row'
+    ? activeSplitLedger(layout.content.children).entries : [];
+  const activeNonChatEntries = suppressNonChatPanels
+    ? []
+    : expansionEntries.filter(
+        (entry) =>
+          !containsChat(entry.node) &&
+          !(rightTabsCollapsed && entry.node.type === 'pane' && entry.node.panelKind === 'right-tabs'),
+      );
+  const activeNonChatFloorPx = activeNonChatEntries.reduce(
+    (sum, entry) => sum + paneMinPx(entry.node) + 1,
+    0,
+  );
+  const lastExpansionEntry = expansionEntries.at(-1);
+  const expandsRight = lastExpansionEntry?.node.type === 'pane' &&
+    lastExpansionEntry.node.panelKind === 'right-tabs';
+  const skipNextNativeCollapseRef = useRef(false);
+  const sidebarPresentation = useSidebarPresentation(
+    layoutRootRef,
+    rightTabsCollapsed || suppressNonChatPanels,
+    sidebarExpansionReady && expandsRight,
+    () => sidebarExpansionWidth(layoutRootRef.current?.getBoundingClientRect().width ?? 0,
+      expansionEntries.filter((entry) => !containsChat(entry.node)).map((entry) => ({
+        share: entry.share, min: paneMinPx(entry.node),
+        sidebar: entry.node.type === 'pane' && entry.node.panelKind === 'right-tabs',
+        preferredWidth: entry.node.type === 'pane' ? entry.node.preferredWidth : undefined,
+      }))),
+    skipNextNativeCollapseRef,
+  );
+  const rememberSidebarWidth = useRef<() => void>(() => undefined);
+  rememberSidebarWidth.current = () => {
+    if (!sidebarExpansionReady || !expandsRight || rightTabsCollapsed || suppressNonChatPanels ||
+        sidebarPresentation.frozenWidth !== undefined) return;
+    const root = layoutRootRef.current;
+    const width = root?.querySelector<HTMLElement>('[data-panel-drag-root="right-tabs"]')?.getBoundingClientRect().width ?? 0;
+    const chat = root?.querySelector<HTMLElement>('[data-panel-drag-root="chat-main"]');
+    if (!root || !chat || chat.getBoundingClientRect().width < CHAT_MIN_PX ||
+        width < NON_CHAT_FLOOR_PX || width > 16000) return;
+    const latest = window.electronAPI.layout.getStateSync().layout;
+    const next = alignExpandedPaneFractions(latest, root.getBoundingClientRect().width) ?? structuredClone(latest);
+    if (next.content.type !== 'split') return;
+    const pane = next.content.children.find((entry) => entry.node.type === 'pane' && entry.node.panelKind === 'right-tabs')?.node;
+    if (pane?.type !== 'pane' || pane.preferredWidth === Math.round(width)) return;
+    pane.preferredWidth = Math.round(width);
+    setLayout(next);
+    void window.electronAPI.layout.set(next).catch(() => undefined);
+  };
+  useEffect(() => {
+    let frame: number | null = null;
+    const unsubscribe = window.electronAPI.onSidebarWindowUserResize?.(() => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => { frame = null; rememberSidebarWidth.current(); });
+    });
+    return () => { unsubscribe?.(); if (frame !== null) cancelAnimationFrame(frame); };
+  }, []);
+  const rootStyle = {
+    containerType: 'inline-size',
+    '--layout-chat-min':
+      activeNonChatFloorPx > 0
+        ? `min(${CHAT_MIN_PX}px, max(0px, calc(100cqw - ${activeNonChatFloorPx}px)))`
+        : `min(${CHAT_MIN_PX}px, 100cqw)`,
+    ...(sidebarPresentation.frozenWidth === undefined ? {} : {
+      flex: 'none', width: sidebarPresentation.frozenWidth,
+    }),
+  } as CSSProperties;
+
+  useEffect(() => {
+    const root = layoutRootRef.current;
+    if (!root || suppressNonChatPanels || sidebarPresentation.expandedWidth !== undefined) return;
+    let timer: number | null = null;
+    const heal = () => {
+      timer = null;
+      if (document.body.classList.contains('resizing-pane')) {
+        schedule();
+        return;
+      }
+      const available = root.getBoundingClientRect().width;
+      if (!(available > 0)) return;
+      const fixed = normalizeSubMinFractions(layout, available, isPanelKindVisible);
+      if (fixed === null) return;
+      setLayout(fixed);
+      void window.electronAPI.layout.set(fixed).catch(() => undefined);
+    };
+    const schedule = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(heal, ROOT_WIDTH_SELF_HEAL_SETTLE_MS);
+    };
+
+    schedule();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+    observer?.observe(root);
+    if (observer === null) window.addEventListener('resize', schedule);
+    return () => {
+      observer?.disconnect();
+      if (observer === null) window.removeEventListener('resize', schedule);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [ghostSyncVersion, layout, suppressNonChatPanels, sidebarPresentation.expandedWidth]);
+
+  const [maximizedKind, setMaximizedKind] = useState<string | null>(null);
+
+  const autoCollapseCbRef = useRef(onRightTabsAutoCollapse);
+  autoCollapseCbRef.current = onRightTabsAutoCollapse;
+  useEffect(() => {
+    const root = layoutRootRef.current;
+    if (
+      !root ||
+      !onRightTabsAutoCollapse ||
+      rightTabsCollapsed ||
+      suppressNonChatPanels ||
+      maximizedKind !== null ||
+      sidebarPresentation.frozenWidth !== undefined
+    ) {
+      return;
+    }
+    const collapseFloor = Math.max(activeNonChatFloorPx, RIGHT_TABS_AUTO_COLLAPSE_FLOOR_PX);
+    const threshold = CHAT_MIN_PX + collapseFloor;
+    let prevWindowWidth = window.innerWidth;
+    let wasWideEnough = root.getBoundingClientRect().width >= threshold;
+    let collapsedTriggered = false;
+
+    const check = () => {
+      if (collapsedTriggered || document.body.classList.contains('resizing-pane')) return;
+      const winWidth = window.innerWidth;
+      const windowShrank = prevWindowWidth > 0 && winWidth < prevWindowWidth - 2;
+      prevWindowWidth = winWidth;
+      const available = root.getBoundingClientRect().width;
+      if (!(available > 0)) return;
+      if (available >= threshold) {
+        wasWideEnough = true;
+        return;
+      }
+      if (!windowShrank) return;
+      if (wasWideEnough || winWidth < threshold) {
+        collapsedTriggered = true;
+        skipNextNativeCollapseRef.current = true;
+        autoCollapseCbRef.current?.();
+      }
+    };
+
+    window.addEventListener('resize', check);
+    return () => {
+      window.removeEventListener('resize', check);
+    };
+  }, [
+    activeNonChatFloorPx,
+    maximizedKind,
+    onRightTabsAutoCollapse,
+    rightTabsCollapsed,
+    sidebarPresentation.frozenWidth,
+    suppressNonChatPanels,
+  ]);
+  const maximizeCtx = useMemo<PanelMaximizeState>(
+    () => ({
+      maximizedKind,
+      toggle: (kind) => setMaximizedKind((cur) => (cur === kind ? null : kind)),
+    }),
+    [maximizedKind],
+  );
+
+  const [liveFractions, setLiveFractions] = useState<Record<string, number> | null>(null);
+  const availableWidthHint = useContentAvailableWidth();
+  const widthAnchor = useRef<{ layout: Layout; expansion: number; width: number } | null>(null);
+  const expandedWidth = sidebarPresentation.expandedWidth;
+  if (expandedWidth === undefined) widthAnchor.current = null;
+  else if (widthAnchor.current?.expansion !== expandedWidth) {
+    widthAnchor.current = { layout, expansion: expandedWidth, width: expandedWidth };
+  } else if (widthAnchor.current.layout !== layout) {
+    widthAnchor.current = { layout, expansion: expandedWidth,
+      width: layoutRootRef.current?.getBoundingClientRect().width || expandedWidth };
+  }
+  const anchoredWidth = widthAnchor.current?.width;
+  const rootWidths = useMemo(
+    () => computeRootWidths(layout, liveFractions,
+      liveFractions ? undefined : anchoredWidth),
+    [layout, liveFractions, ghostSyncVersion, anchoredWidth],
+  );
+
+  useEffect(() => {
+    if (maximizedKind === null || suppressNonChatPanels) return;
+    const present =
+      containsPanelKind(layout.content, maximizedKind) && isPanelKindVisible(maximizedKind);
+    if (!present) setMaximizedKind(null);
+  }, [layout, ghostSyncVersion, maximizedKind, suppressNonChatPanels]);
+
+  const content = layout.content;
+  let body: ReactNode;
+  if (content.type === 'split') {
+    const ledger = activeSplitLedger(content.children);
+    const visible = ledger.entries.filter((e) => !suppressNonChatPanels || containsChat(e.node));
+    const rendered = suppressNonChatPanels ? visible : ledger.mounted;
+    const leftmostIndex = visible.findIndex(
+      ({ node }) => !(rightTabsCollapsed && node.type === 'pane' && node.panelKind === 'right-tabs'),
+    );
+    const maximizedEntry =
+      maximizedKind === null
+        ? undefined
+        : visible.find((entry) => containsPanelKind(entry.node, maximizedKind));
+    if (maximizedEntry) {
+      body = (
+        <>
+          {rendered.map((entry) =>
+            entry === maximizedEntry ? (
+              <div key={entry.node.id} className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+                <NodeView
+                  node={entry.node}
+                  liveFractions={liveFractions}
+                  maximizedKind={maximizedKind}
+                  onLive={setLiveFractions}
+                  onCommitted={setLayout}
+                />
+              </div>
+            ) : (
+              <div key={entry.node.id} aria-hidden className="flex w-0 flex-none overflow-hidden">
+                <NodeView
+                  node={entry.node}
+                  atWindowLeft={false}
+                  liveFractions={liveFractions}
+                  maximizedKind={maximizedKind}
+                  onLive={setLiveFractions}
+                  onCommitted={setLayout}
+                />
+              </div>
+            ),
+          )}
+        </>
+      );
+      return (
+        <PanelMaximizeContext.Provider value={maximizeCtx}>
+          <PaneWidthProvider value={rootWidths.panelWidths}>
+            <div
+              ref={layoutRootRef}
+              data-testid="layout-root-content"
+              className="flex min-w-0 flex-1 overflow-hidden"
+              style={rootStyle}
+            >
+              <SidebarPresentationContext.Provider value={expandsRight ? sidebarPresentation : null}>
+                {body}
+              </SidebarPresentationContext.Provider>
+            </div>
+          </PaneWidthProvider>
+        </PanelMaximizeContext.Provider>
+      );
+    }
+    const items: ReactNode[] = [];
+    let prev: SplitChildEntry | null = null;
+    let activeIndex = -1;
+    rendered.forEach((entry) => {
+      if (!entry.parked) activeIndex += 1;
+      const i = entry.parked ? -1 : activeIndex;
+      if (entry.parked) {
+        items.push(
+          <div
+            key={entry.node.id}
+            data-layout-root-child-id={entry.node.id}
+            aria-hidden
+            inert
+            className="flex h-full min-h-0 w-0 min-w-0 flex-none overflow-hidden"
+          >
+            <NodeView
+              node={entry.node}
+              atWindowLeft={false}
+              liveFractions={liveFractions}
+              maximizedKind={null}
+              onLive={setLiveFractions}
+              onCommitted={setLayout}
+            />
+          </div>,
+        );
+        return;
+      }
+      if (prev !== null) {
+        if (content.direction === 'row') {
+          items.push(
+            <RootDivider
+              key={`divider-${entry.node.id}`}
+              layout={layout}
+              splitId={content.id}
+              left={prev}
+              right={entry}
+              visibleSiblings={visible}
+              availableWidthHint={availableWidthHint}
+              availableWidthRootRef={layoutRootRef}
+              shareScale={ledger.scale}
+              preserveChatWidth={anchoredWidth !== undefined || expansionEntries.some(
+                ({ node }) => node.type === 'pane' && node.preferredWidth !== undefined,
+              )}
+              nonChatFloorPx={activeNonChatFloorPx}
+              onLive={setLiveFractions}
+              onCommitted={setLayout}
+            />,
+          );
+        } else {
+          items.push(
+            <StaticDivider
+              key={`divider-${entry.node.id}`}
+              direction={content.direction}
+              id={entry.node.id}
+            />,
+          );
+        }
+      }
+      if (entry.node.type === 'split' && content.direction === 'row') {
+        const elastic = containsChat(entry.node);
+        items.push(
+          <div
+            key={entry.node.id}
+            data-layout-root-child-id={entry.node.id}
+            className={
+              elastic
+                ? 'flex h-full min-h-0 min-w-[var(--layout-chat-min,min(400px,100%))] flex-1 overflow-hidden'
+                : 'flex h-full min-h-0 min-w-0 shrink overflow-hidden'
+            }
+            style={elastic ? undefined : { width: rootWidths.splitWidths[entry.node.id] }}
+          >
+            <NodeView
+              node={entry.node}
+              fillPane
+              atWindowLeft={i === leftmostIndex}
+              liveFractions={liveFractions}
+              maximizedKind={null}
+              chatOnly={suppressNonChatPanels}
+              onLive={setLiveFractions}
+              onCommitted={setLayout}
+            />
+          </div>,
+        );
+      } else if (isParkablePaneNode(entry.node)) {
+        items.push(
+          <div key={entry.node.id} data-layout-root-child-id={entry.node.id} className="contents">
+            <NodeView
+              node={entry.node}
+              atWindowLeft={i === leftmostIndex}
+              liveFractions={liveFractions}
+              maximizedKind={null}
+              onLive={setLiveFractions}
+              onCommitted={setLayout}
+            />
+          </div>,
+        );
+      } else {
+        items.push(
+          <NodeView
+            key={entry.node.id}
+            node={entry.node}
+            atWindowLeft={i === leftmostIndex}
+            liveFractions={liveFractions}
+            maximizedKind={null}
+            onLive={setLiveFractions}
+            onCommitted={setLayout}
+          />,
+        );
+      }
+      prev = entry;
+    });
+    body = <>{items}</>;
+  } else {
+    body = (
+      <NodeView
+        node={content}
+        liveFractions={liveFractions}
+        maximizedKind={maximizedKind}
+        onLive={setLiveFractions}
+        onCommitted={setLayout}
+      />
+    );
+  }
+  return (
+    <PanelMaximizeContext.Provider value={maximizeCtx}>
+      <PaneWidthProvider value={rootWidths.panelWidths}>
+        <div
+          ref={layoutRootRef}
+          data-testid="layout-root-content"
+          className="flex min-w-0 flex-1 overflow-hidden"
+          style={rootStyle}
+        >
+          <SidebarPresentationContext.Provider value={expandsRight ? sidebarPresentation : null}>
+            {body}
+          </SidebarPresentationContext.Provider>
+        </div>
+      </PaneWidthProvider>
+    </PanelMaximizeContext.Provider>
+  );
+}

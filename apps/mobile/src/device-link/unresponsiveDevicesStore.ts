@@ -1,0 +1,179 @@
+import { useSyncExternalStore } from 'react';
+import { DeviceLinkError, type DeviceLinkErrorCode } from '@cindy/device-link';
+import { revokedDevicesStore } from '@/device-link/revokedDevicesStore';
+import { localNetworkStore } from '@/device-link/localNetworkStatus';
+import {
+  createDeviceResponsivenessBreaker,
+  type BreakerSendSlot,
+  type BreakerSettleOutcome,
+  type ExpediteProbeOptions,
+} from '@cindy/maker-shared/device-responsiveness';
+
+const unresponsive = new Set<string>();
+let snapshot: ReadonlySet<string> = new Set();
+const listeners = new Set<() => void>();
+
+function emit(): void {
+  snapshot = new Set(unresponsive);
+  for (const listener of listeners) listener();
+}
+
+export const unresponsiveDevicesStore = {
+  markUnresponsive(deviceId: string): void {
+    if (!deviceId || unresponsive.has(deviceId)) return;
+    unresponsive.add(deviceId);
+    emit();
+  },
+
+  clearUnresponsive(deviceId: string): void {
+    if (!unresponsive.delete(deviceId)) return;
+    emit();
+  },
+
+  clearAll(): void {
+    if (unresponsive.size === 0) return;
+    unresponsive.clear();
+    emit();
+  },
+
+  has(deviceId: string): boolean {
+    return unresponsive.has(deviceId);
+  },
+
+  getSnapshot(): ReadonlySet<string> {
+    return snapshot;
+  },
+
+  subscribe(listener: () => void): () => void {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  },
+};
+
+export function useUnresponsiveDevices(): ReadonlySet<string> {
+  return useSyncExternalStore(
+    unresponsiveDevicesStore.subscribe,
+    unresponsiveDevicesStore.getSnapshot,
+    unresponsiveDevicesStore.getSnapshot,
+  );
+}
+
+const DEVICE_UNRESPONSIVE_ERROR_CODE: string = 'DEVICE_UNRESPONSIVE';
+
+export function createDeviceUnresponsiveError(deviceId: string): DeviceLinkError {
+  return new DeviceLinkError(
+    DEVICE_UNRESPONSIVE_ERROR_CODE as DeviceLinkErrorCode,
+    `target device ${deviceId} is unresponsive (circuit open)`,
+  );
+}
+
+const breaker = createDeviceResponsivenessBreaker({
+  onOpenChanged: (deviceId, open) => {
+    if (open) unresponsiveDevicesStore.markUnresponsive(deviceId);
+    else unresponsiveDevicesStore.clearUnresponsive(deviceId);
+  },
+});
+
+export function isDeviceProbeDue(deviceId: string): boolean {
+  return breaker.probeDue(deviceId);
+}
+
+export function expediteDeviceResponsivenessProbe(
+  deviceId: string,
+  options?: ExpediteProbeOptions,
+): boolean {
+  return breaker.expediteProbe(deviceId, options);
+}
+
+export const DEVICE_RESPONSIVENESS_PROBE_CHANNEL = 'local-db:sessions:list';
+
+export function buildDeviceResponsivenessProbeArgs(): unknown[] {
+  return [1, 'all', { includePinned: false }];
+}
+
+export function createDeviceSendCohort(deviceId: string): number {
+  return breaker.createCohort(deviceId);
+}
+
+let appActive = true;
+let appLifecycleEpoch = 0;
+const slotLifecycle = new WeakMap<BreakerSendSlot, {
+  epoch: number; active: boolean; network: ReturnType<typeof localNetworkStore.getSnapshot>;
+}>();
+
+export function noteAppLifecycleState(state: string): void {
+  const active = state === 'active';
+  if (active === appActive) return;
+  appActive = active;
+  appLifecycleEpoch += 1;
+}
+
+function spansLocalInterruption(slot: BreakerSendSlot): boolean {
+  const issued = slotLifecycle.get(slot);
+  return issued !== undefined && (!issued.active || issued.epoch !== appLifecycleEpoch
+    || issued.network.status === 'unavailable' || issued.network !== localNetworkStore.getSnapshot());
+}
+
+export function acquireDeviceSendSlot(
+  deviceId: string,
+  cohort?: number,
+  options?: { allowProbe?: boolean },
+): BreakerSendSlot {
+  const slot = breaker.acquire(deviceId, cohort, options);
+  if (slot.decision === 'reject') throw createDeviceUnresponsiveError(deviceId);
+  slotLifecycle.set(slot, { epoch: appLifecycleEpoch, active: appActive, network: localNetworkStore.getSnapshot() });
+  return slot;
+}
+
+export function settleDeviceSend(
+  deviceId: string,
+  slot: BreakerSendSlot,
+  outcome: BreakerSettleOutcome,
+): void {
+  const effective = outcome === 'timeout'
+    && (revokedDevicesStore.has(deviceId) || spansLocalInterruption(slot))
+    ? 'inconclusive'
+    : outcome;
+  breaker.settle(deviceId, slot, effective);
+}
+
+export function clearDeviceResponsivenessTrackingFor(deviceId: string): void {
+  breaker.clear(deviceId);
+}
+
+export function classifyDeviceSendFailure(error: unknown): BreakerSettleOutcome {
+  return error instanceof DeviceLinkError && error.code === 'INVOKE_TIMEOUT'
+    ? 'timeout'
+    : 'inconclusive';
+}
+
+export const BREAKER_NEUTRAL_INVOKE_CHANNELS: ReadonlySet<string> = new Set([
+  'device-link:media:fetch',
+  'device-link:voice:call',
+  'device-link:voice:credential-sync',
+  'device-link:voice:dictionary-learning',
+  'device-link:voice:transcribe',
+]);
+
+export function classifyDeviceSendSuccess(channel: string, wasProbe = false): BreakerSettleOutcome {
+  if (wasProbe && channel !== DEVICE_RESPONSIVENESS_PROBE_CHANNEL) return 'inconclusive';
+  return BREAKER_NEUTRAL_INVOKE_CHANNELS.has(channel) ? 'inconclusive' : 'responded';
+}
+
+const TERMINAL_LINK_OPEN_ERROR_CODES: ReadonlySet<string> = new Set([
+  'DEVICE_OFFLINE',
+  'REMOTE_DISABLED',
+  'VERSION_MISMATCH',
+]);
+
+export function classifyLinkOpenFailure(error: unknown): BreakerSettleOutcome {
+  if (error instanceof DeviceLinkError && TERMINAL_LINK_OPEN_ERROR_CODES.has(error.code)) {
+    return 'responded';
+  }
+  return classifyDeviceSendFailure(error);
+}
+
+export function resetDeviceResponsivenessTracking(): void {
+  breaker.resetAll();
+  unresponsiveDevicesStore.clearAll();
+}

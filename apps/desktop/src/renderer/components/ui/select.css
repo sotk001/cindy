@@ -1,0 +1,18 @@
+.cindy-select-content {
+  box-shadow: var(--shadow-menu);
+  transform-origin: var(--radix-select-content-transform-origin);
+}
+
+.cindy-select-trigger[data-pointer-focus]:focus-visible {
+  box-shadow: none;
+}
+
+.cindy-select-content[data-state='closed'] {
+  pointer-events: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cindy-select-content[data-state] {
+    animation: none;
+  }
+}

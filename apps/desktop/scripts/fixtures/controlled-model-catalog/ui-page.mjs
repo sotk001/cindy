@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+
+export default {
+  name: 'controlled-model-catalog', entry: './fixture.tsx',
+  viewport: { width: 780, height: 720 },
+  real: 'ModelSelectorContent, useControlledModelLocations, useDeviceProviders, useAgentCapabilities, useRemotePluginEngines, useDevicesPluginEngines, ScheduleFormDialog, updateScheduleOnDevice, CreateWorkerPopover, useOrcaWorkerSelection, ToastContainer',
+  notCovered: 'Real device-link transport, main authorization, actual Agent execution and persistence',
+  cases: {
+    automation: { about: 'Edit a schedule on B with a share only B can access, save and reopen', viewport: { width: 1100, height: 900 } },
+    'automation-plugin-share': { about: 'Edit a schedule on B with a plugin engine share only B received, save, reopen and switch back to B host engine', viewport: { width: 1100, height: 900 } },
+    default: { about: 'A controls B: choose A, B-only share, then B private source' },
+    revoked: { about: 'A controls B; B has lost access to A but retains its share' },
+    local: { about: 'Local catalog still includes private sources without remote reads' },
+    worker: { about: 'Worker uses B-only share; creation returns the actual share ID' },
+    'worker-revoked': { about: 'A revokes B after the Worker model was selected' },
+    favorites: { about: 'B-only share favorites read and write B without any membership on A' },
+    'shared-group-status': { about: 'B-only share shows confirmed availability through B' },
+  },
+  async check(page, ui) {
+    if (ui.case === 'automation') {
+      await page.getByRole('button', { name: /Codex · B Main Model/ }).click();
+      await page.getByRole('button', { name: 'Shared · B-only share', exact: true }).click();
+      const shared = page.getByText('Shared Model', { exact: true }).filter({ visible: true }).first();
+      await shared.waitFor();
+      await ui.capture('automation-host-share');
+      await shared.click();
+      const save = page.getByRole('button', { name: await ui.t('scheduler.editor.promptDialog.saveAria'), exact: true });
+      await save.click();
+      await page.getByTestId('reopen').click();
+      const saved = await page.evaluate(() => window.catalogAcceptance.selected());
+      assert.equal(saved.agentDeviceId, 'share:b-only');
+      assert.equal(saved.modelAgentDeviceId, 'share:b-only');
+      assert.equal(saved.model, 'shared-model');
+      assert.equal(saved.providerId, 'shared');
+      const restored = page.getByRole('button', { name: /Codex · Shared Model/ });
+      await restored.waitFor();
+      await ui.capture('automation-restored');
+      await restored.click();
+      await page.getByRole('button', { name: 'B Main', exact: true }).click();
+      await page.getByText('B Main Model', { exact: true }).filter({ visible: true }).first().click();
+      await save.click();
+      await page.getByTestId('reopen').waitFor();
+      const calls = await page.evaluate(() => window.catalogAcceptance.calls);
+      assert.ok(calls.every(call => call.host === 'device-b'));
+      const updates = calls.filter(call => call.channel === 'maker:schedule:update');
+      assert.equal(updates.length, 2);
+      assert.equal(updates[1].args[1].agentDeviceId, null);
+      assert.equal(updates[1].args[1].modelAgentDeviceId, '');
+      assert.equal(updates[1].args[1].model, 'b-main-model');
+      await page.getByTestId('reopen').click();
+      await page.getByRole('button', { name: /Codex · B Main Model/ }).click();
+      await page.getByRole('button', { name: 'Shared · B-only share', exact: true }).click();
+      await shared.waitFor();
+      return;
+    }
+    if (ui.case === 'automation-plugin-share') {
+      await page.getByRole('button', { name: /Codex · B Main Model/ }).click();
+      await page.getByRole('button', { name: 'AGY · Lizi AGY', exact: true }).click();
+      const sharedPluginModel = page.getByText('Gemini 4 Neon', { exact: true }).filter({ visible: true }).first();
+      await sharedPluginModel.waitFor();
+      await ui.capture('automation-plugin-share-picker');
+      await sharedPluginModel.click();
+      const save = page.getByRole('button', { name: await ui.t('scheduler.editor.promptDialog.saveAria'), exact: true });
+      await save.click();
+      await page.getByTestId('reopen').click();
+      const saved = await page.evaluate(() => window.catalogAcceptance.selected());
+      assert.equal(saved.agentKind, 'acp');
+      assert.equal(saved.modelAgentKind, 'acp');
+      assert.equal(saved.agentDeviceId, 'share:b-plugin');
+      assert.equal(saved.modelAgentDeviceId, 'share:b-plugin');
+      assert.equal(saved.providerId, 'acp-plugin:agy:engine');
+      assert.equal(saved.model, 'gemini-4-neon');
+      const restored = page.getByRole('button', { name: /AGY · Gemini 4 Neon/ });
+      await restored.waitFor();
+      assert.equal(await restored.locator('[data-remote-source-mark]').count(), 1);
+      await ui.capture('automation-plugin-share-restored');
+      await restored.click();
+      await page.getByRole('button', { name: 'Host Engine', exact: true }).click();
+      await page.getByText('Host Model', { exact: true }).filter({ visible: true }).first().click();
+      await save.click();
+      await page.getByTestId('reopen').waitFor();
+      const calls = await page.evaluate(() => window.catalogAcceptance.calls);
+      assert.ok(calls.every(call => call.host === 'device-b'));
+      assert.ok(calls.some(call =>
+        call.channel === 'maker:model-catalog:read'
+        && call.args[0]?.op === 'read'
+        && call.args[0]?.agentDeviceId === 'share:b-plugin'
+        && call.args[0]?.channel === 'maker:list-plugin-engines'));
+      const updates = calls.filter(call => call.channel === 'maker:schedule:update');
+      assert.equal(updates.length, 2);
+      assert.equal(updates[1].args[1].agentKind, 'acp');
+      assert.equal(updates[1].args[1].modelAgentKind, 'acp');
+      assert.equal(updates[1].args[1].agentDeviceId, null);
+      assert.equal(updates[1].args[1].modelAgentDeviceId, '');
+      assert.equal(updates[1].args[1].providerId, 'acp-plugin:host:engine');
+      assert.equal(updates[1].args[1].model, 'host-model');
+      await page.getByTestId('reopen').click();
+      const hostRestored = page.getByRole('button', { name: /Host Engine · Host Model/ });
+      await hostRestored.waitFor();
+      assert.equal(await hostRestored.locator('[data-remote-source-mark]').count(), 0);
+      await ui.capture('automation-plugin-host-restored');
+      return;
+    }
+    if (ui.case === 'worker-revoked') {
+      await page.getByText('A Open Model', { exact: true }).first().waitFor();
+      await page.getByRole('button', { name: await ui.t('orca.createWorker.submit'), exact: true }).click();
+      await page.getByText(await ui.t('settings.remoteControl.accessRevokedByPeer'), { exact: true }).waitFor();
+      const attempts = await page.evaluate(() => window.catalogAcceptance.calls.filter(call => call.channel === 'maker:worker:create'));
+      assert.equal(attempts.length, 1);
+      assert.equal(attempts[0].args[0].agentDeviceId, 'device-a');
+      await ui.capture('worker-access-revoked');
+      return;
+    }
+    if (ui.case === 'worker') {
+      await page.getByRole('dialog').waitFor();
+      await page.getByText('Shared Model', { exact: true }).first().waitFor();
+      await ui.capture('worker-shared-model');
+      await page.getByRole('button', { name: await ui.t('orca.createWorker.submit'), exact: true }).click();
+      await page.waitForFunction(() => window.catalogAcceptance.selected() !== null);
+      const selection = await page.evaluate(() => window.catalogAcceptance.selected());
+      assert.equal(selection.agentDeviceId, 'share:b-only');
+      assert.equal(selection.model, 'shared-model');
+      assert.equal(selection.executionDeviceId, undefined);
+      return;
+    }
+    const list = page.getByRole('listbox', { name: await ui.t('newChat.modelSelector.modelListAria') });
+    await list.waitFor();
+    if (ui.case === 'revoked') {
+      await page.getByRole('button', { name: 'Shared · B-only share', exact: true }).click();
+      await list.getByText('Shared Model', { exact: true }).waitFor();
+      assert.equal(await page.getByRole('button', { name: /Computer A/ }).count(), 0);
+      assert.equal(await list.getByText('A Open Model', { exact: true }).count(), 0);
+      await ui.capture('revoked-source-with-active-share');
+      return;
+    }
+    if (ui.case === 'local') {
+      await list.getByText('A Private Model', { exact: true }).waitFor();
+      assert.equal(await list.getByText('B Main Model', { exact: true }).count(), 0);
+      assert.deepEqual(await page.evaluate(() => window.catalogAcceptance.calls), []);
+      await ui.capture('local-private-models');
+      return;
+    }
+    if (ui.case === 'shared-group-status') {
+      await page.locator('[data-rail-item="remote:share:b-only:shared"]').click();
+      await list.getByText('Shared Model', { exact: true }).waitFor();
+      await page.getByRole('status').filter({ hasText: await ui.t('providerShare.received.groupStatus.summary', { ready: 1, total: 2 }) }).waitFor();
+      const calls = await page.evaluate(() => window.catalogAcceptance.calls);
+      assert.deepEqual(calls.filter(call => call.args[0]?.args?.[0]?.includeSharedGroupStatus), [{
+        host: 'device-b', channel: 'maker:model-catalog:read', args: [{
+          op: 'read', agentDeviceId: 'share:b-only', channel: 'maker:provider:list', args: [{ includeSharedGroupStatus: true }],
+        }],
+      }]);
+      await ui.capture('host-share-status');
+      return;
+    }
+    if (ui.case === 'favorites') {
+      await page.getByRole('button', { name: 'Shared · B-only share', exact: true }).click();
+      const model = list.getByRole('option').filter({ hasText: 'Shared Model' }).first();
+      await model.hover();
+      await model.getByRole('button', { name: await ui.t('newChat.modelSelector.unified.addFavorite'), exact: true }).click();
+      await page.waitForFunction(() => window.catalogAcceptance.favorites().length === 1);
+      const saved = await page.evaluate(() => window.catalogAcceptance.favorites()[0]);
+      assert.equal(saved.providerId, 'provider-share-favorite:["b-only","b-member","shared","global"]');
+      await page.locator('[data-rail-item="all"]').click();
+      await page.locator('[data-picker-sub-tab=":favorites"]').click();
+      await list.getByText('Shared Model', { exact: true }).waitFor();
+      await ui.capture('host-share-favorite');
+      await list.getByText('Shared Model', { exact: true }).click();
+      await page.waitForFunction(() => window.catalogAcceptance.selected()?.agentDevice?.deviceId === 'share:b-only');
+      assert.equal((await page.evaluate(() => window.catalogAcceptance.selected())).providerId, 'shared');
+      await list.getByRole('button', { name: await ui.t('newChat.modelSelector.unified.removeFavorite'), exact: true }).click();
+      await page.waitForFunction(() => window.catalogAcceptance.favorites().length === 0);
+      const calls = await page.evaluate(() => window.catalogAcceptance.calls);
+      assert.ok(calls.every(call => call.host === 'device-b'));
+      assert.deepEqual(calls.filter(call => call.channel === 'maker:model-favorites:apply').map(call => call.args[0].kind), ['add', 'remove']);
+      return;
+    }
+    for (const step of [
+      { rail: 'A Open · Computer A', model: 'A Open Model', id: 'a-open-model', source: 'device-a' },
+      { rail: 'Shared · B-only share', model: 'Shared Model', id: 'shared-model', source: 'share:b-only' },
+      { rail: 'B Private', model: 'B Private Model', id: 'b-private-model', source: null },
+    ]) {
+      await page.getByRole('button', { name: step.rail, exact: true }).click();
+      await list.getByText(step.model, { exact: true }).waitFor();
+      assert.equal(await list.getByText('A Private Model', { exact: true }).count(), 0);
+      await ui.capture(step.id);
+      await list.getByText(step.model, { exact: true }).click();
+      await page.waitForFunction(id => window.catalogAcceptance.selected()?.modelId === id, step.id);
+      const selected = await page.evaluate(() => window.catalogAcceptance.selected());
+      assert.equal(selected.agentDevice?.deviceId ?? null, step.source);
+    }
+    const calls = await page.evaluate(() => window.catalogAcceptance.calls);
+    assert.ok(calls.length > 0 && calls.every(call => call.host === 'device-b'));
+  },
+};

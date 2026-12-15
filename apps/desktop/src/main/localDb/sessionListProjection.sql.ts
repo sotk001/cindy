@@ -1,0 +1,94 @@
+import { SESSION_LIST_MESSAGE_COUNT_CAP } from '@cindy/maker-shared/session-list';
+
+export { SESSION_LIST_MESSAGE_COUNT_CAP };
+
+export const LIST_PREVIEW_EXTRACT_CHARS = 512;
+
+export const LIST_PREVIEW_EXTRACT_SQL = `CASE
+  WHEN json_valid(m.content) = 0 THEN substr(m.content, 1, ${LIST_PREVIEW_EXTRACT_CHARS})
+  WHEN json_type(m.content) = 'text' THEN substr(json_extract(m.content, '$'), 1, ${LIST_PREVIEW_EXTRACT_CHARS})
+  WHEN m.role = 'user' AND json_type(m.content) = 'object' THEN substr(json_extract(m.content, '$.text'), 1, ${LIST_PREVIEW_EXTRACT_CHARS})
+  ELSE NULL
+END`;
+
+export const EMPTY_ASSISTANT_CONTENT_SQL = `('""', '')`;
+
+export function isEmptyAssistantContent(content: string): boolean {
+  return content === '""' || content === '';
+}
+
+export const LATEST_VISIBLE_PREVIEW_FILTER_SQL = `m.role IN ('user', 'assistant')
+    AND m.rewind_at IS NULL
+    AND (m.role != 'assistant' OR m.content NOT IN ${EMPTY_ASSISTANT_CONTENT_SQL})
+    AND (m.role != 'user' OR m.agent_meta IS NULL OR CASE WHEN json_valid(m.agent_meta) THEN json_extract(m.agent_meta, '$.autoResume') END IS NOT 1)`;
+
+export const LATEST_VISIBLE_PREVIEW_FROM_SQL = `FROM messages m
+      WHERE m.session_id = sessions.id
+        AND ${LATEST_VISIBLE_PREVIEW_FILTER_SQL}
+        AND (sessions.cleared_at IS NULL OR m.created_at > sessions.cleared_at)
+      ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1`;
+
+export const SESSION_LIST_PROJECTION_BACKFILL_SQL = `UPDATE sessions
+SET
+  list_preview = CASE
+    WHEN NULLIF(sessions.list_preview, '') IS NULL THEN NULLIF((
+      SELECT ${LIST_PREVIEW_EXTRACT_SQL} ${LATEST_VISIBLE_PREVIEW_FROM_SQL}
+    ), '')
+    ELSE sessions.list_preview
+  END,
+  list_preview_role = CASE
+    WHEN NULLIF(sessions.list_preview, '') IS NULL THEN (
+      SELECT m.role ${LATEST_VISIBLE_PREVIEW_FROM_SQL}
+    )
+    ELSE sessions.list_preview_role
+  END,
+  list_message_count = CASE
+    WHEN sessions.list_message_count IS NULL THEN (
+      SELECT count(*) FROM messages m WHERE m.session_id = sessions.id
+    )
+    ELSE sessions.list_message_count
+  END
+FROM (
+  SELECT json_extract(value, '$.id') AS id FROM json_each(?)
+) AS payload
+WHERE sessions.id = payload.id`;
+
+export const SESSION_LIST_IM_CHANNEL_SQL = `(
+  CASE
+    WHEN sessions.source = 'plugin' THEN COALESCE(
+      NULLIF(NULLIF(trim(sessions.im_channel), ''), 'im'),
+      (
+        SELECT CASE
+          WHEN json_valid(m.agent_meta) AND json_type(m.agent_meta, '$.sourcePlugin.relay.platform') = 'text'
+            THEN NULLIF(trim(json_extract(m.agent_meta, '$.sourcePlugin.relay.platform')), '')
+        END
+        FROM messages m
+        WHERE m.session_id = sessions.id AND m.role = 'user'
+        ORDER BY m.created_at ASC, m.rowid ASC LIMIT 1
+      ),
+      NULLIF(trim(sessions.im_channel), ''),
+      (
+        SELECT CASE
+          WHEN json_valid(r.payload) AND json_extract(r.payload, '$.imProject') IS NOT NULL THEN 'im'
+        END
+        FROM plugin_task_requests r
+        WHERE r.id = sessions.id AND r.operation = 'create'
+      )
+    )
+    WHEN sessions.source = 'desktop' THEN COALESCE(
+      NULLIF(trim(sessions.im_channel), ''),
+      (
+        SELECT CASE
+          WHEN json_valid(m.agent_meta) AND json_type(m.agent_meta, '$.hookSource.im') = 'text'
+            THEN NULLIF(trim(json_extract(m.agent_meta, '$.hookSource.im')), '')
+          WHEN json_valid(m.agent_meta) AND json_type(m.agent_meta, '$.imSource.im') = 'text'
+            THEN NULLIF(trim(json_extract(m.agent_meta, '$.imSource.im')), '')
+        END
+        FROM messages m
+        WHERE m.session_id = sessions.id AND m.role = 'user'
+        ORDER BY m.created_at ASC, m.rowid ASC LIMIT 1
+      )
+    )
+    ELSE NULLIF(trim(sessions.im_channel), '')
+  END
+)`;

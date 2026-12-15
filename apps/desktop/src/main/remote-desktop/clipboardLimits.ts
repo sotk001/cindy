@@ -1,0 +1,2 @@
+export const CLIPBOARD_IMAGE_PIXELS = 24_000_000;
+export const CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;

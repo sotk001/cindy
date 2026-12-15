@@ -1,0 +1,242 @@
+import { BrowserWindow, ipcMain } from 'electron';
+
+import { createAnalyticsSettingsWriter } from './analyticsSettingsCore.js';
+import * as authManager from './authManager';
+import {
+  acceptPrivacyConsent,
+  clearAnalyticsEnabledOverride,
+  closeLegacyConsentMigration,
+  isAnalyticsAllowed,
+  isAnalyticsEnabledCustomized,
+  migrateExistingLoginAsConsented,
+  readAnalyticsSettings,
+  setAnalyticsEnabled,
+} from './analytics-settings-store';
+import { acceptCurrentLegalTerms, readLegalTermsConsentStatus } from './legal-terms-store';
+import { createLogger } from './logger';
+import { onQuit } from './lifecycle';
+import { assertTrustedAppRendererEvent } from './security/trustedAppRenderer.js';
+import { throwIpcError } from './utils/ipcValidate.js';
+import {
+  ANALYTICS_SETTINGS_CHANGE_CHANNEL,
+  type AnalyticsSettingsPayload,
+} from '../shared/analyticsSettings';
+
+const log = createLogger('analytics-settings');
+
+interface ProductTokens {
+  prepare(): void;
+  interrupt(): void;
+  revokeAll(): void;
+  report(): Promise<void>;
+}
+let productTokens: ProductTokens | undefined;
+let ipcRegistered = false;
+let migrationEvaluated = false;
+let unsubscribeAuthState: (() => void) | null = null;
+
+function writeOrThrowIpcError(write: () => void, context: string): void {
+  try {
+    write();
+  } catch (err) {
+    log.error(context, err);
+    throwIpcError('INTERNAL', 'failed to persist analytics settings');
+  }
+}
+
+function isReportingAllowedNow(): boolean {
+  return isAnalyticsAllowed() && !authManager.isLocalMode();
+}
+
+export function analyticsSettingsPayload(): AnalyticsSettingsPayload {
+  const value = readAnalyticsSettings();
+  return {
+    privacyConsentAccepted: value.privacyConsentAccepted,
+    analyticsEnabled: value.analyticsEnabled,
+    analyticsEnabledCustomized: isAnalyticsEnabledCustomized(),
+    allowed: isReportingAllowedNow(),
+    legalTermsUpdateRequired: isLegalTermsUpdateRequired(value.privacyConsentAccepted),
+  };
+}
+
+function isLegalTermsUpdateRequired(privacyConsentAccepted: boolean): boolean {
+  if (!privacyConsentAccepted) return false;
+  try {
+    return readLegalTermsConsentStatus() === 'outdated';
+  } catch (err) {
+    log.warn('read legal terms consent failed (non-fatal)', err);
+    return false;
+  }
+}
+
+function broadcastSettingsChange(): void {
+  productTokens?.prepare();
+  const payload = analyticsSettingsPayload();
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) continue;
+    try {
+      win.webContents.send(ANALYTICS_SETTINGS_CHANGE_CHANNEL, payload);
+    } catch (err) {
+      log.warn(`broadcast '${ANALYTICS_SETTINGS_CHANGE_CHANNEL}' failed (non-fatal)`, err);
+    }
+  }
+}
+
+type PermissionListener = (allowed: boolean, explicitEnabled?: boolean) => void;
+const permissionListeners = new Set<PermissionListener>();
+export function onAnalyticsPermissionChange(listener: PermissionListener): () => void {
+  permissionListeners.add(listener);
+  return () => { permissionListeners.delete(listener); };
+}
+
+export function applyPermissionChange(explicitEnabled?: boolean): void {
+  broadcastSettingsChange();
+  const allowed = isReportingAllowedNow();
+  for (const listener of permissionListeners) {
+    try {
+      listener(allowed, explicitEnabled);
+    } catch (err) {
+      log.warn('Could not apply usage statistics preference to local reporting', err);
+      if (explicitEnabled !== undefined) throwIpcError('INTERNAL', 'failed to apply analytics preference');
+    }
+  }
+}
+
+const writeAnalyticsSettings = createAnalyticsSettingsWriter({
+  persist: writeOrThrowIpcError,
+  revoke: () => productTokens?.revokeAll(),
+  set: enabled => setAnalyticsEnabled(enabled),
+  reset: () => clearAnalyticsEnabledOverride(),
+  acceptPrivacy: () => acceptPrivacyConsent(),
+  acceptTerms: () => acceptCurrentLegalTerms(),
+  apply: applyPermissionChange,
+  read: analyticsSettingsPayload,
+});
+
+function migrateOrLog(): void {
+  try {
+    if (migrateExistingLoginAsConsented(true)) applyPermissionChange();
+  } catch (err) {
+    log.warn('existing-login consent migration failed (non-fatal)', err);
+  }
+}
+
+function sealMigrationWindowOrLog(): void {
+  try {
+    closeLegacyConsentMigration();
+  } catch (err) {
+    log.warn('closing legacy consent migration window failed (non-fatal)', err);
+  }
+}
+
+function closeMigrationWindowOrLog(): void {
+  try {
+    if (!authManager.hasNoPersistedAuthCredentials()) {
+      log.info('legacy consent migration window kept open — persisted credentials still present');
+      return;
+    }
+  } catch (err) {
+    log.warn('persisted credential probe failed; keeping migration window open', err);
+    return;
+  }
+  sealMigrationWindowOrLog();
+}
+
+export function noteAuthColdStartState(
+  state: { isAuthenticated: boolean },
+  pendingCompletion: Promise<{ isAuthenticated: boolean }> | null,
+): void {
+  if (migrationEvaluated) return;
+
+  const signedIn = state.isAuthenticated && !authManager.isLocalMode();
+  if (signedIn) {
+    migrationEvaluated = true;
+    migrateOrLog();
+    return;
+  }
+
+  if (pendingCompletion) {
+    void pendingCompletion
+      .then((finalState) => {
+        if (migrationEvaluated) return;
+        migrationEvaluated = true;
+        const finalSignedIn = finalState.isAuthenticated && !authManager.isLocalMode();
+        if (finalSignedIn) migrateOrLog();
+        else closeMigrationWindowOrLog();
+      })
+      .catch(() => {
+        migrationEvaluated = true;
+      });
+    return;
+  }
+
+  migrationEvaluated = true;
+  closeMigrationWindowOrLog();
+}
+
+export function initAnalyticsSettingsService(reporter?: ProductTokens): void {
+  if (ipcRegistered) {
+    log.warn('initAnalyticsSettingsService called twice, ignoring');
+    return;
+  }
+  ipcRegistered = true;
+  productTokens = reporter;
+  reporter?.prepare();
+  const interval = reporter && setInterval(() => void reporter.report(), (45 + Math.random()*30)*60_000);
+  interval?.unref();
+  const first = reporter && setTimeout(() => void reporter.report(), (1 + Math.random()*4)*60_000);
+  first?.unref();
+
+  unsubscribeAuthState = authManager.onAuthStateChange(() => {
+    productTokens?.interrupt();
+    if (authManager.isLocalMode()) sealMigrationWindowOrLog();
+    applyPermissionChange();
+  });
+
+  ipcMain.handle('analytics:settings-get', (event) => {
+    assertTrustedAppRendererEvent(event);
+    return analyticsSettingsPayload();
+  });
+
+  ipcMain.handle('analytics:settings-set-enabled', (event, rawEnabled: unknown) => {
+    assertTrustedAppRendererEvent(event);
+    return writeAnalyticsSettings(rawEnabled === true);
+  });
+
+  ipcMain.handle('analytics:settings-reset-enabled', (event) => {
+    assertTrustedAppRendererEvent(event);
+    return writeAnalyticsSettings('reset');
+  });
+
+  ipcMain.handle('analytics:consent-accept', (event) => {
+    assertTrustedAppRendererEvent(event);
+    return writeAnalyticsSettings('accept');
+  });
+
+  ipcMain.handle('analytics:legal-terms-accept', (event) => {
+    assertTrustedAppRendererEvent(event);
+    writeOrThrowIpcError(() => acceptCurrentLegalTerms(), 'record legal terms consent failed');
+    broadcastSettingsChange();
+    return analyticsSettingsPayload();
+  });
+
+  onQuit('analytics-settings', () => {
+    productTokens?.interrupt();
+    if (interval) clearInterval(interval);
+    if (first) clearTimeout(first);
+    productTokens = undefined;
+    ipcRegistered = false;
+    unsubscribeAuthState?.();
+    unsubscribeAuthState = null;
+  });
+}
+
+export const __testing = {
+  resetForTests(): void {
+    ipcRegistered = false;
+    migrationEvaluated = false;
+    unsubscribeAuthState?.();
+    unsubscribeAuthState = null;
+  },
+  broadcastSettingsChange,
+};

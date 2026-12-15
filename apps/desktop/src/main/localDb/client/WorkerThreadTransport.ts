@@ -1,0 +1,648 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Worker } from 'node:worker_threads';
+import { trackMemoryWorker } from '../../process-monitor/worker-memory.js';
+
+import { memberWriter } from '../../device-link/memberWriteFence.js';
+import {
+  createDbTransportError,
+  DB_TRANSPORT_NOT_SENT,
+  DB_TRANSPORT_OUTCOME_UNKNOWN,
+  DB_RPC_CANCELLED,
+  type CorruptionEvent,
+  type DbTransport,
+  type DbTransportTerminationInfo,
+  type LogEvent,
+  type RpcRequest,
+  type RpcResponse,
+  type VecStatusEvent,
+  type WorkerMessage,
+} from './DbTransport.js';
+import { getInlineDbWorkerCode } from './inlineDbWorkerCode.js';
+import { isSqliteCorruption, createCorruptDbUnavailableError } from './sqliteCorruption.js';
+import { currentReplanRpcLimit, isBackgroundDbRpc, type ReplanRpcLimit } from './rpcAdmission.js';
+
+interface RpcDispatch {
+  op: string;
+  enqueuedAt: number;
+  dispatchedAt: number;
+}
+
+interface PendingRpc extends RpcDispatch {
+  admitMember?: () => void;
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timeout: ReturnType<typeof setTimeout>;
+  sentAtMs: number;
+  background: boolean;
+}
+
+interface TimedOutRpc extends RpcDispatch {
+  timedOutAt: number;
+}
+
+function elapsedMs(from: number, to: number): number {
+  return Math.round(Math.max(0, to - from));
+}
+
+interface QueuedRpc {
+  replan?: ReplanRpcLimit;
+  preSend?: () => void;
+  enqueuedAt: number;
+  req: RpcRequest;
+  transferList: unknown[];
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  budgetStartedAtMs: number;
+  queueTimeout?: ReturnType<typeof setTimeout>;
+  background: boolean;
+}
+
+const SLEEP_DETECTION_SLACK_MS = 5_000;
+
+export type RpcTimeoutVerdict =
+  { kind: 'reject'; wallElapsedMs: number } | { kind: 'rearm'; wallElapsedMs: number };
+
+export function evaluateRpcTimeout(
+  sentAtMs: number,
+  nowMs: number,
+  budgetMs: number,
+): RpcTimeoutVerdict {
+  const wallElapsedMs = nowMs - sentAtMs;
+  if (wallElapsedMs > budgetMs + SLEEP_DETECTION_SLACK_MS) {
+    return { kind: 'rearm', wallElapsedMs };
+  }
+  return { kind: 'reject', wallElapsedMs };
+}
+
+type EventName = 'log' | 'vec-status';
+
+export interface WorkerThreadTransportOptions {
+  userId?: string;
+  dbPath?: string;
+  drizzleDir?: string;
+  sqliteVecExtPath?: string;
+  nativeBinding?: string;
+  betterSqliteModulePath?: string;
+  workerScriptPath?: string;
+  useInlineWorker?: boolean;
+  optimizeInitialDelayMs?: number;
+  maxInFlightRpcs?: number;
+  maxQueuedRpcs?: number;
+  rpcTimeoutMs?: number;
+  maxBackgroundInFlightRpcs?: number;
+  maxBackgroundQueuedRpcs?: number;
+  onCorruption?: (error: Error) => void;
+}
+
+export class WorkerThreadTransport implements DbTransport {
+  private static readonly RPC_TIMEOUT_MS = 30_000;
+  private static readonly MAX_TIMED_OUT_RPCS = 128;
+  private static readonly DEFAULT_MAX_IN_FLIGHT_RPCS = 128;
+  private static readonly DEFAULT_MAX_QUEUED_RPCS = 512;
+  private static readonly DEFAULT_MAX_BACKGROUND_IN_FLIGHT_RPCS = 16;
+  private static readonly DEFAULT_MAX_BACKGROUND_QUEUED_RPCS = 32;
+
+  private worker: Worker;
+  private static nextId = 1;
+  private closed = false;
+  private closing = false;
+  private corruptionError: Error | null = null;
+  private readonly corruptionFlag = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  private vecLoaded = false;
+  private readonly pending = new Map<number, PendingRpc>();
+  private readonly postedReplans = new Map<number, string>();
+  private readonly replanCounts = new Map<string, number>();
+  private readonly timedOut = new Map<number, TimedOutRpc>();
+  private readonly queued: QueuedRpc[] = [];
+  private windowQueryRows = 0;
+  private windowReplies = 0;
+  private windowTransfers = 0;
+  private readonly eventListeners = new Map<EventName, Set<(payload: unknown) => void>>();
+  private readonly terminatedListeners = new Set<(info: DbTransportTerminationInfo) => void>();
+  private readonly opts: WorkerThreadTransportOptions;
+
+  constructor(opts: WorkerThreadTransportOptions = {}) {
+    this.opts = opts;
+    this.worker = this.spawnWorker();
+  }
+
+  send<R = unknown>(op: string, args?: unknown, transferList?: unknown[], preSend?: () => void): Promise<R> {
+    if (this.closed || this.closing) {
+      return Promise.reject(
+        createDbTransportError(DB_TRANSPORT_NOT_SENT, 'db worker transport is closed'),
+      );
+    }
+    if (this.corruptionError && op !== 'closeDb') {
+      return Promise.reject(createCorruptDbUnavailableError(this.corruptionError));
+    }
+    const id = WorkerThreadTransport.nextId++;
+    const req: RpcRequest = { id, op, args, memberFence: op === 'tx' ? memberWriter.getStore() : undefined };
+    const replan = currentReplanRpcLimit();
+    const background = isBackgroundDbRpc();
+    return new Promise<R>((resolve, reject) => {
+      const queued: QueuedRpc = {
+        replan,
+        preSend,
+        enqueuedAt: performance.timeOrigin + performance.now(),
+        req,
+        transferList: transferList ?? [],
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        budgetStartedAtMs: Date.now(),
+        background,
+      };
+      if (this.canDispatchImmediately(queued)) {
+        this.dispatch(queued);
+        return;
+      }
+      if (!this.canEnqueue(queued)) {
+        reject(
+          createDbTransportError(
+            DB_TRANSPORT_NOT_SENT,
+            `db worker RPC queue overloaded: op="${op}" inFlight=${this.pending.size}` +
+              ` queued=${this.queued.length}` +
+              ` backgroundInFlight=${this.backgroundPendingCount()}` +
+              ` backgroundQueued=${this.backgroundQueuedCount()}`,
+          ),
+        );
+        return;
+      }
+      this.queued.push(queued);
+      this.armQueuedTimeout(queued);
+    });
+  }
+
+  on(event: 'log', cb: (payload: LogEvent) => void): void;
+  on(event: 'vec-status', cb: (payload: VecStatusEvent) => void): void;
+  on(
+    event: EventName,
+    cb: ((payload: LogEvent) => void) | ((payload: VecStatusEvent) => void),
+  ): void {
+    const listeners = this.eventListeners.get(event) ?? new Set<(payload: unknown) => void>();
+    listeners.add(cb as (payload: unknown) => void);
+    this.eventListeners.set(event, listeners);
+  }
+
+  onTerminated(cb: (info: DbTransportTerminationInfo) => void): void {
+    this.terminatedListeners.add(cb);
+  }
+
+  async close(): Promise<void> {
+    if (this.closed || this.closing) return;
+    const canCloseGracefully = this.pending.size === 0 && this.queued.length === 0 && this.postedReplans.size === 0;
+    const gracefulClose = canCloseGracefully ? this.send('closeDb') : null;
+    this.closing = true;
+    try {
+      await gracefulClose;
+    } catch {
+    } finally {
+      this.closed = true;
+      this.rejectAllPending(
+        createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'db worker transport closed'),
+        createDbTransportError(DB_TRANSPORT_NOT_SENT, 'db worker transport closed'),
+      );
+      await this.worker.terminate();
+    }
+  }
+
+  terminateForTest(): Promise<number> {
+    return this.worker.terminate();
+  }
+
+  get isVecAvailable(): boolean {
+    return this.vecLoaded;
+  }
+
+  private get maxInFlightRpcs(): number {
+    return this.opts.maxInFlightRpcs ?? WorkerThreadTransport.DEFAULT_MAX_IN_FLIGHT_RPCS;
+  }
+
+  private get maxQueuedRpcs(): number {
+    return this.opts.maxQueuedRpcs ?? WorkerThreadTransport.DEFAULT_MAX_QUEUED_RPCS;
+  }
+
+  private get rpcTimeoutMs(): number {
+    return this.opts.rpcTimeoutMs ?? WorkerThreadTransport.RPC_TIMEOUT_MS;
+  }
+
+  private get maxBackgroundInFlightRpcs(): number {
+    return Math.min(
+      this.maxInFlightRpcs,
+      this.opts.maxBackgroundInFlightRpcs ?? WorkerThreadTransport.DEFAULT_MAX_BACKGROUND_IN_FLIGHT_RPCS,
+    );
+  }
+
+  private get maxBackgroundQueuedRpcs(): number {
+    return Math.min(
+      this.maxQueuedRpcs,
+      this.opts.maxBackgroundQueuedRpcs ?? WorkerThreadTransport.DEFAULT_MAX_BACKGROUND_QUEUED_RPCS,
+    );
+  }
+
+  private backgroundPendingCount(): number {
+    let count = 0;
+    for (const pending of this.pending.values()) {
+      if (pending.background) count += 1;
+    }
+    return count;
+  }
+
+  private backgroundQueuedCount(): number {
+    let count = 0;
+    for (const item of this.queued) {
+      if (item.background) count += 1;
+    }
+    return count;
+  }
+
+  private canDispatchImmediately(item: QueuedRpc): boolean {
+    if (this.pending.size >= this.maxInFlightRpcs) return false;
+    if (item.background && this.backgroundPendingCount() >= this.maxBackgroundInFlightRpcs) {
+      return false;
+    }
+    return true;
+  }
+
+  private canEnqueue(item: QueuedRpc): boolean {
+    if (this.queued.length >= this.maxQueuedRpcs) return false;
+    if (item.background && this.backgroundQueuedCount() >= this.maxBackgroundQueuedRpcs) {
+      return false;
+    }
+    return true;
+  }
+
+  private handleQueueTimeout(item: QueuedRpc, now: number): RpcTimeoutVerdict['kind'] {
+    const verdict = evaluateRpcTimeout(item.budgetStartedAtMs, now, this.rpcTimeoutMs);
+    if (verdict.kind === 'rearm') {
+      item.budgetStartedAtMs = now;
+    } else {
+      item.reject(
+        createDbTransportError(
+          DB_TRANSPORT_NOT_SENT,
+          `db worker RPC queue timeout: op="${item.req.op}" id=${item.req.id}` +
+            ` exceeded ${this.rpcTimeoutMs / 1000}s total budget`,
+        ),
+      );
+    }
+    return verdict.kind;
+  }
+
+  private armQueuedTimeout(item: QueuedRpc): void {
+    const onTimeout = (): void => {
+      const index = this.queued.indexOf(item);
+      if (index < 0) return;
+      if (this.handleQueueTimeout(item, Date.now()) === 'rearm') {
+        item.queueTimeout = setTimeout(onTimeout, this.rpcTimeoutMs);
+        return;
+      }
+      this.queued.splice(index, 1);
+    };
+    item.queueTimeout = setTimeout(onTimeout, this.rpcTimeoutMs);
+  }
+
+  private rejectIfQueueExpired(item: QueuedRpc): boolean {
+    const now = Date.now();
+    return now - item.budgetStartedAtMs >= this.rpcTimeoutMs && this.handleQueueTimeout(item, now) === 'reject';
+  }
+
+  private dispatch(item: QueuedRpc): void {
+    const { id, op } = item.req;
+    if (item.queueTimeout) {
+      clearTimeout(item.queueTimeout);
+      if (this.rejectIfQueueExpired(item)) return;
+    }
+    try {
+      item.preSend?.();
+    } catch (error) {
+      item.reject(toError(error));
+      return;
+    }
+    if (item.queueTimeout && item.preSend && this.rejectIfQueueExpired(item)) return;
+    if (item.replan) {
+      const { scheduleId, limit } = item.replan;
+      const count = this.replanCounts.get(scheduleId) ?? 0;
+      if (count >= limit) {
+        item.reject(createDbTransportError(DB_TRANSPORT_NOT_SENT, 'replan RPC limit reached while awaiting worker replies'));
+        return;
+      }
+      this.replanCounts.set(scheduleId, count + 1);
+      this.postedReplans.set(id, scheduleId);
+      item.req.startState = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    }
+    const { startState } = item.req;
+    const onTimeout = (): void => {
+      const pending = this.pending.get(id);
+      if (!pending) return;
+      const verdict = evaluateRpcTimeout(pending.sentAtMs, Date.now(), this.rpcTimeoutMs);
+      if (verdict.kind === 'rearm') {
+        this.emitClientLog('warn', {
+          event: 'rpc.timeout.rearmedAfterSleep',
+          op,
+          id,
+          wallElapsedMs: verdict.wallElapsedMs,
+        });
+        pending.sentAtMs = Date.now();
+        pending.timeout = setTimeout(onTimeout, this.rpcTimeoutMs);
+        return;
+      }
+      const cancelledBeforeStart = startState !== undefined &&
+        Atomics.exchange(startState, 0, 1) === 0;
+      this.pending.delete(id);
+      const { enqueuedAt, dispatchedAt } = pending;
+      const timedOutAt = performance.timeOrigin + performance.now();
+      const dispatch = { op, enqueuedAt, dispatchedAt, timedOutAt };
+      if (this.timedOut.size >= WorkerThreadTransport.MAX_TIMED_OUT_RPCS) {
+        const oldest = this.timedOut.keys().next().value;
+        if (oldest !== undefined) this.timedOut.delete(oldest);
+      }
+      this.timedOut.set(id, dispatch);
+      this.emitRpcDebug('rpc.timeout', id, dispatch, timedOutAt, {
+        dispatchedMs: elapsedMs(dispatchedAt, timedOutAt),
+        workerTiming: 'unknown',
+        ...(cancelledBeforeStart ? { cancelledBeforeStart } : {}),
+      });
+      pending.reject(
+        createDbTransportError(
+          cancelledBeforeStart ? DB_RPC_CANCELLED : DB_TRANSPORT_OUTCOME_UNKNOWN,
+          `db worker RPC timeout: op="${op}" id=${id} exceeded ${this.rpcTimeoutMs / 1000}s` +
+            ` wallElapsedMs=${verdict.wallElapsedMs}`,
+        ),
+      );
+      this.drainQueue();
+    };
+    const budgetElapsedMs = Date.now() - item.budgetStartedAtMs;
+    const remainingBudgetMs = Math.max(1, this.rpcTimeoutMs - budgetElapsedMs);
+    const timeout = setTimeout(onTimeout, remainingBudgetMs);
+    const tx = item.req.args as { name?: string; args?: { manualAcp?: unknown; requireHistoryWriter?: boolean } } | undefined;
+    const transaction = tx?.name;
+    const guarded = item.preSend && op === 'tx' && (transaction === 'orca.setWorkerFocus' ||
+      transaction === 'orca.updateWorkerIdentity' || transaction === 'orca.markMemberRole' ||
+      transaction === 'orca.promoteSideChatLead' || transaction === 'fork.session' || transaction === 'session.treeRehydrate' ||
+      (transaction === 'rewind.commit' && tx?.args?.requireHistoryWriter === true) ||
+      (transaction === 'context.rebuild' && tx?.args?.manualAcp !== undefined));
+    const state = guarded ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
+    if (state) item.req.memberAdmission = state;
+    this.pending.set(id, {
+      admitMember: state && (() => {
+        let admitted = -1;
+        try {
+          item.preSend!();
+          admitted = 1;
+        } catch {}
+        Atomics.store(state, 0, admitted);
+        Atomics.notify(state, 0);
+      }),
+      op,
+      enqueuedAt: item.enqueuedAt,
+      dispatchedAt: performance.timeOrigin + performance.now(),
+      resolve: item.resolve,
+      reject: item.reject,
+      timeout,
+      sentAtMs: item.budgetStartedAtMs,
+      background: item.background,
+    });
+    try {
+      const transferred = item.transferList.length
+        ? item.transferList.reduce<number>((total, entry) => total + (entry instanceof ArrayBuffer ? entry.byteLength : 0), 0)
+        : 0;
+      this.worker.postMessage(item.req, item.transferList as never);
+      this.windowTransfers += transferred;
+    } catch (err) {
+      clearTimeout(timeout);
+      this.releaseReplan(id);
+      this.pending.delete(id);
+      item.reject(createDbTransportError(DB_TRANSPORT_NOT_SENT, toError(err).message, err));
+      this.drainQueue();
+    }
+  }
+
+  private takeNextQueued(): QueuedRpc | undefined {
+    const interactiveIndex = this.queued.findIndex((item) => !item.background);
+    if (interactiveIndex >= 0) {
+      const next = this.queued[interactiveIndex];
+      if (!this.canDispatchImmediately(next)) return undefined;
+      this.queued.splice(interactiveIndex, 1);
+      return next;
+    }
+    const backgroundIndex = this.queued.findIndex((item) => item.background);
+    if (backgroundIndex < 0) return undefined;
+    const next = this.queued[backgroundIndex];
+    if (!this.canDispatchImmediately(next)) return undefined;
+    this.queued.splice(backgroundIndex, 1);
+    return next;
+  }
+
+  private drainQueue(): void {
+    while (!this.closed && !this.corruptionError && this.pending.size < this.maxInFlightRpcs) {
+      const next = this.takeNextQueued();
+      if (!next) return;
+      this.dispatch(next);
+    }
+  }
+
+  private sampleRpcPressure() {
+    const counters = {
+      dbRpcInFlight: this.pending.size,
+      dbRpcQueued: this.queued.length,
+      dbRpcWindowReplies: this.windowReplies,
+      dbRpcWindowQueryRows: this.windowQueryRows,
+      dbRpcWindowTransferredBytes: this.windowTransfers,
+    };
+    this.windowReplies = this.windowQueryRows = this.windowTransfers = 0;
+    return counters;
+  }
+
+  private spawnWorker(): Worker {
+    const worker = this.createWorker();
+    trackMemoryWorker('db', worker, () => this.sampleRpcPressure());
+    let workerTerminated = false;
+    worker.on('message', (msg: WorkerMessage) => this.handleMessage(msg));
+    worker.on('error', (err) => {
+      if (workerTerminated) return;
+      workerTerminated = true;
+      const error = toError(err);
+      this.rejectAllPending(
+        createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, error.message, error),
+        createDbTransportError(DB_TRANSPORT_NOT_SENT, error.message, error),
+      );
+      this.emitTerminated({ code: null, signal: null, error });
+    });
+    worker.on('exit', (code) => {
+      if (workerTerminated) return;
+      workerTerminated = true;
+      const err = new Error(`db worker exited with code ${code}`);
+      this.rejectAllPending(
+        createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, err.message, err),
+        createDbTransportError(DB_TRANSPORT_NOT_SENT, err.message, err),
+      );
+      this.emitTerminated({ code, signal: null });
+    });
+    return worker;
+  }
+
+  private createWorker(): Worker {
+    const { onCorruption: _onCorruption, ...options } = this.opts;
+    const workerData = { ...options, corruptionFlag: this.corruptionFlag };
+    if (this.opts.workerScriptPath) {
+      return new Worker(this.resolveWorkerScriptPath(), { workerData });
+    }
+    if (this.shouldUseInlineWorker()) {
+      return new Worker(getInlineDbWorkerCode(), { eval: true, workerData });
+    }
+    return new Worker(this.resolveWorkerScriptPath(), { workerData });
+  }
+
+  private shouldUseInlineWorker(): boolean {
+    return this.opts.useInlineWorker === true || process.env.XDT_DB_WORKER_INLINE === 'true';
+  }
+
+  private resolveWorkerScriptPath(): string {
+    if (this.opts.workerScriptPath) {
+      if (fs.existsSync(this.opts.workerScriptPath)) return this.opts.workerScriptPath;
+      throw new Error(`db worker script not found: ${this.opts.workerScriptPath}`);
+    }
+    const candidate = path.join(__dirname, 'dbWorker.js');
+    if (fs.existsSync(candidate)) return candidate;
+    throw new Error(
+      `db worker script not found: ${candidate}; set XDT_DB_WORKER_INLINE=true only for temporary fallback`,
+    );
+  }
+
+  private releaseReplan(id: number): void {
+    const scheduleId = this.postedReplans.get(id);
+    if (scheduleId === undefined) return;
+    this.postedReplans.delete(id);
+    const count = this.replanCounts.get(scheduleId)! - 1;
+    if (count === 0) this.replanCounts.delete(scheduleId);
+    else this.replanCounts.set(scheduleId, count);
+  }
+
+  recordCorruption(serialized: CorruptionEvent): void {
+    if (this.corruptionError || !isSqliteCorruption(serialized)) return;
+    Atomics.store(this.corruptionFlag, 0, 1);
+    this.corruptionError = Object.assign(new Error(serialized.message), {
+      code: serialized.code,
+      ...(serialized.stack ? { stack: serialized.stack } : {}),
+    });
+    for (const queued of this.queued.splice(0)) {
+      if (queued.queueTimeout) clearTimeout(queued.queueTimeout);
+      queued.reject(createCorruptDbUnavailableError(this.corruptionError));
+    }
+    try { this.opts.onCorruption?.(this.corruptionError); } catch { }
+  }
+
+  private handleMessage(msg: WorkerMessage): void {
+    if ('memberAdmission' in msg) { this.pending.get(msg.memberAdmission)?.admitMember?.(); return; }
+    if ('id' in msg) {
+      this.releaseReplan(msg.id);
+      if (!msg.ok && isSqliteCorruption(msg.error)) {
+        this.recordCorruption(msg.error);
+      }
+      this.windowReplies++;
+      const pending = this.pending.get(msg.id);
+      if (pending?.op === 'query' && msg.ok && Array.isArray(msg.result)) this.windowQueryRows += msg.result.length;
+      const receivedAt = performance.timeOrigin + performance.now();
+      if (!pending) {
+        const timedOut = this.timedOut.get(msg.id);
+        if (timedOut) {
+          this.timedOut.delete(msg.id);
+          this.emitRpcDebug('rpc.lateReply', msg.id, timedOut, receivedAt, {
+            ...this.replyTiming(msg, timedOut, receivedAt),
+            lateByMs: elapsedMs(timedOut.timedOutAt, receivedAt),
+            ...(msg.timing ? { workerFinishedBeforeTimeout: msg.timing.finishedAt <= timedOut.timedOutAt } : {}),
+          });
+        }
+        return;
+      }
+      this.pending.delete(msg.id);
+      clearTimeout(pending.timeout);
+      if (receivedAt - pending.enqueuedAt >= 250) {
+        this.emitRpcDebug('rpc.slow', msg.id, pending, receivedAt, this.replyTiming(msg, pending, receivedAt));
+      }
+      if (msg.ok) {
+        pending.resolve(msg.result);
+      } else {
+        const err = Object.assign(new Error(msg.error.message), {
+          code: msg.error.code,
+          stack: msg.error.stack,
+        });
+        pending.reject(err);
+      }
+      this.drainQueue();
+      return;
+    }
+
+    if (msg.event === 'corruption') {
+      this.recordCorruption(msg.payload);
+      return;
+    }
+
+    const listeners = this.eventListeners.get(msg.event);
+    if (msg.event === 'vec-status') this.vecLoaded = msg.payload.loaded;
+    if (!listeners) return;
+    for (const cb of listeners) cb(msg.payload);
+  }
+
+  private replyTiming(msg: RpcResponse, rpc: RpcDispatch, receivedAt: number) {
+    if (!msg.timing) return { ok: msg.ok, workerTiming: 'unknown' };
+    const { startedAt, finishedAt } = msg.timing;
+    return {
+      ok: msg.ok,
+      workerWaitMs: elapsedMs(rpc.dispatchedAt, startedAt),
+      workerExecutionMs: elapsedMs(startedAt, finishedAt),
+      deliveryMs: elapsedMs(finishedAt, receivedAt),
+    };
+  }
+
+  private emitRpcDebug(
+    event: 'rpc.timeout' | 'rpc.lateReply' | 'rpc.slow',
+    id: number,
+    rpc: RpcDispatch,
+    observedAt: number,
+    fields: object,
+  ): void {
+    try {
+      this.emitClientLog('debug', {
+        event, id,
+        op: ['rawAll', 'rawGet', 'query', 'queryOne', 'run', 'exec', 'tx', 'closeDb', 'worktreeReferences'].includes(rpc.op) ? rpc.op : 'other',
+        queueMs: elapsedMs(rpc.enqueuedAt, rpc.dispatchedAt),
+        totalMs: elapsedMs(rpc.enqueuedAt, observedAt),
+        inFlight: this.pending.size,
+        queued: this.queued.length,
+        ...fields,
+      });
+    } catch {
+    }
+  }
+
+  private emitClientLog(level: LogEvent['level'], payload: unknown): void {
+    const listeners = this.eventListeners.get('log');
+    if (!listeners) return;
+    const event: LogEvent = { level, scope: 'db-rpc', payload };
+    for (const cb of listeners) cb(event);
+  }
+
+  private rejectAllPending(pendingError: Error, queuedError: Error = pendingError): void {
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timeout);
+      pending.reject(pendingError);
+    }
+    this.pending.clear();
+    this.timedOut.clear();
+    this.postedReplans.clear();
+    this.replanCounts.clear();
+    for (const queued of this.queued.splice(0)) {
+      if (queued.queueTimeout) clearTimeout(queued.queueTimeout);
+      queued.reject(queuedError);
+    }
+  }
+
+  private emitTerminated(info: DbTransportTerminationInfo): void {
+    for (const cb of this.terminatedListeners) cb(info);
+  }
+}
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}

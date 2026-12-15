@@ -1,0 +1,452 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+
+class FakeClient extends EventEmitter {
+  forwardInPending: Array<(err: Error | undefined, port: number) => void> = [];
+  unforwardInCalls: Array<{ addr: string; port: number }> = [];
+  ended = false;
+  connectConfig: { hostVerifier?: (key: Buffer, verify: (valid: boolean) => void) => void } | null = null;
+
+  connect(config?: { hostVerifier?: (key: Buffer, verify: (valid: boolean) => void) => void }): void {
+    this.connectConfig = config ?? null;
+  }
+  forwardIn(_addr: string, _port: number, cb: (err: Error | undefined, port: number) => void): void {
+    this.forwardInPending.push(cb);
+  }
+  unforwardIn(addr: string, port: number, cb: () => void): void {
+    this.unforwardInCalls.push({ addr, port });
+    cb();
+  }
+  end(): void {
+    if (this.ended) return;
+    this.ended = true;
+    queueMicrotask(() => this.emit('close'));
+  }
+  flushForwardIn(): void {
+    const pending = this.forwardInPending.splice(0);
+    for (const cb of pending) cb(undefined, 47921);
+  }
+}
+
+const h = vi.hoisted(() => ({
+  client: null as FakeClient | null,
+  resolveAuth: vi.fn(async (): Promise<Record<string, unknown>> => ({ label: 'agent' })),
+  outcome: { offeredCount: 0 as number | null, signedCount: 0, signFailureCount: 0 },
+  createClient: vi.fn(),
+  hostKeyId: vi.fn((hostname: string, port: number) => `${hostname}:${port}`),
+}));
+
+vi.mock('ssh2', () => ({
+  Client: h.createClient.mockImplementation(() => {
+    h.client = new FakeClient();
+    return h.client;
+  }),
+}));
+vi.mock('../credentials.js', () => ({
+  resolveAuth: h.resolveAuth,
+  defaultAgentEndpoint: vi.fn(() => ''),
+}));
+vi.mock('../hostKeys.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../hostKeys.js')>();
+  return { ...actual, hostKeyId: h.hostKeyId };
+});
+
+import { RemoteHost, formatAuthFailureHint, isAuthFailure } from '../RemoteHost.js';
+import type { HostKeyStore } from '../hostKeys.js';
+import type { HostConfig } from '../types.js';
+
+const HOST_CONFIG: HostConfig = {
+  id: 'race-host',
+  hostname: '10.0.0.1',
+  port: 22,
+  user: 'deploy',
+  authMethod: 'agent',
+  source: 'manual',
+  managedByCindy: false,
+};
+
+const noopLogger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+async function flush(): Promise<void> {
+  await new Promise((r) => setTimeout(r, 10));
+}
+
+describe('RemoteHost arm/disconnect race', () => {
+  it('stops at the authentication guard before SSH transport or TOFU', async () => {
+    h.client = null;
+    h.createClient.mockClear();
+    h.hostKeyId.mockClear();
+    const unsupported = new Error('unsupported HostName token') as Error & { code?: string };
+    unsupported.code = 'SSH_CONFIG_AUTH_UNSUPPORTED';
+    h.resolveAuth.mockRejectedValueOnce(unsupported);
+    const store: HostKeyStore = {
+      reload: vi.fn(),
+      get: vi.fn(),
+      set: vi.fn(),
+    };
+    const host = new RemoteHost({
+      ...HOST_CONFIG,
+      sshAuthentication: {
+        identitiesOnly: false,
+        configuredIdentityFiles: [],
+        identityFileDirectiveSeen: false,
+        identityFileNoneSeen: false,
+        unsupportedReason: 'unsupported HostName token: %n',
+      },
+    }, { logger: noopLogger, hostKeys: store });
+
+    await expect(host.connect()).rejects.toMatchObject({
+      code: 'SSH_CONFIG_AUTH_UNSUPPORTED',
+    });
+    expect(h.createClient).not.toHaveBeenCalled();
+    expect(h.hostKeyId).not.toHaveBeenCalled();
+    expect(store.get).not.toHaveBeenCalled();
+    expect(store.set).not.toHaveBeenCalled();
+  });
+
+  it('stale forwardIn success after disconnect neither marks armed nor leaks the bind', async () => {
+    const host = new RemoteHost(HOST_CONFIG, { logger: noopLogger });
+
+    const connectP = host.connect();
+    await flush();
+    const client = h.client!;
+    expect(client).toBeTruthy();
+    client.emit('ready');
+    await connectP;
+    expect(host.getStatus()).toBe('ready');
+
+    const ensureP = host.ensureRemoteForward({
+      localHost: '127.0.0.1',
+      localPort: 38080,
+      preferredRemotePort: 47921,
+    });
+    const assertion = expect(ensureP).rejects.toThrow(/stale connection/);
+    await flush();
+    expect(client.forwardInPending.length).toBe(1);
+
+    await host.disconnect();
+    client.flushForwardIn();
+
+    await assertion;
+    expect(host.getStatus()).toBe('disconnected');
+    expect(host.listRemoteForwards()).toEqual([
+      { localHost: '127.0.0.1', localPort: 38080, remotePort: 47921, armed: false },
+    ]);
+    expect(client.unforwardInCalls).toContainEqual({ addr: '127.0.0.1', port: 47921 });
+  });
+
+  it('disconnect during credential resolution does not create an SSH client later', async () => {
+    h.client = null;
+    let finishAuth!: (value: { label: string }) => void;
+    h.resolveAuth.mockImplementationOnce(() => new Promise((resolve) => {
+      finishAuth = resolve;
+    }));
+    const host = new RemoteHost(HOST_CONFIG, { logger: noopLogger });
+
+    const connectP = host.connect();
+    await Promise.resolve();
+    expect(host.getStatus()).toBe('connecting');
+
+    await host.disconnect();
+    finishAuth({ label: 'agent' });
+
+    await expect(connectP).rejects.toThrow('SSH connection attempt cancelled');
+    expect(h.client).toBeNull();
+    expect(host.getStatus()).toBe('disconnected');
+  });
+
+  it('disconnect wakes concurrent connect joiners while credential resolution is still in flight', async () => {
+    h.client = null;
+    let finishAuth!: (value: { label: string }) => void;
+    h.resolveAuth.mockImplementationOnce(() => new Promise((resolve) => {
+      finishAuth = resolve;
+    }));
+    const host = new RemoteHost(HOST_CONFIG, { logger: noopLogger });
+
+    const first = host.connect();
+    const joiner = host.connect();
+    await Promise.resolve();
+    await host.disconnect();
+    finishAuth({ label: 'agent' });
+
+    await expect(first).rejects.toThrow('SSH connection attempt cancelled');
+    await expect(joiner).rejects.toThrow();
+    expect(host.getStatus()).toBe('disconnected');
+  });
+
+  it('reports locally verified key changes and clears recovery on endpoint change', async () => {
+    const store: HostKeyStore = {
+      reload: vi.fn(), get: vi.fn(async () => 'SHA256:trusted'), set: vi.fn(),
+    };
+    const host = new RemoteHost(HOST_CONFIG, { logger: noopLogger, hostKeys: store });
+    const connecting = host.connect();
+    const rejection = expect(connecting).rejects.toThrow('SSH host key changed');
+    await flush();
+    const client = h.client!;
+    const accepted = await new Promise<boolean>((resolve) => {
+      client.connectConfig!.hostVerifier!(Buffer.from('replacement-key'), resolve);
+    });
+    expect(accepted).toBe(false);
+    client.emit('error', new Error('Host denied (verification failed)'));
+    await rejection;
+    expect(host.snapshot().hostKeyMismatch).toEqual({
+      host: `${HOST_CONFIG.hostname}:${HOST_CONFIG.port}`,
+      trusted: 'SHA256:trusted', presented: expect.stringMatching(/^SHA256:/),
+    });
+    expect(host.snapshot().lastError).toContain('~/.ssh/known_hosts');
+    expect(store.set).not.toHaveBeenCalled();
+    client.emit('close');
+    expect(host.getStatus()).toBe('failed');
+    host.updateConfig({ ...HOST_CONFIG, hostname: 'changed.example' });
+    expect(host.snapshot().hostKeyMismatch).toBeUndefined();
+    await host.disconnect();
+  });
+
+  it('stops a scheduled reconnect when the server key has changed', async () => {
+    const store: HostKeyStore = { reload: vi.fn(), get: vi.fn(async () => 'SHA256:old'), set: vi.fn() };
+    const host = new RemoteHost(HOST_CONFIG, { logger: noopLogger, hostKeys: store });
+    const connecting = host.connect();
+    await flush();
+    h.client!.emit('ready');
+    await connecting;
+    vi.useFakeTimers();
+    try {
+      h.client!.emit('close');
+      expect(host.getStatus()).toBe('reconnecting');
+      await vi.advanceTimersByTimeAsync(1000);
+      const client = h.client!;
+      await new Promise<boolean>((resolve) => client.connectConfig!.hostVerifier!(Buffer.from('new-key'), resolve));
+      client.emit('error', new Error('Host denied (verification failed)'));
+      client.emit('close');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(host.getStatus()).toBe('failed');
+      expect(h.client).toBe(client);
+      expect(host.snapshot().hostKeyMismatch).toBeDefined();
+    } finally {
+      await host.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  it('an exhausted dropped connection retries once after a network change, not in the background', async () => {
+    const host = new RemoteHost(HOST_CONFIG, { logger: noopLogger });
+    const connecting = host.connect();
+    await flush();
+    h.client!.emit('ready');
+    await connecting;
+    vi.useFakeTimers();
+    const unreachable = () => Object.assign(new Error('connect EHOSTUNREACH 10.0.0.1:22'), {
+      code: 'EHOSTUNREACH', address: '10.0.0.1',
+    });
+    const failEachAttempt = async () => {
+      const before = h.client;
+      for (let i = 0; i < 20 && h.client === before; i += 1) await vi.advanceTimersByTimeAsync(1000);
+      const client = h.client!;
+      client.emit('error', unreachable());
+      client.emit('close');
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    try {
+      h.client!.emit('close');
+      for (let attempt = 0; attempt < 5; attempt += 1) await failEachAttempt();
+      expect(host.getStatus()).toBe('failed');
+      const exhausted = h.client;
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(h.client).toBe(exhausted);
+
+      expect(host.retryAfterNetworkChange()).toBe(true);
+      expect(host.getStatus()).toBe('reconnecting');
+      expect(host.retryAfterNetworkChange()).toBe(false);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(h.client).not.toBe(exhausted);
+      h.client!.emit('ready');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(host.getStatus()).toBe('ready');
+      expect(host.retryAfterNetworkChange()).toBe(false);
+
+      await host.disconnect();
+      expect(host.retryAfterNetworkChange()).toBe(false);
+      expect(host.getStatus()).toBe('disconnected');
+
+      const probe = host.connect();
+      const probeRejected = expect(probe).rejects.toThrow(/EHOSTUNREACH/);
+      await vi.advanceTimersByTimeAsync(0);
+      h.client!.emit('error', unreachable());
+      h.client!.emit('close');
+      await probeRejected;
+      for (let attempt = 0; attempt < 5 && host.getStatus() !== 'failed'; attempt += 1) await failEachAttempt();
+      expect(host.getStatus()).toBe('failed');
+      expect(host.retryAfterNetworkChange()).toBe(false);
+    } finally {
+      await host.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  it('a stale host verifier cannot persist trust or write errors for a replacement endpoint', async () => {
+    let finishGet!: (fingerprint: string | null) => void;
+    const store: HostKeyStore = {
+      reload: vi.fn(),
+      get: vi.fn(() => new Promise<string | null>((resolve) => { finishGet = resolve; })),
+      set: vi.fn(async () => undefined),
+    };
+    const host = new RemoteHost(HOST_CONFIG, { logger: noopLogger, hostKeys: store });
+    const connectP = host.connect();
+    const connectAssertion = expect(connectP).rejects.toThrow('SSH connection attempt cancelled');
+    await flush();
+    const client = h.client!;
+    const verifier = client.connectConfig?.hostVerifier;
+    expect(verifier).toBeTypeOf('function');
+    const verdict = new Promise<boolean>((resolve) => {
+      verifier!(Buffer.from('old-server-key'), resolve);
+    });
+    await Promise.resolve();
+
+    await host.disconnect();
+    host.updateConfig({ ...HOST_CONFIG, hostname: '10.0.0.99', port: 2222 });
+    finishGet(null);
+
+    await expect(verdict).resolves.toBe(false);
+    await connectAssertion;
+    expect(store.set).not.toHaveBeenCalled();
+    expect(host.snapshot().lastError).toBeUndefined();
+  });
+
+  it('a server rekey after ready keeps the host ready and connect() resolves (#5715)', async () => {
+    h.client = null;
+    const host = new RemoteHost(HOST_CONFIG, { logger: noopLogger });
+
+    const connectP = host.connect();
+    await flush();
+    const client = h.client!;
+    expect(client).toBeTruthy();
+    client.emit('handshake');
+    expect(host.getStatus()).toBe('authenticating');
+    client.emit('ready');
+    await connectP;
+    expect(host.getStatus()).toBe('ready');
+    const clientsBefore = h.createClient.mock.calls.length;
+
+    client.emit('handshake');
+    expect(host.getStatus()).toBe('ready');
+
+    const joined = Promise.all([host.connect(), host.connect()]);
+    // real-wait: enforce the real connection timeout in this rekey race.
+    const timedOut = new Promise((_, reject) => setTimeout(() => reject(new Error('connect hung after rekey')), 500));
+    await expect(Promise.race([joined, timedOut])).resolves.toBeDefined();
+    expect(host.getStatus()).toBe('ready');
+    expect(h.createClient.mock.calls.length).toBe(clientsBefore);
+    expect(client.ended).toBe(false);
+  });
+
+  it('disconnect before SSH ready invalidates late client events', async () => {
+    h.client = null;
+    const host = new RemoteHost(HOST_CONFIG, { logger: noopLogger });
+
+    const connectP = host.connect();
+    await flush();
+    const client = h.client!;
+    expect(client).toBeTruthy();
+
+    await host.disconnect();
+    client.emit('ready');
+
+    await expect(connectP).rejects.toThrow('SSH connection attempt cancelled');
+    expect(client.ended).toBe(true);
+    expect(host.getStatus()).toBe('disconnected');
+  });
+});
+
+describe('RemoteHost snapshot carries a structured auth failure (#4201)', () => {
+  const AUTH_HOST_CONFIG: HostConfig = {
+    id: 'auth-host',
+    hostname: '10.0.0.9',
+    port: 22,
+    user: 'deploy',
+    authMethod: 'agent',
+    source: 'ssh-config',
+    managedByCindy: false,
+    sshAuthentication: {
+      identitiesOnly: true,
+      configuredIdentityFiles: ['/srv/keys/id_deploy'],
+      identityFileDirectiveSeen: true,
+      identityFileNoneSeen: false,
+      allowedAgentFingerprints: ['SHA256:test'],
+    },
+  };
+
+  async function failWith(host: RemoteHost, err: Error): Promise<Error> {
+    const p = host.connect().then(
+      () => { throw new Error('expected connect to fail'); },
+      (e: Error) => e,
+    );
+    await flush();
+    h.client!.emit('error', err);
+    return p;
+  }
+
+  beforeEach(() => {
+    h.resolveAuth.mockImplementation(async () => ({
+      label: 'ssh-agent[filtered]',
+      pinnedIdentityFiles: ['/srv/keys/id_deploy'],
+      readAgentAuthOutcome: () => ({ ...h.outcome }),
+    }));
+  });
+  afterEach(() => {
+    h.resolveAuth.mockImplementation(async () => ({ label: 'agent' }));
+  });
+
+  it('sets authFailure together with the English lastError, and clears it with the next non-auth error', async () => {
+    const host = new RemoteHost(AUTH_HOST_CONFIG, { logger: noopLogger });
+
+    h.outcome = { offeredCount: 0, signedCount: 0, signFailureCount: 0 };
+    const rejected = await failWith(host, new Error('All configured authentication methods failed'));
+    const snap = host.snapshot();
+    expect(snap.status).toBe('failed');
+    expect(snap.authFailure).toEqual({
+      kind: 'agent-not-loaded',
+      user: 'deploy',
+      hostname: '10.0.0.9',
+      identities: ['id_deploy'],
+      cause: 'All configured authentication methods failed',
+    });
+    expect(snap.lastError).toBe(formatAuthFailureHint(snap.authFailure!));
+    expect(rejected.message).toBe(snap.lastError);
+    expect(isAuthFailure(rejected.message)).toBe(true);
+    snap.authFailure!.identities.push('tampered');
+    expect(host.snapshot().authFailure!.identities).toEqual(['id_deploy']);
+
+    await failWith(host, new Error('connect ETIMEDOUT 10.0.0.9:22'));
+    expect(host.snapshot().lastError).toBe('connect ETIMEDOUT 10.0.0.9:22');
+    expect(host.snapshot().authFailure).toBeUndefined();
+  });
+
+  it('a local ssh-agent error is not relabelled as a remote auth failure', async () => {
+    const host = new RemoteHost(AUTH_HOST_CONFIG, { logger: noopLogger });
+    h.outcome = { offeredCount: 1, signedCount: 0, signFailureCount: 1 };
+    const agentErr = Object.assign(new Error('Authentication failed: agent refused operation'), { level: 'agent' });
+    await failWith(host, agentErr);
+    expect(host.snapshot().status).toBe('failed');
+    expect(host.snapshot().authFailure).toBeUndefined();
+  });
+
+  it('clears authFailure once a later attempt succeeds', async () => {
+    const host = new RemoteHost(AUTH_HOST_CONFIG, { logger: noopLogger });
+    h.outcome = { offeredCount: 1, signedCount: 1, signFailureCount: 0 };
+    await failWith(host, new Error('All configured authentication methods failed'));
+    expect(host.snapshot().authFailure?.kind).toBe('agent-signed-not-accepted');
+
+    const ok = host.connect();
+    await flush();
+    h.client!.emit('ready');
+    await ok;
+    expect(host.snapshot().status).toBe('ready');
+    expect(host.snapshot().lastError).toBeUndefined();
+    expect(host.snapshot().authFailure).toBeUndefined();
+  });
+});

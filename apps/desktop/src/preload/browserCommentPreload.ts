@@ -1,0 +1,989 @@
+import { ipcRenderer } from 'electron';
+import { installHtmlPreviewFit } from './fitHtmlPreview';
+import { installGuestSwipeNavigation } from './guestSwipeNavigation';
+
+import {
+  BROWSER_COMMENT_CANCEL_PENDING_CHANNEL,
+  BROWSER_COMMENT_COMMAND_RESULT_CHANNEL,
+  BROWSER_COMMENT_COMMIT_PENDING_CHANNEL,
+  BROWSER_COMMENT_DESIGN_PREVIEW_CHANNEL,
+  BROWSER_COMMENT_DESIGN_PROPS,
+  BROWSER_COMMENT_DESIGN_RESET_CHANNEL,
+  BROWSER_COMMENT_ELEMENT_SELECTED_CHANNEL,
+  BROWSER_COMMENT_ENTER_MODE_CHANNEL,
+  BROWSER_COMMENT_EXIT_MODE_CHANNEL,
+  BROWSER_COMMENT_MODE_EXITED_CHANNEL,
+  BROWSER_COMMENT_PREPARE_SCREENSHOT_CHANNEL,
+  type BrowserCommentCommandChannel,
+  type BrowserCommentCommandEnvelope,
+  type BrowserCommentCommandResult,
+  type BrowserCommentCommitPendingPayload,
+  type BrowserCommentDesignBaseline,
+  type BrowserCommentDesignPreviewPayload,
+  type BrowserCommentEnterModePayload,
+  type BrowserCommentKind,
+  type BrowserCommentPrepareScreenshotPayload,
+  type BrowserCommentTargetInfo,
+} from '../shared/browserComment';
+
+const ACCENT = '#3b82f6';
+const Z_MAX = '2147483647';
+const MIN_REGION_SIZE = 8;
+const MAX_SELECTED_TEXT = 600;
+
+interface PendingVisual {
+  kind: BrowserCommentKind;
+  number: number;
+  marker: HTMLDivElement;
+  extras: HTMLDivElement[];
+  el: HTMLElement | null;
+}
+
+interface AppliedStyleRecord {
+  el: HTMLElement;
+  property: string;
+  originalValue: string;
+  originalPriority: string;
+  markerNumber?: number;
+}
+interface AppliedTextRecord {
+  el: HTMLElement;
+  originalText: string;
+  markerNumber?: number;
+}
+
+let pendingStyleRecords: AppliedStyleRecord[] = [];
+let pendingTextRecord: AppliedTextRecord | null = null;
+let committedStyleRecords: AppliedStyleRecord[] = [];
+let committedTextRecords: AppliedTextRecord[] = [];
+
+function revertStyleRecord(r: AppliedStyleRecord): void {
+  try {
+    if (r.originalValue) {
+      r.el.style.setProperty(r.property, r.originalValue, r.originalPriority);
+    } else {
+      r.el.style.removeProperty(r.property);
+    }
+  } catch {
+  }
+}
+
+function revertPendingDesign(): void {
+  for (const r of pendingStyleRecords) revertStyleRecord(r);
+  pendingStyleRecords = [];
+  if (pendingTextRecord) {
+    try {
+      pendingTextRecord.el.textContent = pendingTextRecord.originalText;
+    } catch {
+    }
+    pendingTextRecord = null;
+  }
+}
+
+function revertAllDesign(): void {
+  revertPendingDesign();
+  for (let i = committedStyleRecords.length - 1; i >= 0; i--) {
+    revertStyleRecord(committedStyleRecords[i]);
+  }
+  committedStyleRecords = [];
+  for (let i = committedTextRecords.length - 1; i >= 0; i--) {
+    const t = committedTextRecords[i];
+    try {
+      t.el.textContent = t.originalText;
+    } catch {
+    }
+  }
+  committedTextRecords = [];
+}
+
+function pruneCommittedDesignForInvalidMarkers(valid: Set<number>): void {
+  const styleGroups = new Map<HTMLElement, Map<string, AppliedStyleRecord[]>>();
+  for (const r of committedStyleRecords) {
+    let byProp = styleGroups.get(r.el);
+    if (!byProp) {
+      byProp = new Map();
+      styleGroups.set(r.el, byProp);
+    }
+    const group = byProp.get(r.property) ?? [];
+    group.push(r);
+    byProp.set(r.property, group);
+  }
+  for (const [el, byProp] of styleGroups) {
+    for (const [property, group] of byProp) {
+      let carry: { value: string; priority: string } | null = null;
+      for (const r of group) {
+        const invalid = r.markerNumber !== undefined && !valid.has(r.markerNumber);
+        if (!invalid) {
+          if (carry) {
+            r.originalValue = carry.value;
+            r.originalPriority = carry.priority;
+            carry = null;
+          }
+          continue;
+        }
+        if (!carry) carry = { value: r.originalValue, priority: r.originalPriority };
+      }
+      if (carry) {
+        const pending = pendingStyleRecords.find(
+          (s) => s.el === el && s.property === property,
+        );
+        if (pending) {
+          pending.originalValue = carry.value;
+          pending.originalPriority = carry.priority;
+        } else {
+          revertStyleRecord({
+            el,
+            property,
+            originalValue: carry.value,
+            originalPriority: carry.priority,
+          });
+        }
+      }
+    }
+  }
+  committedStyleRecords = committedStyleRecords.filter(
+    (r) => r.markerNumber === undefined || valid.has(r.markerNumber),
+  );
+
+  const textGroups = new Map<HTMLElement, AppliedTextRecord[]>();
+  for (const t of committedTextRecords) {
+    const group = textGroups.get(t.el) ?? [];
+    group.push(t);
+    textGroups.set(t.el, group);
+  }
+  for (const [el, group] of textGroups) {
+    let carry: string | null = null;
+    for (const t of group) {
+      const invalid = t.markerNumber !== undefined && !valid.has(t.markerNumber);
+      if (!invalid) {
+        if (carry !== null) {
+          t.originalText = carry;
+          carry = null;
+        }
+        continue;
+      }
+      if (carry === null) carry = t.originalText;
+    }
+    if (carry !== null) {
+      if (pendingTextRecord && pendingTextRecord.el === el) {
+        pendingTextRecord.originalText = carry;
+      } else {
+        try {
+          el.textContent = carry;
+        } catch {
+        }
+      }
+    }
+  }
+  committedTextRecords = committedTextRecords.filter(
+    (t) => t.markerNumber === undefined || valid.has(t.markerNumber),
+  );
+}
+
+const DESIGN_PROP_ALLOWLIST: ReadonlySet<string> = new Set(BROWSER_COMMENT_DESIGN_PROPS);
+
+function applyDesignPreview(payload: BrowserCommentDesignPreviewPayload): void {
+  const el = state?.pending?.el;
+  if (!el) return;
+  const styles = payload?.styles ?? {};
+  pendingStyleRecords = pendingStyleRecords.filter((r) => {
+    if (r.property in styles) return true;
+    revertStyleRecord(r);
+    return false;
+  });
+  for (const [property, value] of Object.entries(styles)) {
+    if (typeof value !== 'string') continue;
+    if (!DESIGN_PROP_ALLOWLIST.has(property)) continue;
+    if (!pendingStyleRecords.some((r) => r.property === property)) {
+      pendingStyleRecords.push({
+        el,
+        property,
+        originalValue: el.style.getPropertyValue(property),
+        originalPriority: el.style.getPropertyPriority(property),
+      });
+    }
+    try {
+      el.style.setProperty(property, value, 'important');
+    } catch {
+    }
+  }
+  const text = typeof payload?.text === 'string' ? payload.text : null;
+  if (text === null) {
+    if (pendingTextRecord) {
+      try {
+        pendingTextRecord.el.textContent = pendingTextRecord.originalText;
+      } catch {
+      }
+      pendingTextRecord = null;
+    }
+  } else {
+    if (!pendingTextRecord) {
+      pendingTextRecord = { el, originalText: el.textContent ?? '' };
+    }
+    el.textContent = text;
+  }
+}
+
+interface OverlayState {
+  container: HTMLDivElement;
+  shadow: ShadowRoot;
+  blocker: HTMLDivElement;
+  highlight: HTMLDivElement;
+  dragRect: HTMLDivElement;
+  docLayer: HTMLDivElement;
+  markerNumber: number;
+  hoverTarget: Element | null;
+  pending: PendingVisual | null;
+  committedMarkers: Array<{ number: number; marker: HTMLDivElement }>;
+  drag: { startX: number; startY: number; moved: boolean } | null;
+  cleanupFns: Array<() => void>;
+}
+
+let state: OverlayState | null = null;
+
+const OVERLAY_STYLES = {
+  blocker: `
+    position: fixed; inset: 0;
+    pointer-events: auto;
+    cursor: crosshair;
+    background: transparent;
+  `,
+  selection: `
+    position: fixed;
+    display: none;
+    pointer-events: none;
+    border: 2px solid ${ACCENT};
+    border-radius: 2px;
+    background: rgba(59, 130, 246, 0.08);
+    box-sizing: border-box;
+  `,
+  docLayer: `
+    position: fixed; left: 0; top: 0;
+    width: 0; height: 0;
+    overflow: visible;
+    pointer-events: none;
+    will-change: transform;
+  `,
+  marker: `
+    position: absolute;
+    pointer-events: none;
+    width: 22px; height: 22px;
+    margin: -11px 0 0 -11px;
+    border-radius: 50%;
+    background: ${ACCENT};
+    color: #fff;
+    /* 原为 font: 600 12px/22px … shorthand。拆分成 longhand 后必须显式补回
+       shorthand 的隐式重置:本样式注入第三方页面的 Shadow DOM,下列字体属性
+       全部可从宿主 host 继承(italic / small-caps 改字形,variation 的 wght 轴
+       可整体改粗细,feature/kerning/size-adjust 改字宽与实际字号),shorthand
+       时代它们被隐式归回初始值,拆分后需逐项手动锁死(红队评审二轮补全)。 */
+    font-style: normal;
+    font-variant: normal;
+    font-stretch: normal;
+    font-kerning: auto;
+    font-feature-settings: normal;
+    font-variation-settings: normal;
+    font-optical-sizing: auto;
+    font-size-adjust: none;
+    font-weight: 600;
+    font-size: 12px;
+    line-height: 22px;
+    font-family: -apple-system, "Segoe UI", sans-serif;
+    text-align: center;
+    box-shadow: 0 0 0 2px #fff, 0 1px 4px rgba(0,0,0,0.35);
+  `,
+  regionBox: `
+    position: absolute;
+    pointer-events: none;
+    border: 2px solid ${ACCENT};
+    border-radius: 2px;
+    background: rgba(59, 130, 246, 0.08);
+    box-sizing: border-box;
+  `,
+  textBox: `
+    position: absolute;
+    pointer-events: none;
+    background: rgba(59, 130, 246, 0.28);
+    border-radius: 2px;
+  `,
+};
+
+function buildOverlay(markerNumber: number): OverlayState {
+  const container = document.createElement('div');
+  container.style.cssText = `position:fixed;inset:0;z-index:${Z_MAX};pointer-events:none;`;
+  const shadow = container.attachShadow({ mode: 'closed' });
+
+  const blocker = document.createElement('div');
+  blocker.className = 'blocker';
+  blocker.style.cssText = OVERLAY_STYLES.blocker;
+  const highlight = document.createElement('div');
+  highlight.className = 'highlight';
+  highlight.style.cssText = OVERLAY_STYLES.selection;
+  const dragRect = document.createElement('div');
+  dragRect.className = 'drag-rect';
+  dragRect.style.cssText = OVERLAY_STYLES.selection;
+  const docLayer = document.createElement('div');
+  docLayer.className = 'doc-layer';
+  docLayer.style.cssText = OVERLAY_STYLES.docLayer;
+
+  shadow.append(blocker, highlight, dragRect, docLayer);
+  (document.documentElement ?? document.body).appendChild(container);
+
+  return {
+    container,
+    shadow,
+    blocker,
+    highlight,
+    dragRect,
+    docLayer,
+    markerNumber,
+    hoverTarget: null,
+    pending: null,
+    drag: null,
+    committedMarkers: [],
+    cleanupFns: [],
+  };
+}
+
+function syncDocLayerScroll(): void {
+  if (!state) return;
+  state.docLayer.style.transform = `translate(${-window.scrollX}px, ${-window.scrollY}px)`;
+}
+
+function placeMarker(docX: number, docY: number, num: number): HTMLDivElement {
+  if (!state) throw new Error('no overlay');
+  const marker = document.createElement('div');
+  marker.className = 'marker';
+  marker.style.cssText = OVERLAY_STYLES.marker;
+  marker.textContent = String(num);
+  marker.style.left = `${docX}px`;
+  marker.style.top = `${docY}px`;
+  state.docLayer.appendChild(marker);
+  return marker;
+}
+
+function placeDocBox(
+  className: 'region-box' | 'text-box',
+  viewportRect: { x: number; y: number; width: number; height: number },
+): HTMLDivElement {
+  if (!state) throw new Error('no overlay');
+  const box = document.createElement('div');
+  box.className = className;
+  box.style.cssText = className === 'region-box' ? OVERLAY_STYLES.regionBox : OVERLAY_STYLES.textBox;
+  box.style.left = `${viewportRect.x + window.scrollX}px`;
+  box.style.top = `${viewportRect.y + window.scrollY}px`;
+  box.style.width = `${viewportRect.width}px`;
+  box.style.height = `${viewportRect.height}px`;
+  state.docLayer.appendChild(box);
+  return box;
+}
+
+function nearestHtmlElement(el: Element | null): HTMLElement | null {
+  let cur: Node | null = el;
+  while (cur) {
+    if (cur instanceof HTMLElement) return cur;
+    const parent: Node | null = (cur as Element).parentElement ?? cur.parentNode;
+    if (parent) {
+      cur = parent;
+      continue;
+    }
+    const root = cur.getRootNode();
+    cur = root instanceof ShadowRoot ? root.host : null;
+  }
+  return null;
+}
+
+function pageElementAt(x: number, y: number): Element | null {
+  if (!state) return null;
+  for (const el of document.elementsFromPoint(x, y)) {
+    if (el === state.container || state.container.contains(el)) continue;
+    if (el === document.documentElement || el === document.body) return el;
+    return nearestHtmlElement(el) ?? el;
+  }
+  return null;
+}
+
+function moveHighlightTo(el: Element | null): void {
+  if (!state) return;
+  state.hoverTarget = el;
+  if (!el) {
+    state.highlight.style.display = 'none';
+    return;
+  }
+  const r = el.getBoundingClientRect();
+  const s = state.highlight.style;
+  s.display = 'block';
+  s.left = `${r.left}px`;
+  s.top = `${r.top}px`;
+  s.width = `${r.width}px`;
+  s.height = `${r.height}px`;
+}
+
+function normText(raw: string | null | undefined, max: number): string | null {
+  const t = raw?.replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+  return t.length > max ? `${t.slice(0, max)}…` : t;
+}
+
+function accessibleLabel(el: Element): string | null {
+  const aria = el.getAttribute('aria-label');
+  if (aria) return normText(aria, 80);
+  const labelledBy = el.getAttribute('aria-labelledby');
+  if (labelledBy) {
+    const parts = labelledBy
+      .split(/\s+/)
+      .map((id) => document.getElementById(id)?.textContent ?? '')
+      .join(' ');
+    const t = normText(parts, 80);
+    if (t) return t;
+  }
+  const alt = el.getAttribute('alt');
+  if (alt) return normText(alt, 80);
+  const title = el.getAttribute('title');
+  if (title) return normText(title, 80);
+  const placeholder = el.getAttribute('placeholder');
+  if (placeholder) return normText(placeholder, 80);
+  if (el instanceof HTMLInputElement && (el.type === 'button' || el.type === 'submit')) {
+    return normText(el.value, 80);
+  }
+  return normText(el.textContent, 80);
+}
+
+function elementRole(el: Element): string | null {
+  const explicit = el.getAttribute('role');
+  if (explicit) return explicit;
+  const tag = el.tagName.toLowerCase();
+  switch (tag) {
+    case 'a':
+      return el.hasAttribute('href') ? 'link' : null;
+    case 'button':
+      return 'button';
+    case 'select':
+      return 'combobox';
+    case 'textarea':
+      return 'textbox';
+    case 'img':
+      return 'img';
+    case 'nav':
+      return 'navigation';
+    case 'main':
+      return 'main';
+    case 'header':
+      return 'banner';
+    case 'footer':
+      return 'contentinfo';
+    case 'h1':
+    case 'h2':
+    case 'h3':
+    case 'h4':
+    case 'h5':
+    case 'h6':
+      return 'heading';
+    case 'input': {
+      const type = (el.getAttribute('type') ?? 'text').toLowerCase();
+      if (type === 'button' || type === 'submit' || type === 'reset') return 'button';
+      if (type === 'checkbox') return 'checkbox';
+      if (type === 'radio') return 'radio';
+      if (type === 'range') return 'slider';
+      return 'textbox';
+    }
+    default:
+      return null;
+  }
+}
+
+function selectorSegment(el: Element): string {
+  const tag = el.tagName.toLowerCase();
+  let seg = tag;
+  const classes = Array.from(el.classList)
+    .filter((c) => /^[a-zA-Z][\w-]{0,40}$/.test(c) && !/\d{4,}/.test(c))
+    .slice(0, 2);
+  for (const c of classes) seg += `.${CSS.escape(c)}`;
+  const parent = el.parentElement;
+  if (parent) {
+    const sameTag = Array.from(parent.children).filter((s) => s.tagName === el.tagName);
+    if (sameTag.length > 1) {
+      seg += `:nth-of-type(${sameTag.indexOf(el) + 1})`;
+    }
+  }
+  return seg;
+}
+
+function buildSelector(el: Element): string | null {
+  try {
+    const segs: string[] = [];
+    let cur: Element | null = el;
+    for (let depth = 0; cur && depth < 6; depth += 1) {
+      if (cur.id && /^[A-Za-z][\w-]*$/.test(cur.id)) {
+        segs.unshift(`#${CSS.escape(cur.id)}`);
+        break;
+      }
+      segs.unshift(selectorSegment(cur));
+      const candidate = segs.join(' > ');
+      if (document.querySelectorAll(candidate).length === 1) return candidate;
+      cur = cur.parentElement;
+      if (cur === document.documentElement) break;
+    }
+    return segs.length > 0 ? segs.join(' > ') : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildPath(el: Element): string | null {
+  const parts: string[] = [];
+  let cur: Element | null = el;
+  for (let depth = 0; cur && depth < 10; depth += 1) {
+    parts.unshift(selectorSegment(cur));
+    cur = cur.parentElement;
+  }
+  if (cur) parts.unshift('…');
+  return parts.length > 0 ? parts.join(' > ') : null;
+}
+
+function nearbyText(el: Element): string | null {
+  let cur: Element | null = el;
+  for (let depth = 0; cur && depth < 5; depth += 1) {
+    if (cur instanceof HTMLElement) {
+      const t = normText(cur.innerText, 200);
+      if (t) return t;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function themeVariant(): 'light' | 'dark' | null {
+  try {
+    const bg = getComputedStyle(document.body ?? document.documentElement).backgroundColor;
+    const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+    if (m) {
+      const alpha = m[4] === undefined ? 1 : Number(m[4]);
+      if (alpha > 0.1) {
+        const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
+        return lum < 128 ? 'dark' : 'light';
+      }
+    }
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  } catch {
+    return null;
+  }
+}
+
+const MAX_PROVENANCE_RULES = 30000;
+
+function collectProvenance(el: Element): Record<string, string> {
+  const out: Record<string, string> = {};
+  let scanned = 0;
+  const visit = (rules: CSSRuleList, sheetHref: string | null): boolean => {
+    for (const rule of Array.from(rules)) {
+      if (scanned >= MAX_PROVENANCE_RULES) return false;
+      scanned += 1;
+      if (rule instanceof CSSStyleRule) {
+        let matched = false;
+        try {
+          matched = el.matches(rule.selectorText);
+        } catch {
+          continue;
+        }
+        if (!matched) continue;
+        for (const prop of BROWSER_COMMENT_DESIGN_PROPS) {
+          if (rule.style.getPropertyValue(prop)) {
+            out[prop] = `selector ${rule.selectorText}${sheetHref ? `, ${sheetHref}` : ''}`;
+          }
+        }
+      } else if (rule instanceof CSSGroupingRule) {
+        if (!visit(rule.cssRules, sheetHref)) return false;
+      }
+    }
+    return true;
+  };
+  try {
+    for (const sheet of Array.from(document.styleSheets)) {
+      let rules: CSSRuleList;
+      try {
+        rules = sheet.cssRules;
+      } catch {
+        continue;
+      }
+      if (!visit(rules, sheet.href)) break;
+    }
+  } catch {
+  }
+  return out;
+}
+
+function collectDesignBaseline(el: Element): BrowserCommentDesignBaseline | null {
+  try {
+    if (!(el instanceof HTMLElement)) return null;
+    const cs = getComputedStyle(el);
+    const styles: Record<string, string> = {};
+    for (const prop of BROWSER_COMMENT_DESIGN_PROPS) {
+      styles[prop] = cs.getPropertyValue(prop).trim();
+    }
+    const editableText =
+      el.children.length === 0 ? (el.textContent ?? '').replace(/\s+/g, ' ').trim() || null : null;
+    return { styles, editableText, provenance: collectProvenance(el) };
+  } catch {
+    return null;
+  }
+}
+
+function collectTargetInfo(opts: {
+  kind: BrowserCommentKind;
+  x: number;
+  y: number;
+  el?: Element | null;
+  region?: { x: number; y: number; width: number; height: number } | null;
+  selectedText?: string | null;
+  immediate: boolean;
+}): BrowserCommentTargetInfo {
+  const { kind, x, y, el, region, selectedText, immediate } = opts;
+  return {
+    kind,
+    point: { x: Math.round(x), y: Math.round(y) },
+    viewport: { width: window.innerWidth, height: window.innerHeight },
+    region: region
+      ? {
+          x: Math.round(region.x),
+          y: Math.round(region.y),
+          width: Math.round(region.width),
+          height: Math.round(region.height),
+        }
+      : null,
+    selectedText: selectedText ?? null,
+    targetTag: el ? el.tagName.toLowerCase() : null,
+    targetLabel: el ? accessibleLabel(el) : null,
+    targetRole: el ? elementRole(el) : null,
+    targetSelector: el ? buildSelector(el) : null,
+    targetPath: el ? buildPath(el) : null,
+    nearbyText: el ? nearbyText(el) : null,
+    themeVariant: themeVariant(),
+    designBaseline: kind === 'element' && el ? collectDesignBaseline(el) : null,
+    markerNumber: state?.markerNumber ?? 1,
+    immediate,
+  };
+}
+
+function establishPending(
+  visual: Omit<PendingVisual, 'number'>,
+  info: BrowserCommentTargetInfo,
+): void {
+  if (!state) return;
+  state.pending = { ...visual, number: state.markerNumber };
+  state.highlight.style.display = 'none';
+  state.blocker.style.cursor = 'default';
+  ipcRenderer.sendToHost(BROWSER_COMMENT_ELEMENT_SELECTED_CHANNEL, info);
+}
+
+function selectElement(el: Element, x: number, y: number, immediate: boolean): void {
+  if (!state) return;
+  const marker = placeMarker(x + window.scrollX, y + window.scrollY, state.markerNumber);
+  establishPending(
+    { kind: 'element', marker, extras: [], el: el instanceof HTMLElement ? el : null },
+    collectTargetInfo({ kind: 'element', x, y, el, immediate }),
+  );
+}
+
+function selectRegion(
+  rect: { x: number; y: number; width: number; height: number },
+  releaseX: number,
+  releaseY: number,
+  immediate: boolean,
+): void {
+  if (!state) return;
+  const box = placeDocBox('region-box', rect);
+  const marker = placeMarker(
+    releaseX + window.scrollX,
+    releaseY + window.scrollY,
+    state.markerNumber,
+  );
+  establishPending(
+    { kind: 'region', marker, extras: [box], el: null },
+    collectTargetInfo({ kind: 'region', x: releaseX, y: releaseY, region: rect, immediate }),
+  );
+}
+
+function trySelectExistingTextSelection(): boolean {
+  if (!state) return false;
+  try {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    const text = normText(sel.toString(), MAX_SELECTED_TEXT);
+    if (!text) return false;
+    const range = sel.getRangeAt(0);
+    const rects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 1 && r.height > 1,
+    );
+    if (rects.length === 0) return false;
+    const extras = rects
+      .slice(0, 50)
+      .map((r) => placeDocBox('text-box', { x: r.left, y: r.top, width: r.width, height: r.height }));
+    const last = rects[rects.length - 1];
+    const x = Math.min(last.right + 4, window.innerWidth - 4);
+    const y = last.top + last.height / 2;
+    const marker = placeMarker(x + window.scrollX, y + window.scrollY, state.markerNumber);
+    const rawAnchorEl =
+      sel.anchorNode instanceof Element
+        ? sel.anchorNode
+        : sel.anchorNode?.parentElement ?? null;
+    const anchorEl = nearestHtmlElement(rawAnchorEl) ?? rawAnchorEl;
+    establishPending(
+      { kind: 'text', marker, extras, el: null },
+      collectTargetInfo({ kind: 'text', x, y, el: anchorEl, selectedText: text, immediate: false }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function enterMode(payload: BrowserCommentEnterModePayload): void {
+  exitMode();
+  if (!Number.isInteger(payload?.markerNumber) || payload.markerNumber <= 0) {
+    throw new Error('invalid marker number');
+  }
+  const markerNumber = payload.markerNumber;
+  state = buildOverlay(markerNumber);
+  const s = state;
+  syncDocLayerScroll();
+
+  const onMouseDown = (e: MouseEvent) => {
+    if (s.pending) return;
+    if (!e.shiftKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    s.drag = { startX: e.clientX, startY: e.clientY, moved: false };
+    moveHighlightTo(null);
+  };
+  const onMouseMove = (e: MouseEvent) => {
+    if (s.pending) return;
+    if (s.drag) {
+      const r = dragRectOf(s.drag, e.clientX, e.clientY);
+      if (r.width >= MIN_REGION_SIZE || r.height >= MIN_REGION_SIZE) s.drag.moved = true;
+      const st = s.dragRect.style;
+      st.display = 'block';
+      st.left = `${r.x}px`;
+      st.top = `${r.y}px`;
+      st.width = `${r.width}px`;
+      st.height = `${r.height}px`;
+      return;
+    }
+    moveHighlightTo(pageElementAt(e.clientX, e.clientY));
+  };
+  const onMouseUp = (e: MouseEvent) => {
+    if (!s.drag) return;
+    const drag = s.drag;
+    s.drag = null;
+    s.dragRect.style.display = 'none';
+    if (!drag.moved) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const r = dragRectOf(drag, e.clientX, e.clientY);
+    if (r.width < MIN_REGION_SIZE && r.height < MIN_REGION_SIZE) return;
+    selectRegion(r, e.clientX, e.clientY, e.metaKey || e.ctrlKey);
+  };
+  const onClick = (e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (s.pending) return;
+    const el = s.hoverTarget ?? pageElementAt(e.clientX, e.clientY);
+    if (!el) return;
+    selectElement(el, e.clientX, e.clientY, e.metaKey || e.ctrlKey);
+  };
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (
+      e.key !== 'Escape' ||
+      e.defaultPrevented ||
+      e.repeat ||
+      e.isComposing ||
+      e.keyCode === 229 ||
+      e.altKey ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.shiftKey
+    ) {
+      return;
+    }
+    if (s.pending) return;
+    e.preventDefault();
+    e.stopPropagation();
+    exitMode();
+    ipcRenderer.sendToHost(BROWSER_COMMENT_MODE_EXITED_CHANNEL);
+  };
+  const onScroll = () => {
+    syncDocLayerScroll();
+    if (!s.pending && !s.drag) moveHighlightTo(null);
+  };
+
+  s.blocker.addEventListener('mousedown', onMouseDown, true);
+  s.blocker.addEventListener('mousemove', onMouseMove, true);
+  s.blocker.addEventListener('mouseup', onMouseUp, true);
+  s.blocker.addEventListener('click', onClick, true);
+  window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('scroll', onScroll, true);
+  s.cleanupFns.push(() => {
+    s.blocker.removeEventListener('mousedown', onMouseDown, true);
+    s.blocker.removeEventListener('mousemove', onMouseMove, true);
+    s.blocker.removeEventListener('mouseup', onMouseUp, true);
+    s.blocker.removeEventListener('click', onClick, true);
+    window.removeEventListener('keydown', onKeyDown, true);
+    window.removeEventListener('scroll', onScroll, true);
+  });
+
+  trySelectExistingTextSelection();
+}
+
+function dragRectOf(
+  drag: { startX: number; startY: number },
+  x: number,
+  y: number,
+): { x: number; y: number; width: number; height: number } {
+  return {
+    x: Math.min(drag.startX, x),
+    y: Math.min(drag.startY, y),
+    width: Math.abs(x - drag.startX),
+    height: Math.abs(y - drag.startY),
+  };
+}
+
+function exitMode(): void {
+  if (!state) return;
+  revertAllDesign();
+  for (const fn of state.cleanupFns) {
+    try {
+      fn();
+    } catch {
+    }
+  }
+  state.container.remove();
+  state = null;
+}
+
+function showInteraction(): void {
+  if (!state) return;
+  state.blocker.style.display = 'block';
+  state.blocker.style.cursor = 'crosshair';
+}
+
+function hideTransientInteractionVisuals(): void {
+  if (!state) return;
+  state.highlight.style.display = 'none';
+  state.dragRect.style.display = 'none';
+}
+
+function cancelPending(): void {
+  revertPendingDesign();
+  if (!state?.pending) {
+    showInteraction();
+    return;
+  }
+  const p = state.pending;
+  p.marker.remove();
+  for (const el of p.extras) el.remove();
+  state.pending = null;
+  state.highlight.style.display = 'none';
+  showInteraction();
+}
+
+function commitPending(payload: BrowserCommentCommitPendingPayload): void {
+  if (!state?.pending) throw new Error('missing pending comment');
+  const commitNumber = state.pending?.number;
+  for (const r of pendingStyleRecords) r.markerNumber = commitNumber;
+  committedStyleRecords.push(...pendingStyleRecords);
+  pendingStyleRecords = [];
+  if (pendingTextRecord) {
+    pendingTextRecord.markerNumber = commitNumber;
+    committedTextRecords.push(pendingTextRecord);
+    pendingTextRecord = null;
+  }
+  const p = state.pending;
+  if (p) {
+    for (const el of p.extras) el.remove();
+    state.committedMarkers.push({ number: p.number, marker: p.marker });
+    state.pending = null;
+  }
+  if (Number.isInteger(payload?.nextMarkerNumber) && payload.nextMarkerNumber > 0) {
+    state.markerNumber = payload.nextMarkerNumber;
+  } else {
+    state.markerNumber += 1;
+  }
+  state.highlight.style.display = 'none';
+  showInteraction();
+}
+
+async function prepareScreenshot(payload?: BrowserCommentPrepareScreenshotPayload): Promise<void> {
+  if (!state?.pending) throw new Error('missing pending comment');
+  if (Array.isArray(payload?.validMarkerNumbers)) {
+    const valid = new Set(payload.validMarkerNumbers);
+    state.committedMarkers = state.committedMarkers.filter((entry) => {
+      if (valid.has(entry.number)) return true;
+      entry.marker.remove();
+      return false;
+    });
+    pruneCommittedDesignForInvalidMarkers(valid);
+  }
+  hideTransientInteractionVisuals();
+  await new Promise<void>((resolve) => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => resolve());
+    });
+  });
+}
+
+function registerCommand<T>(
+  command: BrowserCommentCommandChannel,
+  handler: (payload: T) => void | Promise<void>,
+): void {
+  ipcRenderer.on(command, (_e, rawEnvelope) => {
+    const envelope = rawEnvelope as BrowserCommentCommandEnvelope<T> | undefined;
+    if (!envelope || typeof envelope.requestId !== 'string' || !envelope.requestId) return;
+    void Promise.resolve()
+      .then(() => handler(envelope.payload as T))
+      .then(
+        () => {
+          const result: BrowserCommentCommandResult = {
+            requestId: envelope.requestId,
+            command,
+            ok: true,
+          };
+          ipcRenderer.sendToHost(BROWSER_COMMENT_COMMAND_RESULT_CHANNEL, result);
+        },
+        () => {
+          const result: BrowserCommentCommandResult = {
+            requestId: envelope.requestId,
+            command,
+            ok: false,
+          };
+          ipcRenderer.sendToHost(BROWSER_COMMENT_COMMAND_RESULT_CHANNEL, result);
+        },
+      );
+  });
+}
+
+registerCommand<BrowserCommentEnterModePayload>(BROWSER_COMMENT_ENTER_MODE_CHANNEL, enterMode);
+registerCommand<void>(BROWSER_COMMENT_EXIT_MODE_CHANNEL, exitMode);
+registerCommand<void>(BROWSER_COMMENT_CANCEL_PENDING_CHANNEL, cancelPending);
+registerCommand<BrowserCommentCommitPendingPayload>(
+  BROWSER_COMMENT_COMMIT_PENDING_CHANNEL,
+  commitPending,
+);
+registerCommand<BrowserCommentPrepareScreenshotPayload | undefined>(
+  BROWSER_COMMENT_PREPARE_SCREENSHOT_CHANNEL,
+  prepareScreenshot,
+);
+ipcRenderer.on(BROWSER_COMMENT_DESIGN_PREVIEW_CHANNEL, (_e, payload) => {
+  try {
+    applyDesignPreview(payload as BrowserCommentDesignPreviewPayload);
+  } catch {
+  }
+});
+ipcRenderer.on(BROWSER_COMMENT_DESIGN_RESET_CHANNEL, () => {
+  try {
+    revertPendingDesign();
+  } catch {
+  }
+});
+
+installHtmlPreviewFit();
+installGuestSwipeNavigation({ isDisabled: () => state !== null });

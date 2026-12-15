@@ -1,0 +1,259 @@
+import { PI_SUBAGENT_RUNTIME_TOOL_NAME, PI_SUBAGENT_TOOL_NAME } from './agentTask.js';
+
+export interface MessageNormalizeSourceMessageLike {
+  id?: string | null;
+  clientId?: string | null;
+  role: string;
+  content?: unknown;
+  toolUseId?: string | null;
+  createdAt?: string;
+}
+
+export interface AcpToolPresentation {
+  kind?: string;
+  path?: string | null;
+  legacyCommandPreview?: true;
+}
+
+export function readAcpToolPresentation(content: unknown): AcpToolPresentation | undefined {
+  const record = readRecord(content);
+  const kind = readNonEmptyString(record?.acpKind);
+  if (readNonEmptyString(record?.mcpToolName) || (!kind && !Array.isArray(record?.acpLocations))) return undefined;
+  const input = readRecord(record?.input);
+  const legacyCommandPreview = record?.mobilePayloadProjected === true
+    && typeof input?.command === 'string' && input.acpCommandComplete !== true;
+  const hints: AcpToolPresentation = { ...(kind ? { kind } : {}), ...(legacyCommandPreview ? { legacyCommandPreview: true } : {}) };
+  if (Array.isArray(record?.acpLocations)) {
+    if (record.acpLocations.length === 0) return { ...hints, path: null };
+    for (const location of record.acpLocations) {
+      const path = readNonEmptyString(readRecord(location)?.path);
+      if (path?.trim()) return { ...hints, path };
+    }
+  }
+  return kind ? hints : undefined;
+}
+
+interface ToolPresentation {
+  acp?: AcpToolPresentation;
+  mcpToolName?: string;
+}
+
+export function mergeTruncatedToolPresentation(preferred: ToolPresentation, other: ToolPresentation): ToolPresentation {
+  const acp = preferred.acp;
+  const mcpToolName = preferred.mcpToolName ?? other.mcpToolName;
+  if (mcpToolName) return { mcpToolName };
+  if (!acp) return { acp: other.acp };
+  const fallback = other.acp;
+  if (!fallback || (acp.kind && fallback.kind && acp.kind !== fallback.kind)) return { acp };
+  const kind = acp.kind ?? fallback.kind;
+  const path = acp.path === undefined ? fallback.path : acp.path;
+  if (kind === acp.kind && path === acp.path) return { acp };
+  return { acp: { ...acp, ...(kind ? { kind } : {}), ...(path !== undefined ? { path } : {}) } };
+}
+
+export function projectAcpLocations(path: AcpToolPresentation['path'], fits: (path: string) => boolean) {
+  if (path === null) return { acpLocations: [] };
+  return path && fits(path) ? { acpLocations: [{ path }] } : {};
+}
+
+export interface MessageNormalizeToolUse {
+  mcpToolName?: string;
+  acp?: AcpToolPresentation;
+  toolUseId?: string;
+  toolName: string;
+  input: unknown;
+}
+
+export interface MessageToolResultPairing<
+  TMessage extends MessageNormalizeSourceMessageLike = MessageNormalizeSourceMessageLike,
+> {
+  resultByToolUseId: ReadonlyMap<string, string>;
+  rawResultsByToolUseId?: ReadonlyMap<string, unknown>;
+  adjacencyResultByMessageKey: ReadonlyMap<string, string>;
+  toolNameByUseId: ReadonlyMap<string, string>;
+  resultContentFor(message: TMessage, tool: MessageNormalizeToolUse): string | undefined;
+  hasResultFor(message: TMessage, tool: MessageNormalizeToolUse): boolean;
+  resultCreatedAtFor(message: TMessage, tool: MessageNormalizeToolUse): string | undefined;
+}
+
+export interface MessageToolResultPairingOptions {
+  contentToPreview?(content: unknown): string;
+  keepRawResults?: boolean;
+}
+
+export function sortMessagesByCreatedAt<
+  TMessage extends MessageNormalizeSourceMessageLike,
+>(messages: readonly TMessage[]): TMessage[] {
+  return messages
+    .map((message, index) => ({ message, index }))
+    .sort((a, b) => {
+      const byTime = String(a.message.createdAt ?? '').localeCompare(String(b.message.createdAt ?? ''));
+      return byTime === 0 ? a.index - b.index : byTime;
+    })
+    .map(({ message }) => message);
+}
+
+export function messageNormalizeKey(message: MessageNormalizeSourceMessageLike): string {
+  return readNonEmptyString(message.id)
+    ?? readNonEmptyString(message.clientId)
+    ?? `${message.role}:${message.createdAt ?? ''}`;
+}
+
+export function parseMessageToolUse(message: MessageNormalizeSourceMessageLike): MessageNormalizeToolUse {
+  const content = readRecord(message.content);
+  const toolUseId = readNonEmptyString(message.toolUseId) ?? readNonEmptyString(content?.toolUseId);
+  let toolName = readNonEmptyString(content?.toolName) ?? '';
+  let input = content?.input ?? null;
+  if (toolName === PI_SUBAGENT_RUNTIME_TOOL_NAME) toolName = PI_SUBAGENT_TOOL_NAME;
+  if (toolName === 'cindy_mcp_call_tool') {
+    const gateway = readRecord(input);
+    const server = readNonEmptyString(gateway?.server);
+    const tool = readNonEmptyString(gateway?.tool);
+    const args = gateway?.args;
+    if (server && tool && (args === undefined || readRecord(args))) {
+      toolName = `mcp:${server}:${tool}`;
+      input = args ?? {};
+    }
+  }
+  const acp = readAcpToolPresentation(content);
+  const mcpToolName = readNonEmptyString(content?.mcpToolName);
+  return {
+    ...(mcpToolName ? { mcpToolName } : {}),
+    ...(acp ? { acp } : {}),
+    toolUseId: toolUseId ?? undefined,
+    toolName,
+    input,
+  };
+}
+
+export function buildMessageToolResultPairing<
+  TMessage extends MessageNormalizeSourceMessageLike,
+>(
+  sortedMessages: readonly TMessage[],
+  options: MessageToolResultPairingOptions = {},
+): MessageToolResultPairing<TMessage> {
+  const resultByToolUseId = new Map<string, string>();
+  const rawResultsByToolUseId = options.keepRawResults ? new Map<string, unknown>() : undefined;
+  const toolNameByUseId = new Map<string, string>();
+  const contentToPreview = options.contentToPreview ?? messageContentToPreview;
+
+  for (const message of sortedMessages) {
+    if (message.role !== 'tool_use') continue;
+    const tool = parseMessageToolUse(message);
+    if (tool.toolUseId) toolNameByUseId.set(tool.toolUseId, tool.toolName);
+  }
+
+  const settledToolUseIds = new Set<string>();
+  const resultCreatedAtByToolUseId = new Map<string, string>();
+
+  for (const message of sortedMessages) {
+    if (message.role !== 'tool_result') continue;
+    const toolUseId = readToolResultUseId(message);
+    if (!toolUseId) continue;
+    settledToolUseIds.add(toolUseId);
+    rawResultsByToolUseId?.set(toolUseId, message.content);
+    const resultCreatedAt = readNonEmptyString(message.createdAt);
+    if (resultCreatedAt) resultCreatedAtByToolUseId.set(toolUseId, resultCreatedAt);
+    const content = contentToPreview(message.content);
+    if (shouldHideToolResult(toolNameByUseId.get(toolUseId) ?? '', content)) continue;
+    resultByToolUseId.set(toolUseId, content);
+  }
+
+  const adjacencyResultByMessageKey = new Map<string, string>();
+  const settledAdjacencyMessageKeys = new Set<string>();
+  for (let index = 0; index < sortedMessages.length; index++) {
+    const message = sortedMessages[index];
+    if (message.role !== 'tool_use') continue;
+    const tool = parseMessageToolUse(message);
+    if (tool.toolUseId && settledToolUseIds.has(tool.toolUseId)) continue;
+
+    const adjacent = sortedMessages[index + 1];
+    if (adjacent?.role !== 'tool_result') continue;
+    settledAdjacencyMessageKeys.add(messageNormalizeKey(message));
+    const content = contentToPreview(adjacent.content);
+    if (shouldHideToolResult(tool.toolName, content)) continue;
+    adjacencyResultByMessageKey.set(messageNormalizeKey(message), content);
+  }
+
+  return {
+    resultByToolUseId,
+    ...(rawResultsByToolUseId && { rawResultsByToolUseId }),
+    adjacencyResultByMessageKey,
+    toolNameByUseId,
+    resultContentFor(message, tool) {
+      if (tool.toolUseId) {
+        const byId = resultByToolUseId.get(tool.toolUseId);
+        if (byId !== undefined) return byId;
+      }
+      return adjacencyResultByMessageKey.get(messageNormalizeKey(message));
+    },
+    hasResultFor(message, tool) {
+      if (tool.toolUseId && settledToolUseIds.has(tool.toolUseId)) return true;
+      return settledAdjacencyMessageKeys.has(messageNormalizeKey(message));
+    },
+    resultCreatedAtFor(_message, tool) {
+      if (!tool.toolUseId) return undefined;
+      return resultCreatedAtByToolUseId.get(tool.toolUseId);
+    },
+  };
+}
+
+export function messageContentToPreview(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map(messageContentToPreview).filter(Boolean).join('\n');
+  }
+  if (content && typeof content === 'object') {
+    const record = content as Record<string, unknown>;
+    if (record.type === 'text' && typeof record.text === 'string') return record.text;
+    if (record.type === 'thinking' && typeof record.thinking === 'string') return record.thinking;
+    if (typeof record.text === 'string') return record.text;
+    if (typeof record.content === 'string') return record.content;
+    return JSON.stringify(content, null, 2);
+  }
+  return content == null ? '' : String(content);
+}
+
+export function shouldHideToolResult(toolName: string, content: string): boolean {
+  return isOrcaCommunicationTool(toolName) && isEmptyOrcaCommunicationResult(content);
+}
+
+export function isOrcaCommunicationTool(toolName: string): boolean {
+  const normalized = toolName.replace(/^mcp__/, 'mcp:').replace(/__/g, ':');
+  return normalized === 'mcp:orca_worker_bridge:send_to_lead'
+    || normalized === 'mcp:orca_worker_bridge:read_lead'
+    || normalized === 'mcp:orca_worker_bridge:lead_status'
+    || toolName === 'send_to_lead'
+    || toolName === 'read_lead'
+    || toolName === 'lead_status';
+}
+
+export function isEmptyOrcaCommunicationResult(content: string): boolean {
+  const trimmed = content.trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const record = parsed as Record<string, unknown>;
+    const hasUserFacingContent = ['message', 'result', 'text', 'content', 'error', 'detail']
+      .some((key) => typeof record[key] === 'string' && record[key].trim().length > 0);
+    if (hasUserFacingContent) return false;
+    return record.ok === true;
+  } catch {
+    return false;
+  }
+}
+
+function readToolResultUseId(message: MessageNormalizeSourceMessageLike): string | null {
+  return readNonEmptyString(message.toolUseId) ?? readNonEmptyString(readRecord(message.content)?.toolUseId);
+}
+
+function readRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}

@@ -1,0 +1,428 @@
+import { taskFileHandoffRoot } from '../../maker-ipc/taskFileHandoff';
+
+import { readImRuntimePorts } from './runtimePorts.js';
+import fs from 'node:fs/promises';
+import { createLogger } from '../../logger';
+import { and, eq, isNull } from 'drizzle-orm';
+import { getDbClient } from '../../localDb/client/current';
+import { botProfiles, botSessionLinks, sessions as sessionsTable } from '../../localDb/schema';
+import { ChannelReplyUnavailableError, onChannelTurn } from '../../maker-ipc/channelTurnSignal';
+import { readChannelReplyInput } from './replyInput';
+import { hasFeishuOutputAssociation } from '../feishu/notificationOrigin';
+import { captureImAccountGeneration, isImAccountGenerationCurrent } from '../accountBoundary';
+import { bindingStore } from '../binding';
+import { createImChannelDefaultRouteSync } from './channelDefaultRouteSync';
+import { createImSessionRepo, type ImSessionRepo } from './sessionRepo';
+import { createCardBuilders, type ImCardBuilders } from './cardBuilders';
+import { createTurnRunner, type ImTurnRunner } from './turnRunner';
+import { createSlashHandlers } from './slashCommands';
+import { createMessageHandler } from './messageHandler';
+import { createCardActionHandler } from './cardActionHandler';
+import type { ImChannelAdapter, ImChannelName, ImSessionNamespace } from './types';
+import { personalChannelProjectDefaults, personalChannelProjectDir } from './imProjectPorts';
+import { isPersonalChannel, type PersonalChannel } from './personalChannelStore';
+import { withImChatOverrides } from './chatOverrides';
+import { createPersonalGuestGate } from './guestGate';
+import { imText } from './imText';
+import type { ImMessageSource } from '../../../shared/imMessageSource';
+import { IM_CHAT_MEMBER_QUEUE_LIMIT, isImChatSettingsChannel } from '../../../shared/imChatSettings';
+
+const log = createLogger('im:orchestrator');
+
+export interface ImOrchestrator {
+  readonly channel: ImChannelName;
+  readonly adapter: ImChannelAdapter;
+  readonly repo: ImSessionRepo;
+  readonly cards: ImCardBuilders;
+  readonly turnRunner: ImTurnRunner;
+  detachFromSession(sessionId: string): void;
+  disposeAllSessions(): Promise<void>;
+  unregister(): void;
+}
+
+export interface CreateImOrchestratorOptions {
+  instanceKey?: string;
+  inboundSource?: 'teammate' | 'personal';
+  companionBotId?: string | ((chatId?: string) => string | null);
+}
+
+const registry = new Map<string, ImOrchestrator>();
+
+async function readActiveChannelLink(sessionId: string, role: 'canonical' | 'channel') {
+  const [link] = await getDbClient().drizzle.select({ botId: botSessionLinks.botId, routeKey: botSessionLinks.routeKey })
+    .from(botSessionLinks).innerJoin(botProfiles, eq(botProfiles.id, botSessionLinks.botId))
+    .where(and(eq(botSessionLinks.sessionId, sessionId), eq(botSessionLinks.role, role),
+      isNull(botSessionLinks.archivedAt), eq(botProfiles.status, 'active'))).limit(1);
+  return link;
+}
+
+const restoreChannelTurnOutput: Parameters<typeof onChannelTurn>[0] = async (session, phase, source, request) => {
+  if (phase !== 'starting' || source === undefined) {
+    for (const orchestrator of registry.values()) orchestrator.turnRunner.noteChannelTurnSource(session, undefined);
+    return;
+  }
+  if (source === 'provider-wake' || source === 'provider-wake-local') {
+    const generation = captureImAccountGeneration();
+    if (generation === null) return;
+    let wired = false;
+    for (const orchestrator of registry.values()) {
+      if (orchestrator.adapter.im.getStatus().kind === 'connected') {
+        const known = request ? orchestrator.turnRunner.noteChannelTurnSource(session, source, request)
+          : orchestrator.turnRunner.noteChannelTurnSource(session, source);
+        wired = known || wired;
+      }
+    }
+    if (!wired && source === 'provider-wake' && await hasFeishuOutputAssociation(session.id, { includeNotifications: true }) &&
+        isImAccountGenerationCurrent(generation)) {
+      const adapter = [...registry.values()].find(o => o.adapter.channel === 'feishu')?.adapter;
+      await adapter?.reportDeliveryFailure?.(session.id);
+    }
+    return;
+  }
+  if (source === 'other-task' || source === 'scheduled-followup') {
+    for (const { adapter, turnRunner } of registry.values()) {
+      if (request || (source === 'other-task' && adapter.channel === 'wecom'))
+        turnRunner.noteChannelTurnSource(session, 'local-only');
+    }
+  }
+  const generation = captureImAccountGeneration();
+  if (generation === null || ![...registry.values()].some((o) => o.adapter.im.getStatus().kind === 'connected')) return;
+  const [row] = await getDbClient().drizzle.select().from(sessionsTable)
+    .where(eq(sessionsTable.id, session.id)).limit(1);
+  if (!row || row.status === 'deleted' || row.status === 'archived' || !isImAccountGenerationCurrent(generation)) return;
+  let directInput:
+    | { channel: 'wecom'; input: ImMessageSource; reply: NonNullable<ImMessageSource['wecomDirectReply']> }
+    | { channel: 'telegram'; input: ImMessageSource; reply: NonNullable<ImMessageSource['telegramDirectReply']> }
+    | null = null;
+  if ((source === 'other-task' || source === 'scheduled-followup') && request?.sessionId === session.id) {
+    const input = await readChannelReplyInput(request.sessionId, request.clientId);
+    if (!isImAccountGenerationCurrent(generation)) return;
+    if (input?.im === 'wecom' && input.wecomDirectReply && source === 'other-task') {
+      directInput = { channel: 'wecom', input, reply: input.wecomDirectReply };
+    } else if (input?.im === 'telegram' && input.telegramDirectReply && source === 'other-task') {
+      directInput = { channel: 'telegram', input, reply: input.telegramDirectReply };
+    }
+    if ((input?.im === 'feishu' || input?.im === 'lark') && input.feishuReply) {
+      for (const { adapter, turnRunner } of registry.values()) {
+        if (adapter.im.getStatus().kind !== 'connected' || !adapter.resolveReplyInput) continue;
+        const route = await adapter.resolveReplyInput(session.id, input);
+        if (!isImAccountGenerationCurrent(generation)) return;
+        if (!route) continue;
+        turnRunner.attachSessionOutput(session, route.userId, { attached: false, scopeKey: route.scopeKey, replyInputBound: true, replyRequest: request }, source);
+        return;
+      }
+      throw new ChannelReplyUnavailableError();
+    }
+  }
+  if (directInput && row.source !== 'bot') throw new ChannelReplyUnavailableError();
+  if (row.source === 'bot') {
+    const hasColdRoutes = [...registry.values()].some(({ adapter }) =>
+      (directInput
+        ? adapter.channel === directInput.channel && adapter.connectedOwnerChatForInput
+        : adapter.connectedChatForLane) && adapter.im.getStatus().kind === 'connected');
+    const role = directInput ? 'canonical' : 'channel';
+    const link = hasColdRoutes ? await readActiveChannelLink(session.id, role) : undefined;
+    if (!isImAccountGenerationCurrent(generation)) return;
+    const requiresFeishuRoute = (source === 'other-task' || source === 'scheduled-followup') &&
+      await hasFeishuOutputAssociation(session.id);
+    if (!isImAccountGenerationCurrent(generation)) throw new ChannelReplyUnavailableError();
+    if (source === 'other-task' && (directInput || link?.routeKey?.startsWith('im:wecom:'))) {
+      const targetChannel = directInput?.channel ?? 'wecom';
+      const currentTargets = () => {
+        if (!link || requiresFeishuRoute || !isImAccountGenerationCurrent(generation)) return [];
+        return [...registry.values()].flatMap(({ adapter, turnRunner }) => {
+          if (adapter.channel !== targetChannel) return [];
+          const chat = directInput ? adapter.connectedOwnerChatForInput?.(link.botId, directInput.input)
+            : link.routeKey && adapter.connectedChatForLane?.(link.botId, link.routeKey);
+          return chat ? [{ turnRunner, chat }] : [];
+        });
+      };
+      const targets = currentTargets();
+      for (const { turnRunner } of registry.values()) turnRunner.noteChannelTurnSource(session, 'local-only');
+      if (link && targets.length === 1) {
+        const [{ turnRunner, chat }] = targets;
+        const finalRouteCurrent = async () => {
+          if (!isImAccountGenerationCurrent(generation)) return false;
+          const [currentRow] = await getDbClient().drizzle.select({ status: sessionsTable.status }).from(sessionsTable)
+            .where(eq(sessionsTable.id, session.id)).limit(1);
+          if (currentRow?.status !== 'active' || !isImAccountGenerationCurrent(generation)) return false;
+          if (directInput && request) {
+            let current: ImMessageSource | null;
+            try {
+              current = await readChannelReplyInput(session.id, request.clientId);
+            } catch (error) {
+              if (error instanceof ChannelReplyUnavailableError || !isImAccountGenerationCurrent(generation)) return false;
+              throw error;
+            }
+            const reply = directInput.channel === 'wecom'
+              ? (current?.im === 'wecom' ? current.wecomDirectReply : undefined)
+              : (current?.im === 'telegram' ? current.telegramDirectReply : undefined);
+            if (!reply || reply.userId !== directInput.reply.userId || reply.botContextId !== directInput.reply.botContextId ||
+                reply.companionId !== directInput.reply.companionId || !isImAccountGenerationCurrent(generation)) return false;
+          }
+          const currentLink = await readActiveChannelLink(session.id, role);
+          const live = currentTargets();
+          return currentLink?.botId === link.botId && currentLink.routeKey === link.routeKey &&
+            live.length === 1 && live[0].turnRunner === turnRunner && live[0].chat === chat;
+        };
+        turnRunner.attachSessionOutput(session, chat, { attached: false, finalRouteCurrent, ...(directInput
+          ? { replyInputBound: true, replyRequest: request } : { companionChannel: true }) }, source);
+        return;
+      }
+      if (directInput || targets.length > 1 || requiresFeishuRoute) throw new ChannelReplyUnavailableError();
+      return;
+    }
+    let feishuRouteRestored = false;
+    for (const { adapter, turnRunner } of registry.values()) {
+      if (adapter.im.getStatus().kind !== 'connected') continue;
+      if (adapter.channel === 'wecom' && source === 'other-task') {
+        turnRunner.noteChannelTurnSource(session, 'local-only');
+        continue;
+      }
+      const chat = adapter.channel !== 'wecom' && link?.routeKey && adapter.connectedChatForLane?.(link.botId, link.routeKey);
+      if (chat) {
+        turnRunner.attachSessionOutput(session, chat, { attached: false, companionChannel: true }, source);
+        if (adapter.channel === 'feishu') feishuRouteRestored = true;
+      } else turnRunner.noteChannelTurnSource(session, requiresFeishuRoute ? undefined : source);
+    }
+    if (requiresFeishuRoute && !feishuRouteRestored) {
+      if (source !== 'scheduled-followup' || request) throw new ChannelReplyUnavailableError();
+      for (const { turnRunner } of registry.values()) turnRunner.noteChannelTurnSource(session, 'local-only');
+      const adapter = [...registry.values()].find(o => o.adapter.channel === 'feishu')?.adapter;
+      await adapter?.reportDeliveryFailure?.(session.id);
+    }
+    return;
+  }
+  const binding = bindingStore.findByTarget(session.id);
+  if (!binding && row.source !== 'feishu' && (source === 'other-task' || source === 'scheduled-followup') &&
+      await hasFeishuOutputAssociation(session.id)) {
+    if (source !== 'scheduled-followup' || request) throw new ChannelReplyUnavailableError();
+    for (const { adapter, turnRunner } of registry.values()) {
+      turnRunner.noteChannelTurnSource(session, 'local-only');
+      if (adapter.channel === 'feishu') await adapter.reportDeliveryFailure?.(session.id);
+    }
+    return;
+  }
+  const orchestrator = registry.get((binding?.channel ?? row.source) as ImChannelName);
+  if (!orchestrator) return;
+  const status = orchestrator.adapter.im.getStatus();
+  const botId = binding?.botContextId ?? (row.source === 'feishu' ? row.feishuBotAppId : row.imBotContextId);
+  if (status.kind !== 'connected') return;
+  const connectedBotId = orchestrator.adapter.getBotContextId?.() ?? status.appId;
+  if (!connectedBotId || connectedBotId !== botId) return;
+  const userId = binding?.userId ?? (row.source === 'feishu' ? row.feishuOpenId : row.imUserId);
+  if (row.source === 'feishu' && userId?.startsWith('feishu-topic:') &&
+      (!row.imUserId || row.imUserId !== orchestrator.adapter.replyFileTransport?.().getOwnerOpenId())) return;
+  if (userId) orchestrator.turnRunner.attachSessionOutput(session, userId, {
+    attached: binding !== null,
+    ...(binding === null ? { nativeChannel: true } : {}),
+    scopeKey: binding?.scopeKey,
+  }, source);
+};
+
+onChannelTurn(async (session, phase, source, request) => {
+  try {
+    await restoreChannelTurnOutput(session, phase, source, request);
+  } catch (error) {
+    if (phase === 'starting' && (source === 'other-task' || source === 'scheduled-followup')) {
+      throw new ChannelReplyUnavailableError();
+    }
+    throw error;
+  }
+});
+
+function withPersonalChannelProject(channel: PersonalChannel, ns: ImSessionNamespace): ImSessionNamespace {
+  const ownDir = ns.laneWorkingDirFor?.bind(ns);
+  const ownDefaults = ns.laneProjectDefaultsFor?.bind(ns);
+  const wrapped = Object.create(ns) as ImSessionNamespace;
+  wrapped.laneWorkingDirFor = async (botContextId, userId) => {
+    const own = ownDir ? await ownDir(botContextId, userId) : undefined;
+    if (typeof own === 'string') return own;
+    const projectDir = await personalChannelProjectDir(channel);
+    return typeof projectDir === 'string' ? projectDir : own;
+  };
+  wrapped.laneProjectDefaultsFor = (botContextId, userId, workingDir) =>
+    ownDefaults?.(botContextId, userId, workingDir) ?? personalChannelProjectDefaults(channel, workingDir);
+  return wrapped;
+}
+
+export function createImOrchestrator(
+  adapter: ImChannelAdapter,
+  options: CreateImOrchestratorOptions = {},
+): ImOrchestrator {
+  const runtime = readImRuntimePorts();
+  const {
+    acquirePendingAgentSwitchForDirectSend, acquirePendingAgentSwitchForImSend,
+    canSwitchTaskAccount, canUseBotRuntimeFallback, canUseModelGroupOverloadFallback,
+    prepareUnhealthySessionForSend, registerSwitchedSessionVendorOptionsResolver,
+    startSessionRuntimeFallbackTurn, tryChannelModelGroupOverloadFallback,
+  } = runtime.sessionControl;
+  const instanceKey = options.instanceKey ?? adapter.channel;
+  if (registry.has(instanceKey)) {
+    throw new Error(`im orchestrator ${instanceKey} already created`);
+  }
+  if (options.companionBotId && !adapter.companionLane) {
+    throw new Error(`im orchestrator ${instanceKey}: companionBotId requires adapter.companionLane`);
+  }
+  if (
+    adapter.threadScoped &&
+    (adapter.output.kind !== 'rich-card' ||
+      !adapter.ui.thread ||
+      !adapter.output.im.threadKeyForMessage)
+  ) {
+    throw new Error(
+      `im orchestrator channel=${adapter.channel}: threadScoped requires ui.thread + im.threadKeyForMessage`,
+    );
+  }
+  if (adapter.projectSwitching && !adapter.ui.cards.project) {
+    throw new Error(
+      `im orchestrator channel=${adapter.channel}: projectSwitching requires ui.cards.project`,
+    );
+  }
+
+  const channelProject = typeof options.companionBotId !== 'string' && isPersonalChannel(adapter.channel)
+    ? adapter.channel : null;
+  const chatChannel = typeof options.companionBotId !== 'string' && isImChatSettingsChannel(adapter.channel)
+    ? adapter.channel : null;
+  const companionReplies = () => typeof options.companionBotId === 'function' && Boolean(options.companionBotId());
+  const chatSessions = chatChannel ? withImChatOverrides(chatChannel, adapter.sessions, companionReplies) : adapter.sessions;
+  const sessions = channelProject ? withPersonalChannelProject(channelProject, chatSessions) : chatSessions;
+  const repo = createImSessionRepo(adapter.config, sessions, {
+    projectSwitching: adapter.projectSwitching === true,
+  });
+  const cards = createCardBuilders(adapter.ui, repo.getDefaultEffortFor);
+  const routeOverrideFor = sessions.routeOverrideFor?.bind(sessions);
+  const laneProjectDefaultsFor = sessions.laneProjectDefaultsFor?.bind(sessions);
+  const defaultRouteSync = createImChannelDefaultRouteSync({
+    source: adapter.sessions.source,
+    config: adapter.config,
+    isRouteUsable: (route) => turnRunner.hasAuthForRoute(route),
+    ...(routeOverrideFor ? { routeOverrideFor } : {}),
+    ...(laneProjectDefaultsFor ? { laneProjectDefaultsFor } : {}),
+    ...(channelProject
+      ? { channelProjectDefaultsFor: (workingDir: string) => personalChannelProjectDefaults(channelProject, workingDir) }
+      : {}),
+  });
+  const turnRunner = createTurnRunner(adapter, repo, cards, {
+    acquirePendingAgentSwitch: (sessionId, opts) =>
+      opts?.channelOwned
+        ? acquirePendingAgentSwitchForImSend(
+            sessionId,
+            () => defaultRouteSync.syncUnderLock(sessionId),
+            opts?.hasImages ? { hasImages: true } : undefined,
+          )
+        : acquirePendingAgentSwitchForDirectSend(
+            sessionId,
+            undefined,
+            undefined,
+            undefined,
+            opts?.hasImages || opts?.skipPrepareUnhealthySession
+              ? {
+                  ...(opts.hasImages ? { hasImages: true } : {}),
+                  ...(opts.skipPrepareUnhealthySession ? { skipPrepareUnhealthySession: true } : {}),
+                }
+              : undefined,
+          ),
+    channelDefaultRoute: defaultRouteSync,
+    canSwitchAccount: (sessionId) => canSwitchTaskAccount(sessionId),
+    prepareUnhealthySession: (sessionId, retry) => prepareUnhealthySessionForSend(sessionId, retry),
+    ...(canUseModelGroupOverloadFallback
+      ? { canUseModelGroupOverloadFallback: (sessionId) => canUseModelGroupOverloadFallback(sessionId) }
+      : {}),
+    ...(canUseBotRuntimeFallback
+      ? { canUseBotRuntimeFallback: (sessionId) => canUseBotRuntimeFallback(sessionId) }
+      : {}),
+    ...(tryChannelModelGroupOverloadFallback
+      ? { tryModelGroupOverloadFallback: (sessionId, opts) => tryChannelModelGroupOverloadFallback(sessionId, opts) }
+      : {}),
+    ...(startSessionRuntimeFallbackTurn
+      ? { startSessionRuntimeFallbackTurn: (sessionId) => startSessionRuntimeFallbackTurn(sessionId) }
+      : {}),
+    ...(options.companionBotId
+      ? { companion: runtime.companionRoutes?.(options.companionBotId) }
+      : {}),
+    ...(chatChannel ? { personalGuests: { queueLimit: IM_CHAT_MEMBER_QUEUE_LIMIT } } : {}),
+  });
+  const unregisterVendorOptionsResolver = registerSwitchedSessionVendorOptionsResolver(
+    (sessionId) => turnRunner.vendorOptionsForSession(sessionId),
+  );
+  const slash = createSlashHandlers(adapter, repo, cards, turnRunner);
+  const source = options.inboundSource === 'teammate' ? 'teammate'
+    : runtime.personalTransport?.(adapter.channel) === adapter.im ? 'personal' : undefined;
+  const dispatch = runtime.runInbound;
+  const runInbound: typeof dispatch = dispatch && ((channel, operation) => dispatch(channel, operation, source));
+  const attachMessageHandler = createMessageHandler(adapter, slash, turnRunner, {
+    runInbound,
+    guestGate: chatChannel ? createPersonalGuestGate(chatChannel, () => imText('imBot.text.shared.membersPaused')) : undefined,
+  });
+
+  const offMessage = attachMessageHandler(adapter.im);
+  let offCard: (() => void) | undefined;
+  if (adapter.output.kind === 'rich-card') {
+    const attachCardActionHandler = createCardActionHandler(adapter, cards, turnRunner, runInbound);
+    offCard = attachCardActionHandler(adapter.output.im);
+  }
+
+  const stopFileRecovery = adapter.startFileRecovery?.(async payload => {
+    const generation = captureImAccountGeneration();
+    const status = adapter.im.getStatus();
+    if (generation === null || status.kind !== 'connected') return false;
+    const db = getDbClient();
+    const [row] = await db.drizzle.select().from(sessionsTable).where(eq(sessionsTable.id, payload.sessionId)).limit(1);
+    if (!row || row.status !== 'active' || !row.workingDir || row.remoteHostId) return false;
+    const root = await fs.realpath(row.workingDir).catch(() => null);
+    const handoff = taskFileHandoffRoot(row.id);
+    const handoffReal = payload.root === handoff ? await fs.realpath(handoff).catch(() => null) : null;
+    if (payload.root !== root && (payload.root !== handoff || handoffReal !== handoff)) return false;
+    let routed = false;
+    if (row.source === 'bot') {
+      const [link] = await db.drizzle.select({ botId: botSessionLinks.botId, routeKey: botSessionLinks.routeKey })
+        .from(botSessionLinks).innerJoin(botProfiles, eq(botProfiles.id, botSessionLinks.botId))
+        .where(and(eq(botSessionLinks.sessionId, row.id), eq(botSessionLinks.role, 'channel'),
+          isNull(botSessionLinks.archivedAt), eq(botProfiles.status, 'active'))).limit(1);
+      routed = !!link?.routeKey && adapter.connectedChatForLane?.(link.botId, link.routeKey) === payload.lane;
+    } else if (row.source === 'feishu') {
+      routed = row.feishuBotAppId === (adapter.getBotContextId?.() ?? status.appId) &&
+        row.feishuOpenId === payload.lane &&
+        (!payload.lane.startsWith('feishu-topic:') || (!!row.imUserId && row.imUserId === adapter.replyFileTransport?.().getOwnerOpenId()));
+    }
+    if (!routed && payload.lane.startsWith('feishu-topic:') && adapter.resolveReplyInput) {
+      const ownerId = adapter.replyFileTransport?.().getOwnerOpenId();
+      const botContextId = adapter.replyFileTransport?.().getBotAppId();
+      if (ownerId && botContextId) {
+        const route = await adapter.resolveReplyInput(row.id, { im: 'feishu',
+          feishuReply: { ownerId, botContextId, scopeKey: payload.lane } });
+        routed = route?.scopeKey === payload.lane;
+      }
+    }
+    return routed && getDbClient() === db && isImAccountGenerationCurrent(generation);
+  });
+
+  const orchestrator: ImOrchestrator = {
+    channel: adapter.channel,
+    adapter,
+    repo,
+    cards,
+    turnRunner,
+    detachFromSession: (sessionId) => turnRunner.detachFromSession(sessionId),
+    disposeAllSessions: () => turnRunner.disposeAllSessions(),
+    unregister: () => {
+      offMessage();
+      offCard?.();
+      stopFileRecovery?.();
+      unregisterVendorOptionsResolver();
+      if (registry.get(instanceKey) === orchestrator) registry.delete(instanceKey);
+    },
+  };
+  registry.set(instanceKey, orchestrator);
+  log.info(`im orchestrator wired for ${instanceKey}`);
+  return orchestrator;
+}
+
+export function getImOrchestrator(channel: string): ImOrchestrator | undefined {
+  return registry.get(channel);
+}
+
+export function listImOrchestrators(): ImOrchestrator[] {
+  return Array.from(registry.values());
+}

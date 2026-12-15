@@ -1,0 +1,335 @@
+import {
+  AttachmentCollectionContext,
+  type AttachmentCollectionItem,
+} from '@/components/chat/AttachmentCollection';
+import { attachmentPreviewKind } from '@cindy/maker-shared/attachment-preview';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Pen, TriangleAlert, X } from 'lucide-react';
+
+import { useStableTranslation as useTranslation } from '@/hooks/useStableTranslation';
+import { ImageLightbox } from '@/components/chat/ImageLightbox';
+import { AnnotationStrokesSvg } from '@/components/chat/AnnotationStrokesSvg';
+import { ImageHoverPreview } from '@/components/chat/ImageHoverPreview';
+import { formatBytes } from '@/components/chat/formatBytes';
+import { TextLightbox } from '@/components/chat/lazyPreviewLightboxes';
+import { AttachmentTypeThumb } from './AttachmentTypeThumb';
+import { cn } from '@/lib/utils';
+import type { AttachedFile, ImageAnnotationStroke } from '@/lib/fileTypes';
+import { shouldOpenTextLightbox } from '@/lib/filePreview';
+import { isDangerousAttachmentName } from '../../../shared/attachmentSafety';
+
+export function AttachmentRejectionStrip({
+  rejections,
+  onDismiss,
+}: {
+  rejections: { id: string; message: string }[];
+  onDismiss: (id: string) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {rejections.map((r) => (
+        <div
+          key={r.id}
+          role="status"
+          className={cn(
+            'pointer-events-auto inline-flex max-w-[640px] items-center gap-2',
+            'rounded-full border border-[var(--cmd-palette-border)] bg-[var(--cmd-palette-bg)]',
+            'px-4 py-2.5 text-13 font-medium leading-snug text-[var(--cmd-palette-item-text)]',
+            'shadow-[shadow:var(--shadow-menu)]',
+          )}
+        >
+          <TriangleAlert
+            aria-hidden
+            className="h-4 w-4 shrink-0 text-[var(--error-fg)]"
+            strokeWidth={2}
+          />
+          <span className="min-w-0 max-w-[calc(100vw-96px)] break-words">{r.message}</span>
+          <button
+            type="button"
+            onClick={() => onDismiss(r.id)}
+            aria-label={t('newChat.chatInput.attachmentRejection.dismiss')}
+            className="-mr-1 shrink-0 rounded-full p-0.5 opacity-60 transition-opacity hover:opacity-100"
+          >
+            <X aria-hidden className="h-3.5 w-3.5" strokeWidth={2} />
+          </button>
+        </div>
+      ))}
+    </>
+  );
+}
+
+function applyAnnotationEdit(
+  file: AttachedFile,
+  result: { strokes: ImageAnnotationStroke[] },
+  onUpdate: (id: string, patch: Partial<AttachedFile>) => void,
+): void {
+  if (result.strokes.length === 0) {
+    onUpdate(file.id, { annotationStrokes: undefined });
+  } else {
+    onUpdate(file.id, { annotationStrokes: result.strokes });
+  }
+}
+
+export function ThumbnailStrip({
+  attachments,
+  onRemove,
+  onUpdate,
+}: {
+  attachments: AttachedFile[];
+  onRemove: (id: string) => void;
+  onUpdate: (id: string, patch: Partial<AttachedFile>) => void;
+}) {
+  const collection: AttachmentCollectionItem[] = attachments.flatMap((file) => {
+    const media = file.category === 'image' && Boolean(file.url || file.base64);
+    const source = media ? (file.url ?? `data:${file.mimeType};base64,${file.base64}`) : file.path;
+    return source
+      ? [
+          {
+            id: file.id,
+            name: file.name,
+            source,
+            kind: attachmentPreviewKind(file.name, file.mimeType),
+            media,
+            image: media
+              ? {
+                  annotationEdit: {
+                    initialStrokes: file.annotationStrokes,
+                    onSave: (result: { strokes: ImageAnnotationStroke[] }) =>
+                      applyAnnotationEdit(file, result, onUpdate),
+                  },
+                }
+              : undefined,
+          },
+        ]
+      : [];
+  });
+  return (
+    <AttachmentCollectionContext.Provider value={collection}>
+      <div className="scrollbar-hide flex items-center gap-2 overflow-x-auto pb-2 pl-0 pr-2 pt-2">
+      {attachments.map((file) => (
+        <ThumbnailItem key={file.id} file={file} onRemove={onRemove} onUpdate={onUpdate} />
+      ))}
+    </div>
+    </AttachmentCollectionContext.Provider>
+  );
+}
+
+function ThumbnailItem({
+  file,
+  onRemove,
+  onUpdate,
+}: {
+  file: AttachedFile;
+  onRemove: (id: string) => void;
+  onUpdate: (id: string, patch: Partial<AttachedFile>) => void;
+}) {
+  const { t } = useTranslation();
+  const [isHovered, setIsHovered] = useState(false);
+  const thumbRef = useRef<HTMLDivElement>(null);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
+
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+  const [textLightboxOpen, setTextLightboxOpen] = useState(false);
+  const [thumbNaturalSize, setThumbNaturalSize] = useState<{
+    src: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const isDownloadOnly =
+    isDangerousAttachmentName(file.name) || isDangerousAttachmentName(file.path);
+
+  useLayoutEffect(() => {
+    if (isHovered && file.category !== 'image' && thumbRef.current) {
+      const rect = thumbRef.current.getBoundingClientRect();
+      setPopoverPos({
+        top: rect.top,
+        left: rect.left + rect.width / 2,
+      });
+    } else {
+      setPopoverPos(null);
+    }
+  }, [file.category, isHovered]);
+
+  const handleOpenPreview = useCallback(async () => {
+    setIsHovered(false);
+    if (file.category === 'image') {
+      const src = file.url ?? (file.base64 ? `data:${file.mimeType};base64,${file.base64}` : null);
+      if (src) setLightboxSrc(src);
+      return;
+    }
+    if (isDownloadOnly) return;
+    if (!file.path) return;
+    if (!(await shouldOpenTextLightbox(file.path))) return;
+    setTextLightboxOpen(true);
+  }, [file, isDownloadOnly]);
+
+  const isImageThumb = file.category === 'image' && Boolean(file.url || file.base64);
+  const thumbSrc = file.url ?? `data:${file.mimeType};base64,${file.base64}`;
+  const extLabel = file.ext.replace('.', '').toUpperCase();
+  const [liveByteSize, setLiveByteSize] = useState<number | null>(null);
+  const shownSize = liveByteSize ?? file.size;
+  const hasSize =
+    Number.isFinite(shownSize) && (liveByteSize !== null ? shownSize >= 0 : shownSize > 0);
+  const metaLine = [extLabel || null, hasSize ? formatBytes(shownSize) : null]
+    .filter(Boolean)
+    .join(' · ');
+
+  return (
+    <div
+      ref={thumbRef}
+      className="group relative shrink-0"
+      style={isImageThumb ? { width: 56, height: 56 } : { height: 56, maxWidth: 220 }}
+      onPointerEnter={() => setIsHovered(true)}
+      onPointerLeave={() => setIsHovered(false)}
+    >
+      <button
+        type="button"
+        className={cn(
+          'h-full w-full border-0 bg-transparent p-0 text-left',
+          isDownloadOnly ? 'cursor-default' : 'cursor-pointer',
+        )}
+        onClick={handleOpenPreview}
+        disabled={isDownloadOnly}
+        aria-label={
+          isDownloadOnly
+            ? t('chat.userMessage.attachmentAttachedAria', { name: file.name })
+            : `Preview ${file.name}`
+        }
+      >
+        {file.category === 'image' && (file.url || file.base64) ? (
+          <span className="relative block h-full w-full">
+            <img
+              src={thumbSrc}
+              alt={file.name}
+              className="h-full w-full rounded-lg object-cover"
+              draggable={false}
+              onLoad={(event) => {
+                setThumbNaturalSize({
+                  src: thumbSrc,
+                  width: event.currentTarget.naturalWidth,
+                  height: event.currentTarget.naturalHeight,
+                });
+              }}
+            />
+            {file.annotationStrokes?.length &&
+            thumbNaturalSize?.src === thumbSrc &&
+            thumbNaturalSize.width > 0 &&
+            thumbNaturalSize.height > 0 ? (
+              <span
+                className="pointer-events-none absolute inset-0 overflow-hidden rounded-lg"
+                aria-hidden
+              >
+                <AnnotationStrokesSvg
+                  strokes={file.annotationStrokes}
+                  naturalWidth={thumbNaturalSize.width}
+                  naturalHeight={thumbNaturalSize.height}
+                  preserveAspectRatio="xMidYMid slice"
+                  className="block h-full w-full"
+                />
+              </span>
+            ) : null}
+            {file.annotationStrokes && file.annotationStrokes.length > 0 ? (
+              <span
+                className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full"
+                style={{ backgroundColor: 'var(--annotation-accent)' }}
+                aria-hidden
+              >
+                <Pen className="h-2.5 w-2.5 text-white" />
+              </span>
+            ) : null}
+          </span>
+        ) : (
+          <div
+            className="flex h-full w-full items-center gap-2 rounded-xl px-2"
+            style={{ backgroundColor: 'var(--surface-chip)' }}
+          >
+            <span
+              className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg"
+              style={{ backgroundColor: 'var(--surface-elevated)' }}
+            >
+              <AttachmentTypeThumb file={file} onByteSize={setLiveByteSize} />
+            </span>
+            <span className="flex min-w-0 flex-col gap-0.5">
+              <span className="truncate text-xs" style={{ color: 'var(--text-primary)' }}>
+                {file.name}
+              </span>
+              {metaLine ? (
+                <span className="truncate text-11" style={{ color: 'var(--text-secondary)' }}>
+                  {metaLine}
+                </span>
+              ) : null}
+            </span>
+          </div>
+        )}
+      </button>
+
+      <button
+        type="button"
+        className={cn(
+          'absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full text-10 text-white',
+          'opacity-0 transition-opacity group-hover:opacity-100',
+        )}
+        style={{ backgroundColor: 'var(--file-remove-bg)' }}
+        onClick={(e) => {
+          e.stopPropagation();
+          onRemove(file.id);
+        }}
+        aria-label={`Remove ${file.name}`}
+      >
+        &times;
+      </button>
+
+      {file.category === 'image' && (file.url || file.base64) ? (
+        <ImageHoverPreview
+          open={isHovered}
+          anchorRef={thumbRef}
+          src={thumbSrc}
+          alt={file.name}
+          annotationStrokes={file.annotationStrokes}
+        />
+      ) : null}
+      {isHovered &&
+        popoverPos &&
+        file.category !== 'image' &&
+        createPortal(
+          <div
+            className="pointer-events-none fixed z-50 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs"
+            style={{
+              top: popoverPos.top - 10,
+              left: popoverPos.left,
+              transform: 'translate(-50%, -100%)',
+              backgroundColor: 'var(--tooltip-bg)',
+              color: 'var(--tooltip-text)',
+            }}
+          >
+            {file.path}
+          </div>,
+          document.body,
+        )}
+
+      {lightboxSrc && (
+        <ImageLightbox
+          src={lightboxSrc}
+          onClose={() => setLightboxSrc(null)}
+          annotationEdit={
+            file.category === 'image' && (file.url || file.base64)
+              ? {
+                  initialStrokes: file.annotationStrokes,
+                  onSave: (result) => applyAnnotationEdit(file, result, onUpdate),
+                }
+              : undefined
+          }
+        />
+      )}
+      {textLightboxOpen && (
+        <TextLightbox
+          filePath={file.path}
+          fileName={file.name}
+          onClose={() => setTextLightboxOpen(false)}
+        />
+      )}
+    </div>
+  );
+}

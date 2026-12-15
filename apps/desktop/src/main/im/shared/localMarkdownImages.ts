@@ -1,0 +1,139 @@
+import { imText } from './imText';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+import { readImRuntimePorts } from './runtimePorts.js';
+import { sniffMediaMime } from '../../cindy-media/sniffMediaMime';
+import {
+  localTaskImagePath,
+  taskImageReferences,
+  rewriteTaskImageReferences,
+} from '../../cindy-media/taskImageMarkdown';
+
+type TaskImageReferenceLike = ReturnType<typeof taskImageReferences>[number];
+
+const DEFAULT_MAX_IMAGES = 4;
+const DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+interface LocalMarkdownImageDeps {
+  realpath(value: string): Promise<string>;
+  stat(value: string): Promise<{ isFile(): boolean; size: number }>;
+  readFile(value: string): Promise<Uint8Array>;
+  materialize(sessionId: string, text: string): Promise<string>;
+  resolveMediaUrl(url: string): { absPath: string };
+}
+
+const defaultDeps: LocalMarkdownImageDeps = {
+  realpath: (value) => fs.realpath(value),
+  stat: (value) => fs.stat(value),
+  readFile: (value) => fs.readFile(value),
+  materialize: (sessionId, text) => readImRuntimePorts().materializeTaskImageText(sessionId, text),
+  resolveMediaUrl: (url) => ({ absPath: readImRuntimePorts().resolveImageUrl(url) }),
+};
+
+function isManagedImageTarget(value: string): boolean {
+  return value.startsWith('cindy-media://') || value.startsWith('xdt-image://');
+}
+
+function pathKey(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export interface MaterializedLocalMarkdownImages {
+  absPaths: string[];
+  text: string;
+}
+
+export async function materializeLocalMarkdownImages(
+  params: {
+    text: string;
+    workingDir: string;
+    sessionId: string;
+    maxImages?: number;
+    maxImageBytes?: number;
+    existingAbsPaths?: string[];
+  },
+  deps: LocalMarkdownImageDeps = defaultDeps,
+): Promise<MaterializedLocalMarkdownImages> {
+  const sourceText = await deps.materialize(params.sessionId, params.text);
+  const matches = taskImageReferences(sourceText);
+  if (matches.length === 0) return { absPaths: [], text: params.text };
+
+  const maxImages = Math.max(0, params.maxImages ?? DEFAULT_MAX_IMAGES);
+  const maxImageBytes = params.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
+  const materializedByRealPath = new Map<string, string>();
+  for (const existingPath of params.existingAbsPaths ?? []) {
+    let existingKey = existingPath;
+    try {
+      existingKey = await deps.realpath(existingPath);
+    } catch {
+    }
+    materializedByRealPath.set(pathKey(existingKey), existingPath);
+  }
+  const replacements = new Map<string, string>();
+  const failedUrls = new Set<string>();
+  const absPaths: string[] = [];
+
+  for (let index = 0; index < matches.length; index += 1) {
+    const match = matches[index];
+    const rawTarget = match.url;
+    const managed = isManagedImageTarget(rawTarget);
+    const local = localTaskImagePath(rawTarget);
+    if (!managed && !local) continue;
+    replacements.set(rawTarget, rawTarget);
+    failedUrls.add(rawTarget);
+    if (local) continue;
+
+    try {
+      const sourceReal = await deps.realpath(deps.resolveMediaUrl(rawTarget).absPath);
+      const dedupeKey = pathKey(sourceReal);
+      const existing = materializedByRealPath.get(dedupeKey);
+      if (existing) {
+        failedUrls.delete(rawTarget);
+        continue;
+      }
+      if (materializedByRealPath.size >= maxImages) continue;
+
+      const stat = await deps.stat(sourceReal);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > maxImageBytes) continue;
+      const buffer = await deps.readFile(sourceReal);
+      if (buffer.byteLength !== stat.size || buffer.byteLength > maxImageBytes) continue;
+      const mimeType = sniffMediaMime(buffer);
+      if (!mimeType?.startsWith('image/')) continue;
+
+      materializedByRealPath.set(dedupeKey, sourceReal);
+      absPaths.push(sourceReal);
+      failedUrls.delete(rawTarget);
+    } catch {
+    }
+  }
+
+  const body = rewriteTaskImageReferences(sourceText, replacements, 'alt');
+  const notice = failedUrls.size > 0 ? imagesNotSentNotice(failedUrls.size) : '';
+  return { absPaths, text: notice ? `${body.trimEnd()}\n\n${notice}` : body };
+}
+
+function imagesNotSentNotice(count: number): string {
+  return imText('imBot.text.shared.images.notSent', { count });
+}
+
+export async function materializeLocalMarkdownImageRefs(
+  params: { text: string; sessionId: string },
+  deps: Pick<LocalMarkdownImageDeps, 'materialize'> = defaultDeps,
+): Promise<string> {
+  const sourceText = await deps.materialize(params.sessionId, params.text);
+  const failed = new Map<string, string>();
+  const titled: TaskImageReferenceLike[] = [];
+  for (const ref of taskImageReferences(sourceText)) {
+    if (localTaskImagePath(ref.url)) failed.set(ref.url, ref.url);
+    else if (ref.title && !ref.identifier && isManagedImageTarget(ref.url)) titled.push(ref);
+  }
+  let source = sourceText;
+  for (const ref of titled.reverse()) {
+    source = `${source.slice(0, ref.start)}![${ref.alt.replace(/[\\\[\]]/g, '\\$&')}](${ref.url})${source.slice(ref.end)}`;
+  }
+  if (failed.size === 0) return source;
+  const body = rewriteTaskImageReferences(source, failed, 'alt');
+  return `${body.trimEnd()}\n\n${imagesNotSentNotice(failed.size)}`;
+}

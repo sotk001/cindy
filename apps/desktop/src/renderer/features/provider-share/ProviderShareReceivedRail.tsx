@@ -1,0 +1,442 @@
+import { ProviderAccountHeader } from '@/components/settings/ProviderAccountHeader';
+import { useProviderTaskHeader, type ProviderTaskUsage } from '@/components/settings/ProviderTasksInUse';
+import { ProviderShareInsightsSection } from './ProviderShareInsightsSection';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+
+import { pluginEngineProviderIconDataUrl } from '@cindy/maker-shared/branding';
+import { readProviderShareGroupSize, type ProviderShareReceived } from '@cindy/device-link';
+
+import { PluginEngineIcon } from '@/components/icons/PluginEngineIcon';
+import { hasProviderLogo, ProviderLogoMark } from '@/components/icons/ProviderLogoMark';
+import { PluginHarnessTag } from '@/components/settings/PluginEngineProviders';
+import {
+  ReadOnlyProviderModelSection,
+  readOnlyProviderModels,
+} from '@/components/settings/ReadOnlyProviderModels';
+import { Button } from '@/components/ui/button';
+import { ErrorNotice } from '@/components/ui/error-notice';
+import { useConfirmDialog } from '@/components/ui/confirm-dialog-provider';
+import { Switch } from '@/components/ui/switch';
+import { Tip } from '@/components/ui/tooltip';
+import { useDeviceProviders } from '@/hooks/useDeviceProviders';
+import { useRemotePluginEngines } from '@/hooks/usePluginEngines';
+import { providerMonogram } from '@/lib/providerModels';
+import { retryProviderShareCatalog } from '@/lib/remoteCatalogSnapshot';
+import { toast } from '@/lib/toast';
+import { cn } from '@/lib/utils';
+import { extractIpcError, mapIpcErrorToI18nKey } from '@/utils/ipcError';
+import { pluginEngineKeyFromProviderId } from '../../../shared/pluginEngines';
+
+import { providerShareAgentDeviceId } from './providerShareFormat';
+import { useProviderShareDisplayNames } from './providerShareNames';
+import { useProviderShareReceived } from './providerShareStore';
+import { ReceivedShareNoteButton } from './ReceivedShareNoteButton';
+import { useReceivedShareNoteOwner } from './receivedShareNotes';
+import { useProviderShareSource } from './providerShareSource';
+import { ShareAvatar } from './ShareAvatar';
+import { SharedProviderGroupStatus } from './SharedProviderGroupStatus';
+
+type ReceivedStatus = 'active' | 'paused' | 'offline' | 'needs-update';
+
+function receivedStatus(share: ProviderShareReceived): ReceivedStatus {
+  if (share.status !== 'active') return 'paused';
+  if (!share.hostOnline) return 'offline';
+  return share.hostCapable ? 'active' : 'needs-update';
+}
+
+const STATUS_LABEL_KEY: Record<ReceivedStatus, string> = {
+  active: 'providerShare.received.statusActive',
+  paused: 'providerShare.received.statusPaused',
+  offline: 'providerShare.received.hostOffline',
+  'needs-update': 'providerShare.received.hostUnavailable',
+};
+
+function StatusDot({ status }: { status: ReceivedStatus }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="h-1.5 w-1.5 shrink-0 rounded-full"
+      style={{
+        backgroundColor: status === 'active' ? 'var(--remote-status-ready)' : 'var(--border-default)',
+      }}
+    />
+  );
+}
+
+export function ProviderShareReceivedRailGroup({
+  selectedShareId,
+  onSelect,
+  hiddenShareIds,
+}: {
+  selectedShareId: string | null;
+  onSelect: (shareId: string) => void;
+  hiddenShareIds?: ReadonlySet<string>;
+}) {
+  const { t } = useTranslation();
+  const source = useProviderShareSource();
+  const local = useProviderShareReceived();
+  const { received: all } = source?.received ?? local;
+  const received = hiddenShareIds?.size
+    ? all.filter((share) => share.shareId === selectedShareId || !hiddenShareIds.has(share.shareId))
+    : all;
+  const names = useProviderShareDisplayNames(all, t);
+  if (received.length === 0) return null;
+
+  return (
+    <div data-testid="provider-share-received" className="flex flex-col gap-0.5">
+      <span
+        className="truncate px-2.5 pb-1 pt-3 text-11 font-medium"
+        style={{ color: 'var(--text-tertiary)' }}
+      >
+        {t('providerShare.received.title')}
+      </span>
+      {received.map((share) => {
+        const status = receivedStatus(share);
+        const owner = names.get(share.shareId) ?? '';
+        const selected = selectedShareId === share.shareId;
+        return (
+          <Tip
+            key={share.shareId}
+            text={owner}
+            side="right"
+            contentClassName="max-w-[360px] break-words"
+          >
+            <button
+              type="button"
+              data-testid="provider-share-received-row"
+              aria-current={selected}
+              aria-label={`${share.providerLabel} · ${owner} · ${t(STATUS_LABEL_KEY[status])}`}
+              onClick={() => onSelect(share.shareId)}
+              className={cn(
+                'flex w-full items-center gap-2.5 rounded-lg py-2 pl-3 pr-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring-soft)]',
+                selected
+                  ? 'bg-[var(--settings-menu-bg-selected)]'
+                  : 'hover:bg-[var(--settings-menu-bg-hover)]',
+              )}
+            >
+              <ShareAvatar displayName={share.owner.displayName} avatarUrl={share.owner.avatarUrl} size="sm" />
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span
+                  className="truncate text-13 font-medium"
+                  style={{
+                    color: status === 'active' ? 'var(--settings-section-title)' : 'var(--text-tertiary)',
+                  }}
+                >
+                  {share.providerLabel}
+                </span>
+                <span className="truncate text-11" style={{ color: 'var(--text-tertiary)' }}>
+                  {owner}
+                </span>
+              </span>
+              <StatusDot status={status} />
+            </button>
+          </Tip>
+        );
+      })}
+    </div>
+  );
+}
+
+function useCredentialConsent(shareId: string) {
+  const { t } = useTranslation();
+  const [skip, setSkip] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+  const revision = useRef(0);
+  const source = useRef(useProviderShareSource());
+  const savingRef = useRef(false);
+  const command: Window['electronAPI']['providerShare']['command'] = (value) =>
+    (source.current?.command ?? window.electronAPI.providerShare.command)(value);
+  useEffect(() => {
+    savingRef.current = false;
+    setSkip(null);
+    setSaving(false);
+    const refresh = () => {
+      const currentRevision = ++revision.current;
+      void command({ action: 'get-credential-consent', shareId })
+        .then((view) => {
+          if (revision.current === currentRevision) setSkip(view.skip === true);
+        })
+        .catch(() => {
+          if (revision.current === currentRevision) setSkip((previous) => previous ?? false);
+        });
+    };
+    refresh();
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden' || savingRef.current) return;
+      refresh();
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      revision.current += 1;
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [shareId]);
+  const update = (next: boolean) => {
+    const currentRevision = ++revision.current;
+    savingRef.current = true;
+    setSaving(true);
+    void command({ action: 'set-credential-consent', shareId, skip: next })
+      .then((view) => {
+        if (revision.current === currentRevision) setSkip(view.skip === true);
+      })
+      .catch(() => {
+        if (revision.current !== currentRevision) return;
+        toast.error(t('providerShare.received.credentialConsent.writeFailed'));
+      })
+      .finally(() => {
+        if (revision.current === currentRevision) {
+          savingRef.current = false;
+          setSaving(false);
+        }
+      });
+  };
+  return { skip, saving, update };
+}
+
+export function ProviderShareReceivedCatalogRetry({ shareId }: { shareId: string }) {
+  const { t } = useTranslation();
+  const [retrying, setRetrying] = useState(false);
+  const retry = async () => {
+    setRetrying(true);
+    try {
+      await retryProviderShareCatalog(providerShareAgentDeviceId(shareId));
+    } catch {
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  return (
+    <ErrorNotice
+      className="m-5"
+      message={t('newChat.modelSelector.remoteLoadFailed')}
+      actions={(
+        <Button variant="secondary" size="sm" disabled={retrying} onClick={() => void retry()}>
+          {t(retrying ? 'providerShare.received.modelsLoading' : 'providerShare.received.retryModels')}
+        </Button>
+      )}
+    />
+  );
+}
+
+export function ProviderShareReceivedDetail({ share, taskUsage }: { share: ProviderShareReceived; taskUsage?: ProviderTaskUsage }) {
+  const { t } = useTranslation();
+  const { confirm } = useConfirmDialog();
+  const [leaving, setLeaving] = useState(false);
+  const credentialConsent = useCredentialConsent(share.shareId);
+  const source = useProviderShareSource();
+  const status = receivedStatus(share);
+  const isPluginEngine = pluginEngineKeyFromProviderId(share.providerId) !== null;
+  const catalogDeviceId = providerShareAgentDeviceId(share.shareId);
+  const catalog = useDeviceProviders(!isPluginEngine && status === 'active' ? catalogDeviceId : undefined);
+  const pluginCatalogue = useRemotePluginEngines(
+    isPluginEngine && status === 'active' ? catalogDeviceId : undefined,
+    'once',
+  );
+  const provider = isPluginEngine
+    ? null
+    : catalog.providers.find((entry) => entry.id === share.providerId) ?? catalog.providers[0] ?? null;
+  const pluginEngine = isPluginEngine
+    ? pluginCatalogue.engines?.find((entry) => entry.providerId === share.providerId) ?? pluginCatalogue.engines?.[0] ?? null
+    : null;
+
+  const models = useMemo(() => {
+    if (isPluginEngine) {
+      if (!pluginEngine) return [];
+      if (pluginEngine.models.length === 0) {
+        return pluginEngine.defaultModelAllowed === false
+          ? []
+          : [{ id: 'default', name: t('newChat.pluginEngines.defaultModel') }];
+      }
+      return pluginEngine.models.map((model) => ({ id: model.id, name: model.displayName || model.id }));
+    }
+    return readOnlyProviderModels(provider, catalog.modelVisibilityOverrides);
+  }, [isPluginEngine, pluginEngine, provider, catalog.modelVisibilityOverrides, t]);
+
+  const leave = async () => {
+    const ok = await confirm({
+      title: t('providerShare.received.leaveConfirm.title', {
+        name: share.owner.displayName,
+        provider: share.providerLabel,
+      }),
+      description: t('providerShare.received.leaveConfirm.description'),
+      confirmText: t('providerShare.received.leaveConfirm.confirm'),
+      confirmVariant: 'destructive',
+    });
+    if (!ok) return;
+    setLeaving(true);
+    try {
+      await (source?.command ?? window.electronAPI.providerShare.command)({
+        action: 'leave',
+        memberId: share.memberId,
+      });
+      toast.success(
+        t('providerShare.received.left', {
+          name: share.owner.displayName,
+          provider: share.providerLabel,
+        }),
+      );
+    } catch (error) {
+      toast.error(t(mapIpcErrorToI18nKey(error)));
+    } finally {
+      setLeaving(false);
+    }
+  };
+
+  const localReceived = useProviderShareReceived();
+  const { received: allReceived } = source?.received ?? localReceived;
+  const noteOwner = useReceivedShareNoteOwner();
+  const groupSize = readProviderShareGroupSize(provider);
+  const ownerName =
+    useProviderShareDisplayNames(allReceived, t).get(share.shareId) ??
+    t('providerShare.received.fromOwner', { name: share.owner.displayName });
+  const owner =
+    groupSize !== null
+      ? `${ownerName} · ${t('settings.providers.remote.groupBadge', { count: groupSize })}`
+      : ownerName;
+  let body: string | null = null;
+  if (status === 'paused') body = t('providerShare.received.pausedNote');
+  else if (status === 'offline') body = t('providerShare.received.offlineNote');
+  else if (status === 'needs-update') body = t('providerShare.received.needsUpdateNote');
+  else if (isPluginEngine) {
+    if (pluginCatalogue.engines === null) body = t('providerShare.received.modelsLoading');
+    else if (!pluginEngine) body = t('providerShare.received.modelsRefused');
+    else if (models.length === 0) body = t('providerShare.received.modelsEmpty');
+  } else if (catalog.error) {
+    const code = extractIpcError(new Error(catalog.error))?.code ?? null;
+    body = code === 'REMOTE_AGENT_SHARE_UNAVAILABLE'
+      ? t('providerShare.received.modelsRefused')
+      : t('providerShare.received.modelsFailedWithCode', { code: code ?? 'UNKNOWN' });
+  }
+  else if (catalog.loading) body = t('providerShare.received.modelsLoading');
+  else if (models.length === 0) body = t('providerShare.received.modelsEmpty');
+
+  const taskHeader = useProviderTaskHeader(taskUsage, { providerName: share.providerLabel });
+  return (
+    <div ref={taskHeader.rootRef} data-testid="provider-share-received-detail" className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <ProviderAccountHeader
+        title={share.providerLabel} subtitle={owner}
+        icon={<>{isPluginEngine ? (
+                <PluginEngineIcon
+                  size={18}
+                  iconDataUrl={
+                    pluginEngine?.iconDataUrl
+                    ?? pluginEngineProviderIconDataUrl({ providerId: share.providerId, name: share.providerLabel })
+                  }
+                />
+              ) : provider && hasProviderLogo(provider.id, provider.routing) ? (
+                <ProviderLogoMark providerId={provider.id} routing={provider.routing} size={18} />
+              ) : (
+                <span className="text-15 font-medium leading-none">
+                  {providerMonogram(share.providerLabel)}
+                </span>
+              )}</>}
+        badges={isPluginEngine ? <PluginHarnessTag engine={{
+          ghostId: pluginEngine?.ghostId, providerId: share.providerId, name: share.providerLabel, iconDataUrl: pluginEngine?.iconDataUrl,
+        }}/> : undefined}
+        usageStatus={taskHeader.usageStatus}
+        actions={<>{!source?.readOnly && noteOwner.dataOwnerId && (
+              <ReceivedShareNoteButton
+                key={JSON.stringify([noteOwner.dataOwnerId, noteOwner.generation, share.shareId])}
+                owner={noteOwner}
+                shareId={share.shareId}
+              />
+            )}
+            <span role="status" className="inline-flex items-center gap-1.5 text-12 text-[var(--text-secondary)]">
+              <StatusDot status={status} />
+              {t(
+                status === 'active' && groupSize !== null
+                  ? 'providerShare.received.groupStatus.shareActive'
+                  : STATUS_LABEL_KEY[status],
+              )}
+            </span>
+            {(source?.allows?.('leave') ?? !source?.readOnly) && <Button
+              variant="secondary"
+              size="md"
+              loading={leaving}
+              aria-label={t('providerShare.received.leaveAria', {
+                name: share.owner.displayName,
+                provider: share.providerLabel,
+              })}
+              onClick={() => void leave()}
+            >
+              {t('providerShare.received.leave')}
+            </Button>}</>}
+        overflowMenu={taskHeader.overflowOnly}
+        overflowOnlyWhenCollapsed
+      />
+      {taskHeader.dialog}
+
+      <div
+        className="flex shrink-0 items-start gap-3 border-t px-5 py-3"
+        style={{ borderColor: 'var(--settings-theme-card-border)' }}
+      >
+        <ShareAvatar displayName={share.owner.displayName} avatarUrl={share.owner.avatarUrl} size="sm" />
+        <p className="min-w-0 flex-1 text-13 leading-[1.5]" style={{ color: 'var(--settings-section-desc)' }}>
+          {t('providerShare.received.detailNote', { name: share.owner.displayName })}
+        </p>
+      </div>
+
+      <div
+        data-testid="provider-share-credential-consent"
+        className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-t px-5 py-3"
+        style={{ borderColor: 'var(--settings-theme-card-border)' }}
+      >
+        <div className="flex min-w-[min(100%,240px)] flex-1 flex-col gap-1">
+          <span className="text-13 font-medium text-[var(--text-primary)]">
+            {t('providerShare.received.credentialConsent.label', { name: share.owner.displayName })}
+          </span>
+          <span className="text-12 leading-[1.4] text-[var(--text-tertiary)]">
+            {t('providerShare.received.credentialConsent.description')}
+          </span>
+        </div>
+        <div className="ml-auto flex shrink-0 items-center">
+          <Switch
+            checked={credentialConsent.skip === true}
+            disabled={!(source?.allows?.('set-credential-consent') ?? !source?.readOnly) || credentialConsent.skip === null || credentialConsent.saving}
+            aria-label={t('providerShare.received.credentialConsent.ariaLabel', {
+              name: share.owner.displayName,
+              provider: share.providerLabel,
+            })}
+            onCheckedChange={(next) => credentialConsent.update(next)}
+          />
+        </div>
+      </div>
+
+      {status === 'active' && groupSize !== null && (
+        <SharedProviderGroupStatus key={catalogDeviceId} deviceId={catalogDeviceId} providerId={share.providerId} initialSize={groupSize} />
+      )}
+
+      <ProviderShareInsightsSection key={share.shareId} share={share} />
+
+      <div className="flex min-h-40 flex-1 flex-col">
+        <ReadOnlyProviderModelSection
+          title={t('providerShare.received.modelsTitle')}
+          models={models}
+          note={body}
+          onRefresh={status === 'active'
+            ? (isPluginEngine
+                ? () => pluginCatalogue.refresh()
+                : () => void retryProviderShareCatalog(catalogDeviceId).catch(() => undefined))
+            : undefined}
+          refreshing={isPluginEngine ? pluginCatalogue.engines === null && status === 'active' : catalog.loading}
+          action={
+            status === 'active' && !isPluginEngine && catalog.error ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void retryProviderShareCatalog(catalogDeviceId).catch(() => undefined)}
+              >
+                {t('providerShare.received.retryModels')}
+              </Button>
+            ) : null
+          }
+          testId="provider-share-received-models"
+        />
+      </div>
+    </div>
+  );
+}

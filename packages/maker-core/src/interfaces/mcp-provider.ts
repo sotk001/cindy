@@ -1,0 +1,38 @@
+import type { AgentKind } from '../types/common.js';
+
+export type McpCallerKind = 'root' | 'descendant' | 'unknown';
+
+export interface McpProviderContext {
+  agentKind: AgentKind;
+  workingDir: string;
+  memoryScopeKey?: string;
+  vendorOptions?: Record<string, unknown>;
+  sessionId?: string;
+  sessionInstanceId?: string;
+  mcpCallerKind?: McpCallerKind;
+  mcpCallerAttested?: boolean;
+  getSessionContext?: () => McpProviderContext | undefined;
+}
+
+export interface CodexHttpMcpServerConfig {
+  type: 'http';
+  url: string;
+  bearerTokenEnvVar?: string;
+  envHttpHeaders?: Record<string, string>;
+}
+
+export interface McpProvider {
+  name: string;
+  displayName?: string;
+  capability?: {
+    title: string;
+    description: string;
+    source: 'builtin' | 'plugin' | 'custom' | 'harness';
+    discovery?: { tool: string; args?: Record<string, unknown> };
+  };
+  isEnabled?(context: McpProviderContext): boolean;
+  getConfigFingerprint?(context: McpProviderContext): string;
+  toClaudeSdkConfig?(context: McpProviderContext): unknown | null;
+  toCodexMcpConfig?(context: McpProviderContext): CodexHttpMcpServerConfig | null;
+  getExtraEnv?(context: McpProviderContext): Promise<Record<string, string> | null> | Record<string, string> | null;
+}

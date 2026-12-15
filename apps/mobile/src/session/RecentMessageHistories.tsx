@@ -1,0 +1,282 @@
+import type { ViewInstance } from 'react-native';
+import { createContext, memo, useCallback, useContext, useId, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { AppState, Platform, StyleSheet, View } from 'react-native';
+import { useGlobalSearchParams, useSegments } from 'expo-router';
+import { NavigationContext, NavigationRouteContext, useIsFocused } from 'expo-router/react-navigation';
+import { PaneViewportProvider, usePaneViewport } from '@/platform/AdaptiveWindowContext';
+import { useTheme } from '@/theme';
+import { useWallpaper } from '@/theme/wallpaper';
+import { mobileDebugLog } from '@/debug/mobileDebugLog';
+import { getRecentTasks, recentTaskKey, subscribeRecentTasks } from './recentTasks';
+import { HomePresentationFocus } from './HomePresentationFocus';
+import { NativeHistoryHost, NativeHistorySlot, needsResidentHistoryUpgrade } from './NativeResidentHistory';
+import { useResidentHomeListContextBridge } from './ResidentHomeList';
+import { RemoteSessionStoreSubscriptionGate } from './remoteSessionStore';
+
+import { MessageHistoryActive, MessageHistoryPositioning } from './messageHistoryActivity';
+export { useMessageHistoryActive, useMessageHistoryPositioning } from './messageHistoryActivity';
+type Frame = { left: number; top: number; width: number; height: number };
+type Entry = { key: string; owner: string; children: ReactNode; frame: Frame;
+  focused: boolean; ready: boolean; topInset: number; bottomInset: number; interactive: boolean;
+  navigation: React.ContextType<typeof NavigationContext>;
+  route: React.ContextType<typeof NavigationRouteContext> };
+const Context = createContext<{
+  host: React.RefObject<ViewInstance | null>;
+  namespace: string;
+  foreground: boolean;
+  publish(entry: Entry): void;
+  release(owner: string): void;
+  setOverlay(owner: string, children: ReactNode): void;
+} | null>(null);
+
+function sameHistoryEntry(previous: Entry | undefined, next: Entry): boolean {
+  if (!previous) return false;
+  if (previous === next) return true;
+  return previous.owner === next.owner
+    && previous.children === next.children
+    && previous.frame === next.frame
+    && previous.focused === next.focused
+    && previous.ready === next.ready
+    && previous.topInset === next.topInset
+    && previous.bottomInset === next.bottomInset
+    && previous.interactive === next.interactive
+    && previous.navigation === next.navigation
+    && previous.route === next.route;
+}
+
+export const ANDROID_MAX_RESIDENT_HISTORIES = 2;
+export const IOS_MAX_RESIDENT_HISTORIES = 3;
+
+const ResidentHistoryItem = memo(function ResidentHistoryItem({
+  entryKey,
+  entry,
+  active,
+  covered,
+  foreground,
+  namespace,
+  showWallpaper,
+  surfaceColor,
+}: {
+  entryKey: string;
+  entry: Entry;
+  active: boolean;
+  covered: boolean;
+  foreground: boolean;
+  namespace: string;
+  showWallpaper: boolean;
+  surfaceColor: string;
+}) {
+  const content = <NavigationContext.Provider value={entry.navigation}>
+    <NavigationRouteContext.Provider value={entry.route}>
+      <HomePresentationFocus active={active}>
+        <RemoteSessionStoreSubscriptionGate enabled={active && foreground}>
+          <MessageHistoryPositioning.Provider value={active && entry.ready && foreground}>
+            <MessageHistoryActive.Provider value={active && entry.ready}>{entry.children}</MessageHistoryActive.Provider>
+          </MessageHistoryPositioning.Provider>
+        </RemoteSessionStoreSubscriptionGate>
+      </HomePresentationFocus>
+    </NavigationRouteContext.Provider>
+  </NavigationContext.Provider>;
+  if (NativeHistoryHost) return <NativeHistoryHost surfaceId={namespace + entryKey}
+    pointerEvents="none" style={{ position: 'absolute', width: entry.frame.width, height: entry.frame.height }}>
+    {content}
+  </NativeHistoryHost>;
+  const top = Math.min(entry.frame.height, Math.max(0, entry.topInset));
+  const bottom = Math.min(entry.frame.height - top, Math.max(0, entry.bottomInset));
+  return <View collapsable={false} pointerEvents={active && entry.interactive ? 'auto' : 'none'}
+    accessibilityElementsHidden={!active} importantForAccessibility={active ? 'auto' : 'no-hide-descendants'}
+    style={[styles.clip, { left: entry.frame.left, top: entry.frame.top + top,
+      width: entry.frame.width, height: entry.frame.height - top - bottom,
+      backgroundColor: showWallpaper && active ? 'transparent' : surfaceColor, opacity: active || covered ? 1 : 0 }]}>
+    <View collapsable={false} style={{ position: 'absolute', top: -top, width: entry.frame.width, height: entry.frame.height }}>
+      {content}
+    </View>
+  </View>;
+});
+
+export function RecentMessageHistoriesProvider({ children }: { children: ReactNode }) {
+  const { colors } = useTheme();
+  const { selected, appearance } = useWallpaper();
+  const showWallpaper = selected !== 'none' && appearance?.visibility !== 0;
+  const host = useRef<ViewInstance>(null);
+  const namespace = useId();
+  const [foreground, setForeground] = useState(AppState.currentState === 'active');
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', state => setForeground(state === 'active'));
+    return () => subscription.remove();
+  }, []);
+  const [overlays, setOverlays] = useState<Map<string, ReactNode>>(() => new Map());
+  const setOverlay = useCallback((owner: string, content: ReactNode) => {
+    setOverlays(previous => {
+      const next = new Map(previous);
+      if (content === null) next.delete(owner); else next.set(owner, content);
+      return next;
+    });
+  }, []);
+  const tasks = useSyncExternalStore(subscribeRecentTasks, getRecentTasks, getRecentTasks);
+  const [entries, setEntries] = useState<Map<string, Entry>>(() => new Map());
+  const segments = useSegments() as string[];
+  const sheetParams = useGlobalSearchParams<{ sideChat?: string; sideChatParentId?: string; deviceId?: string }>();
+  const coveredTaskKey = sheetParams.sideChat === '1' && sheetParams.sideChatParentId
+    ? recentTaskKey({ deviceId: sheetParams.deviceId, sessionId: sheetParams.sideChatParentId }) : null;
+  const onTaskRoute = segments[0] === 'sessions' && segments[1] === '[sessionId]';
+  const hasNativeHistoryHost = Boolean(NativeHistoryHost);
+  const allowed = useMemo(() => {
+    const allKeys = tasks.map(task => recentTaskKey(task.params));
+    const maxResident = hasNativeHistoryHost || Platform.OS !== 'android'
+      ? IOS_MAX_RESIDENT_HISTORIES
+      : ANDROID_MAX_RESIDENT_HISTORIES;
+    const retained = new Set(allKeys.slice(-maxResident));
+    if (coveredTaskKey && allKeys.includes(coveredTaskKey)) retained.add(coveredTaskKey);
+    return retained;
+  }, [tasks, hasNativeHistoryHost, coveredTaskKey]);
+  const publish = useCallback((entry: Entry) => {
+    setEntries(previous => {
+      const cached = previous.get(entry.key);
+      if (sameHistoryEntry(cached, entry)) return previous;
+      if (!cached && !entry.ready) return previous;
+      if (cached?.focused && !entry.focused && cached.owner !== entry.owner) return previous;
+      const next = new Map(previous);
+      if (entry.focused) for (const [key, other] of next) {
+        if (key !== entry.key && other.focused) next.set(key, { ...other, focused: false });
+      }
+      next.set(entry.key, cached && !entry.ready
+        ? { ...cached, owner: entry.owner, focused: entry.focused, navigation: entry.navigation, route: entry.route, ready: false, interactive: false }
+        : entry);
+      return next;
+    });
+  }, []);
+  const release = useCallback((owner: string) => {
+    setEntries(previous => {
+      const next = new Map(previous);
+      let changed = false;
+      for (const [key, entry] of next) if (entry.owner === owner && entry.focused) {
+        next.set(key, { ...entry, focused: false }); changed = true;
+      }
+      return changed ? next : previous;
+    });
+  }, []);
+  useLayoutEffect(() => {
+    setEntries(previous => {
+      const next = new Map([...previous].filter(([key]) => allowed.has(key)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [allowed]);
+  const context = useMemo(() => ({ host, namespace, foreground, publish, release, setOverlay }), [namespace, foreground, publish, release, setOverlay]);
+  return <Context.Provider value={context}>
+    <View ref={host} collapsable={false} style={styles.container}>
+      {children}
+      {[...entries].filter(([key]) => allowed.has(key)).map(([key, entry]) => (
+        <ResidentHistoryItem
+          key={key}
+          entryKey={key}
+          entry={entry}
+          active={onTaskRoute && entry.focused}
+          covered={key === coveredTaskKey}
+          foreground={foreground}
+          namespace={namespace}
+          showWallpaper={showWallpaper}
+          surfaceColor={colors.surface}
+        />
+      ))}
+      {onTaskRoute ? [...overlays].map(([owner, content]) => <View key={owner}
+        pointerEvents="box-none" style={styles.overlay}>{content}</View>) : null}
+    </View>
+  </Context.Provider>;
+}
+
+export function RecentMessageHistories({ activeKey, children, topInset = 0, bottomInset = 0, interactive = true, ready = true }: {
+  activeKey: string; children: ReactNode; topInset?: number; bottomInset?: number; interactive?: boolean; ready?: boolean;
+}) {
+  const context = useContext(Context);
+  if (!context) throw new Error('RecentMessageHistoriesProvider is missing');
+  const { host, publish, release } = context;
+  const owner = useId();
+  const focused = useIsFocused();
+  const navigation = useContext(NavigationContext);
+  const route = useContext(NavigationRouteContext);
+  const viewport = usePaneViewport();
+  const anchor = useRef<ViewInstance>(null);
+  const [frame, setFrame] = useState<Frame | null>(null);
+  const revision = useRef(0);
+  const measure = useCallback(() => {
+    const version = ++revision.current;
+    anchor.current?.measureInWindow((x, y, width, height) => {
+      host.current?.measureInWindow((hostX, hostY) => {
+        if (version !== revision.current || width <= 0 || height <= 0) return;
+        const next = { left: x - hostX, top: y - hostY, width, height };
+        setFrame(previous => previous && Object.keys(next).every(k => previous[k as keyof Frame] === next[k as keyof Frame]) ? previous : next);
+      });
+    });
+  }, [host]);
+  useLayoutEffect(() => { measure(); return () => { ++revision.current; }; }, [measure, focused, viewport.width, viewport.height]);
+  useLayoutEffect(() => {
+    const task = getRecentTasks().find(task => recentTaskKey(task.params) === activeKey);
+    mobileDebugLog('debug', 'recovery', 'message history surface', {
+      hostRef: task?.params.deviceId.slice(0, 8), sessionRef: task?.params.sessionId.slice(0, 8),
+      owner, focused, ready, interactive,
+      nativeSlot: !!NativeHistorySlot, inlineFallback: needsResidentHistoryUpgrade,
+      measured: frame !== null, width: frame?.width, height: frame?.height,
+      left: frame?.left, top: frame?.top, topInset, bottomInset,
+    });
+  }, [activeKey, owner, focused, ready, interactive, frame, topInset, bottomInset]);
+  useLayoutEffect(() => () => release(owner), [release, owner]);
+  const viewportValue = useMemo(
+    () => ({ width: viewport.width, height: viewport.height }),
+    [viewport.width, viewport.height],
+  );
+  const wrappedChildren = useMemo(
+    () => <PaneViewportProvider value={viewportValue}>{children}</PaneViewportProvider>,
+    [viewportValue, children],
+  );
+  useLayoutEffect(() => {
+    if (!frame || needsResidentHistoryUpgrade) return;
+    publish({ key: activeKey, owner, frame, focused, ready, topInset, bottomInset, interactive, navigation, route,
+      children: wrappedChildren });
+  }, [publish, activeKey, owner, frame, focused, ready, topInset, bottomInset, interactive, navigation, route, wrappedChildren]);
+  if (needsResidentHistoryUpgrade) return <View style={styles.container}>
+    <MessageHistoryPositioning.Provider value={focused && context.foreground}>
+      <MessageHistoryActive.Provider value={focused}>{children}</MessageHistoryActive.Provider>
+    </MessageHistoryPositioning.Provider>
+  </View>;
+  return <View ref={anchor} collapsable={false} pointerEvents={NativeHistorySlot ? 'auto' : 'none'} onLayout={measure} style={styles.container}>
+    {NativeHistorySlot ? <NativeHistorySlot surfaceId={context.namespace + activeKey} selected
+      pointerEvents={interactive && ready ? 'auto' : 'none'} style={StyleSheet.absoluteFill} /> : null}
+  </View>;
+}
+const styles = StyleSheet.create({
+  container: { flex: 1 },
+  clip: { position: 'absolute', overflow: 'hidden', zIndex: 1 },
+  overlay: { ...StyleSheet.absoluteFill, zIndex: 40 },
+});
+
+export function MessageHistoryOverlay({ children, enabled = true }: { children: ReactNode; enabled?: boolean }) {
+  const context = useContext(Context);
+  const residentChildren = useResidentHomeListContextBridge(children);
+  if (!context) throw new Error('RecentMessageHistoriesProvider is missing');
+  const { setOverlay } = context;
+  const owner = useId();
+  const focused = useIsFocused();
+  const navigation = useContext(NavigationContext);
+  const route = useContext(NavigationRouteContext);
+  const sheetParams = useGlobalSearchParams<{ sideChat?: string; sideChatParentId?: string; deviceId?: string }>();
+  const covered = sheetParams.sideChat === '1' && !!sheetParams.sideChatParentId
+    && recentTaskKey(route?.params ?? {}) === recentTaskKey({
+      deviceId: sheetParams.deviceId, sessionId: sheetParams.sideChatParentId,
+    });
+  useLayoutEffect(() => {
+    if (NativeHistorySlot || needsResidentHistoryUpgrade) return;
+    setOverlay(owner, enabled && (focused || covered) ? <NavigationContext.Provider value={navigation}>
+      <NavigationRouteContext.Provider value={route}>
+        <HomePresentationFocus active={focused}>
+          <View style={StyleSheet.absoluteFill} pointerEvents={focused ? 'box-none' : 'none'}
+            accessibilityElementsHidden={!focused} importantForAccessibility={focused ? 'auto' : 'no-hide-descendants'}>
+            {residentChildren}
+          </View>
+        </HomePresentationFocus>
+      </NavigationRouteContext.Provider>
+    </NavigationContext.Provider> : null);
+  }, [setOverlay, owner, enabled, focused, covered, navigation, route, residentChildren]);
+  useLayoutEffect(() => () => setOverlay(owner, null), [setOverlay, owner]);
+  return !enabled || NativeHistorySlot || needsResidentHistoryUpgrade ? children : null;
+}

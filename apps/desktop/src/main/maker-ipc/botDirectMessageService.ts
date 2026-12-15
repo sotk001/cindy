@@ -1,0 +1,218 @@
+import { isCompanionShadowed } from '../companion-cloud/homes.js';
+import { withBotProfileLocks } from './botProfileLock.js';
+import { authorizeGroupTool, GroupToolAuthorizationError } from './botGroupToolAuthorization.js';
+import { t } from '../i18n.desktop.js';
+
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+
+import { getDbClient } from '../localDb/client/current.js';
+import { createMessage } from '../localDb/ipc/messages.js';
+import { readSessionSenderMessageAnchor } from './senderMessageAnchor.js';
+import type { DataOwnerBroadcastScope } from '../device-link/broadcast-tap.js';
+import {
+  botProfiles,
+  botSessionLinks,
+  messages,
+  sessions,
+} from '../localDb/schema.js';
+import type { BotDirectMessageThreadResult } from '../../shared/botDirectMessage.js';
+import { readBotDirectMessageThread } from './botDirectMessageThreadRead.js';
+
+const MAX_MESSAGE_CHARS = 16_000;
+
+export interface TeammateDirectory {
+  list(): Promise<{
+    agents: Array<{ id: string; name: string; deviceId: string; deviceName: string; sessionId?: string }>;
+    unavailableDevices: Array<{ deviceId: string; deviceName: string; errorCode: string }>;
+  }>;
+}
+
+export interface BotDirectMessageServiceDeps {
+  directory?: TeammateDirectory;
+  ensureCanonicalSession?: (
+    botId: string,
+    beforeRecovery?: () => Promise<void>,
+  ) => Promise<{ ok: true; sessionId: string } | { ok: false; errorCode: string; message: string }>;
+  captureOwnerScope?: () => DataOwnerBroadcastScope;
+  isOwnerScopeCurrent?: (scope: DataOwnerBroadcastScope) => boolean;
+  now?: () => number;
+}
+
+async function activeRoster(): Promise<Array<{ id: string; name: string; sessionId?: string }>> {
+  const db = getDbClient().drizzle;
+  const [roster, mains] = await Promise.all([
+    db.select({ id: botProfiles.id, name: botProfiles.displayName })
+      .from(botProfiles)
+      .where(eq(botProfiles.status, 'active'))
+      .orderBy(desc(botProfiles.updatedAt)),
+    db.select({ botId: botSessionLinks.botId, sessionId: botSessionLinks.sessionId })
+      .from(botSessionLinks)
+      .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
+      .where(and(eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt),
+        eq(sessions.source, 'bot'), eq(sessions.status, 'active'))),
+  ]);
+  const mainOf = new Map(mains.map(row => [row.botId, row.sessionId]));
+  return roster.filter(row => !isCompanionShadowed(row.id)).map(row => {
+    const sessionId = mainOf.get(row.id);
+    return sessionId ? { ...row, sessionId } : row;
+  });
+}
+
+async function loadCaller(sessionId: string) {
+  const db = getDbClient().drizzle;
+  const [caller] = await db
+    .select({
+      botId: botSessionLinks.botId,
+      role: botSessionLinks.role,
+      linkArchivedAt: botSessionLinks.archivedAt,
+      sessionSource: sessions.source,
+      sessionStatus: sessions.status,
+      botStatus: botProfiles.status,
+      botName: botProfiles.displayName,
+    })
+    .from(botSessionLinks)
+    .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
+    .innerJoin(botProfiles, eq(botProfiles.id, botSessionLinks.botId))
+    .where(eq(botSessionLinks.sessionId, sessionId))
+    .limit(1);
+  return caller;
+}
+
+async function loadTargetCanonicalSession(botId: string) {
+  const db = getDbClient().drizzle;
+  const [target] = await db
+    .select({ sessionId: botSessionLinks.sessionId })
+    .from(botSessionLinks)
+    .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
+    .where(
+      and(
+        eq(botSessionLinks.botId, botId),
+        eq(botSessionLinks.role, 'canonical'),
+        isNull(botSessionLinks.archivedAt),
+        eq(sessions.source, 'bot'),
+        eq(sessions.status, 'active'),
+      ),
+    )
+    .limit(1);
+  return target;
+}
+
+export function createBotDirectMessageService(deps: BotDirectMessageServiceDeps) {
+  const now = deps.now ?? Date.now;
+
+  const getThread = async (threadId: string, viewerBotId: string): Promise<BotDirectMessageThreadResult> =>
+    readBotDirectMessageThread(getDbClient().drizzle, threadId, viewerBotId, now());
+
+  let rosterFlight: { scope: DataOwnerBroadcastScope | undefined; promise: ReturnType<TeammateDirectory['list']> } | undefined;
+  const listAgents = async (callerSessionId: string) => {
+    const scope = deps.captureOwnerScope?.();
+    const caller = await loadCaller(callerSessionId);
+    if (caller) {
+      if (caller.linkArchivedAt !== null || caller.sessionStatus !== 'active' || caller.botStatus !== 'active')
+        return { ok: false as const, errorCode: 'NOT_A_BOT_SESSION', message: 'The calling buddy is inactive' };
+    } else {
+      const [task] = await getDbClient().drizzle.select({ status: sessions.status }).from(sessions)
+        .where(eq(sessions.id, callerSessionId)).limit(1);
+      if (task?.status !== 'active')
+        return { ok: false as const, errorCode: 'NOT_FOUND', message: 'An active Cindy task is required' };
+    }
+    if (scope !== undefined && deps.isOwnerScopeCurrent && !deps.isOwnerScopeCurrent(scope))
+      return { ok: false as const, errorCode: 'OWNER_CHANGED', message: 'Account changed' };
+    const local = (await activeRoster()).filter(row => row.id !== caller?.botId)
+      .map(({ sessionId, ...row }) => ({ ...row, local: true, ...(sessionId ? { session_id: sessionId } : {}) }));
+    let remote: Awaited<ReturnType<TeammateDirectory['list']>> = { agents: [], unavailableDevices: [] };
+    let discoveryError: string | undefined;
+    try {
+      if (scope !== undefined && deps.isOwnerScopeCurrent && !deps.isOwnerScopeCurrent(scope))
+        return { ok: false as const, errorCode: 'OWNER_CHANGED', message: 'Account changed' };
+      if (deps.directory) {
+        if (!rosterFlight || (rosterFlight.scope !== undefined && deps.isOwnerScopeCurrent
+          && !deps.isOwnerScopeCurrent(rosterFlight.scope))) {
+          const flight = { scope, promise: deps.directory.list() };
+          rosterFlight = flight;
+          void flight.promise.finally(() => {
+            if (rosterFlight === flight) rosterFlight = undefined;
+          }).catch(() => undefined);
+        }
+        remote = await rosterFlight.promise;
+      }
+    }
+    catch { discoveryError = 'REMOTE_DIRECTORY_UNAVAILABLE'; }
+    if (scope !== undefined && deps.isOwnerScopeCurrent && !deps.isOwnerScopeCurrent(scope)) {
+      return { ok: false as const, errorCode: 'OWNER_CHANGED', message: 'Account changed' };
+    }
+    return { ok: true as const, agents: [...local, ...remote.agents.map(({ sessionId, ...row }) => ({ ...row, local: false,
+      ...(sessionId ? { session_id: `${row.deviceId}::${sessionId}` } : {}) }))],
+    unavailableDevices: remote.unavailableDevices, ...(discoveryError ? { discoveryError } : {}) };
+  };
+  const sendToUser = async (input: { callerSessionId: string; message: string; idempotencyKey: string }) => {
+    try {
+      const scope = deps.captureOwnerScope?.();
+      const caller = await loadCaller(input.callerSessionId);
+      if (!caller || caller.role !== 'group' || caller.linkArchivedAt !== null
+        || caller.sessionSource !== 'bot' || caller.sessionStatus !== 'active' || caller.botStatus !== 'active')
+        return { ok: false as const, errorCode: 'GROUP_AUTHORIZATION_REQUIRED', message: t('groupTools.authorizationRequired') };
+      const authority = await authorizeGroupTool(input.callerSessionId, caller.botId, 'owner-action');
+      if (!authority.sourceGroup) throw new GroupToolAuthorizationError();
+      const message = input.message.trim();
+      if (!message || message.length > MAX_MESSAGE_CHARS || !/^[\w-]{8,100}$/.test(input.idempotencyKey))
+        return { ok: false as const, errorCode: 'INVALID_ARGS', message: t('groupTools.invalidMessage') };
+      if (scope !== undefined && deps.isOwnerScopeCurrent && !deps.isOwnerScopeCurrent(scope))
+        return { ok: false as const, errorCode: 'OWNER_CHANGED', message: t('groupTools.ownerChanged') };
+      if (deps.ensureCanonicalSession) {
+        await authority.refresh();
+        const ensured = await deps.ensureCanonicalSession(caller.botId, authority.refresh).finally(() => authority.refresh());
+        if (scope !== undefined && deps.isOwnerScopeCurrent && !deps.isOwnerScopeCurrent(scope))
+          return { ok: false as const, errorCode: 'OWNER_CHANGED', message: t('groupTools.ownerChanged') };
+        if (!ensured.ok) return { ...ensured, message: t('groupTools.privateUnavailable') };
+      }
+      return await withBotProfileLocks([caller.botId], async () => {
+        const current = await loadCaller(input.callerSessionId);
+        const target = await loadTargetCanonicalSession(caller.botId);
+        const clientId = `bot-group-private:${input.callerSessionId}:${input.idempotencyKey}`;
+        const [existing] = target ? await getDbClient().drizzle.select({ id: messages.id, content: messages.content, sessionId: messages.sessionId })
+          .from(messages)
+          .innerJoin(botSessionLinks, eq(botSessionLinks.sessionId, messages.sessionId))
+          .innerJoin(sessions, eq(sessions.id, messages.sessionId))
+          .where(and(eq(botSessionLinks.botId, caller.botId), inArray(botSessionLinks.role, ['canonical', 'history']),
+            eq(sessions.source, 'bot'), eq(messages.clientId, clientId))).limit(1) : [];
+        await authority.refresh();
+        if (scope !== undefined && deps.isOwnerScopeCurrent && !deps.isOwnerScopeCurrent(scope))
+          return { ok: false as const, errorCode: 'OWNER_CHANGED', message: t('groupTools.ownerChanged') };
+        if (!target || !current || current.botId !== caller.botId || current.role !== 'group'
+          || current.linkArchivedAt !== null || current.botStatus !== 'active' || current.sessionStatus !== 'active')
+          return { ok: false as const, errorCode: 'TARGET_CANONICAL_UNAVAILABLE', message: t('groupTools.privateUnavailable') };
+        if (existing) return existing.content === message
+          ? { ok: true as const, messageId: existing.id, targetSessionId: existing.sessionId, delivered: true }
+          : { ok: false as const, errorCode: 'IDEMPOTENCY_CONFLICT', message: t('groupTools.idempotencyConflict') };
+        const senderMessageClientId = await readSessionSenderMessageAnchor(getDbClient().drizzle, input.callerSessionId);
+        const saved = await createMessage(target.sessionId, {
+          clientId, role: 'assistant', content: message, agentKind: null,
+          agentMeta: { sourceGroup: authority.sourceGroup, origin: { kind: 'session', senderSessionId: input.callerSessionId,
+            ...(senderMessageClientId ? { senderMessageClientId } : {}),
+            senderBotId: caller.botId, senderBotName: caller.botName } },
+        }, { broadcastOwnerScope: scope, beforePublish: async () => {
+          await authority.refresh();
+          if (scope !== undefined && deps.isOwnerScopeCurrent && !deps.isOwnerScopeCurrent(scope))
+            throw new GroupToolAuthorizationError();
+        } });
+        return { ok: true as const, messageId: saved.id, targetSessionId: target.sessionId, delivered: true };
+      });
+    } catch (error) {
+      return { ok: false as const, errorCode: error instanceof GroupToolAuthorizationError ? error.code : 'PRIVATE_MESSAGE_UNAVAILABLE',
+        message: error instanceof GroupToolAuthorizationError ? error.message : t('groupTools.privateUnconfirmed') };
+    }
+  };
+  return {
+    sendToUser,
+    listAgents: async (sessionId: string) => {
+      try { return await listAgents(sessionId); } catch (error) {
+        if (error instanceof GroupToolAuthorizationError) return { ok: false as const, errorCode: error.code, message: error.message };
+        throw error;
+      }
+    },
+    getThread,
+  };
+}
+
+export type BotDirectMessageService = ReturnType<typeof createBotDirectMessageService>;

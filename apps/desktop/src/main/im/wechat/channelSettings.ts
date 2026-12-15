@@ -1,0 +1,233 @@
+import { WECHAT_DEFAULTS as DEFAULTS, WECHAT_SETTINGS_VERSION as SETTINGS_VERSION, normalizeWechatSettings as normalizeSettings, type WechatChannelSettings, type WechatChannelSettingsState } from '../../savedSettingsProjections.js';
+import fs from 'node:fs';
+import { pinDirectory } from '../../utils/pinnedDirectory.js';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+
+import { normalizeWorkingDirForStorage } from '../../../shared/workingDir';
+import { createLogger, maskPath } from '../../logger';
+import { ownerScopedUserDataPath } from '../../appSessionState.js';
+
+const log = createLogger('im/wechat/channel-settings');
+export type { WechatChannelSettings, WechatChannelSettingsState } from '../../savedSettingsProjections.js';
+
+function settingsFilePath(rootPath?: string): string {
+  return rootPath
+    ? path.join(rootPath, 'wechat-channel.json')
+    : ownerScopedUserDataPath('wechat-channel.json');
+}
+
+export function readWechatChannelSettings(rootPath?: string, mode: 'display' | 'write' = 'display'): WechatChannelSettingsState {
+  const file = settingsFilePath(rootPath);
+  try {
+    if (mode === 'write') revision(file);
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const normalized = normalizeSettings(raw);
+    if (mode === 'write' && (!raw || typeof raw !== 'object' || Array.isArray(raw)
+      || raw.version !== SETTINGS_VERSION || (raw.workingDir != null && !normalized.workingDir)
+      || raw.companionBotId !== normalized.companionBotId)) throw new Error('WECHAT_SETTINGS_INVALID');
+    return {
+      ...normalized,
+      workingDirAvailable:
+        normalized.workingDir === null || isAccessibleDirectory(normalized.workingDir),
+    };
+  } catch (error) {
+    if (nodeErrorCode(error) === 'ENOENT') return { ...DEFAULTS, workingDirAvailable: true };
+    if (mode === 'write') throw error;
+    log.warn('failed to read WeChat channel settings; using defaults', {
+      path: maskPath(file),
+      errorCode: nodeErrorCode(error),
+    });
+    return { ...DEFAULTS, workingDirAvailable: true };
+  }
+}
+
+function changed(): never {
+  throw new Error('[PRECONDITION_FAILED] WECHAT_SETTINGS_CHANGED');
+}
+
+function identity(stat: fs.BigIntStats) {
+  if (!stat.ino) changed();
+  return [stat.dev, stat.ino, stat.birthtimeNs].join(':');
+}
+
+function revision(file: string) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile() || stat.nlink !== 1n) changed();
+  return [identity(stat), stat.ctimeNs, stat.mtimeNs, stat.size].join(':');
+}
+
+function directoryIdentity(dir: string): string | undefined {
+  const entry = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+  if (!entry) return;
+  if (!entry.isDirectory()) changed();
+  return identity(entry);
+}
+
+export function captureWechatSettings(rootPath?: string) {
+  const file = settingsFilePath(rootPath);
+  const dir = path.dirname(file);
+  let anchor = dir;
+  while (!directoryIdentity(anchor)) {
+    if (path.dirname(anchor) === anchor) changed();
+    anchor = path.dirname(anchor);
+  }
+  const physical = fs.realpathSync.native(anchor);
+  if (path.relative(anchor, physical) &&
+    !(process.platform === 'darwin' && /^\/(tmp|var)\//.test(anchor) && physical === '/private' + anchor)) changed();
+  const original = directoryIdentity(anchor);
+  const version = revision(file);
+  const state = readWechatChannelSettings(dir, 'write');
+  function check() {
+    if (directoryIdentity(anchor) !== original || fs.realpathSync.native(anchor) !== physical
+      || revision(file) !== version) changed();
+  }
+  check();
+  return { file, dir, anchor, check, state };
+}
+
+type Snapshot = ReturnType<typeof captureWechatSettings>;
+
+function updateSettings(rootPath: string | undefined, assertCurrent: (() => void) | undefined,
+  expected: Snapshot | undefined, update: (state: WechatChannelSettingsState) => WechatChannelSettings | null) {
+  assertCurrent?.();
+  const snapshot = expected ?? captureWechatSettings(rootPath);
+  const { dir, file, anchor } = snapshot;
+  if (file !== settingsFilePath(rootPath)) changed();
+  snapshot.check();
+  if (dir !== anchor) {
+    let current = anchor;
+    let parentId = directoryIdentity(current);
+    for (const part of path.relative(anchor, dir).split(path.sep)) {
+      assertCurrent?.();
+      snapshot.check();
+      const next = path.join(current, part);
+      if (directoryIdentity(current) !== parentId || directoryIdentity(next)) changed();
+      fs.mkdirSync(next, { mode: 0o700 });
+      current = next;
+      parentId = directoryIdentity(current) ?? changed();
+    }
+  }
+  const pin = pinDirectory(dir, dir, { allowChildChanges: true });
+  const lock = path.join(pin.path, 'wechat-channel.json.lock');
+  const tmp = path.join(pin.path, 'wechat-channel.json.' + randomUUID() + '.tmp');
+  let lockId: string | undefined;
+  let tempId: string | undefined;
+  const check = () => {
+    assertCurrent?.();
+    if (directoryIdentity(dir) !== identity(pin.stat)) changed();
+    snapshot.check();
+    if (lockId && !revision(lock)?.startsWith(lockId + ':')) changed();
+  };
+  try {
+    check();
+    try {
+      const descriptor = fs.openSync(lock, 'wx', 0o600);
+      try { lockId = identity(fs.fstatSync(descriptor, { bigint: true })); }
+      finally { fs.closeSync(descriptor); }
+    } catch (error) {
+      if (nodeErrorCode(error) === 'EEXIST') throw new Error('[PRECONDITION_FAILED] WECHAT_SETTINGS_BUSY');
+      throw error;
+    }
+    check();
+    const current = readWechatChannelSettings(dir, 'write');
+    if (current.companionBotId !== snapshot.state.companionBotId || current.workingDir !== snapshot.state.workingDir) changed();
+    const settings = update(current);
+    check();
+    if (!settings) {
+      fs.rmSync(path.join(pin.path, path.basename(file)), { force: true });
+      return { ...DEFAULTS, workingDirAvailable: true };
+    }
+    const fd = fs.openSync(tmp, 'wx', 0o600);
+    try {
+      tempId = identity(fs.fstatSync(fd, { bigint: true }));
+      fs.writeFileSync(fd, JSON.stringify(settings, null, 2) + '\n');
+    } finally { fs.closeSync(fd); }
+    const staged = revision(tmp);
+    check();
+    if (!staged || revision(tmp) !== staged || !staged.startsWith(tempId + ':')) changed();
+    fs.renameSync(tmp, file);
+    tempId = undefined;
+    return { ...settings, workingDirAvailable: !settings.workingDir || isAccessibleDirectory(settings.workingDir) };
+  } finally {
+    try {
+      if (tempId && revision(tmp)?.startsWith(tempId + ':')) fs.rmSync(tmp, { force: true });
+    } finally {
+      try {
+        if (lockId && revision(lock)?.startsWith(lockId + ':')) fs.rmSync(lock, { force: true });
+      } finally { pin.close(); }
+    }
+  }
+}
+
+export function writeWechatWorkingDir(selectedPath: string, rootPath?: string, assertCurrent?: () => void, expected?: Snapshot) {
+  const workingDir = normalizeSelectedDirectory(selectedPath);
+  return updateSettings(rootPath, assertCurrent, expected, current => ({ ...normalizeSettings(current), workingDir }));
+}
+
+export function resetWechatWorkingDir(rootPath?: string, assertCurrent?: () => void, expected?: Snapshot) {
+  return updateSettings(rootPath, assertCurrent, expected, current => current.companionBotId
+    ? { version: SETTINGS_VERSION, workingDir: null, companionBotId: current.companionBotId } : null);
+}
+
+export function writeWechatCompanionBinding(botId: string | null, rootPath?: string, assertCurrent?: () => void, expected?: Snapshot) {
+  if (botId !== null && (typeof botId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(botId))) {
+    throw new Error('WECHAT_COMPANION_INVALID');
+  }
+  return updateSettings(rootPath, assertCurrent, expected, current => ({
+    version: SETTINGS_VERSION, workingDir: current.workingDir, ...(botId ? { companionBotId: botId } : {}),
+  }));
+}
+
+export function resolveWechatWorkingDir(botId: string, rootPath?: string): string {
+  const configured = readWechatChannelSettings(rootPath);
+  if (configured.workingDir && configured.workingDirAvailable) return configured.workingDir;
+
+  const managedDirName = managedWorkingDirName(botId);
+  const dir = rootPath
+    ? path.join(rootPath, 'im-working-dir', managedDirName)
+    : ownerScopedUserDataPath('im-working-dir', managedDirName);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function managedWorkingDirName(botId: string): string {
+  if (/^[A-Za-z0-9_-]{1,128}$/.test(botId)) return `wechat-${botId}`;
+  const digest = createHash('sha256').update(botId).digest('hex').slice(0, 24);
+  return `wechat-external-${digest}`;
+}
+
+function normalizeSelectedDirectory(selectedPath: string): string {
+  if (typeof selectedPath !== 'string' || !path.isAbsolute(selectedPath)) {
+    throw new Error('WECHAT_WORKING_DIR_INVALID');
+  }
+  const realPath = fs.realpathSync.native(selectedPath);
+  if (!fs.statSync(realPath, { bigint: true }).isDirectory()) throw new Error('WECHAT_WORKING_DIR_NOT_DIRECTORY');
+  const normalized = normalizeWorkingDirForStorage(realPath);
+  if (!normalized) throw new Error('WECHAT_WORKING_DIR_INVALID');
+  return normalized;
+}
+
+function isAccessibleDirectory(candidate: string): boolean {
+  try {
+    return fs.statSync(candidate, { bigint: true }).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function nodeErrorCode(error: unknown): string {
+  return typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : 'UNKNOWN';
+}
+
+export const __testing = {
+  managedWorkingDirName,
+  normalizeSettings,
+  normalizeSelectedDirectory,
+};

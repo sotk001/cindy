@@ -1,0 +1,196 @@
+import { isDataOwnerPushStamp } from '../../../shared/dataOwnerPush';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Outlet, useNavigate } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
+
+import { useAppShellCover } from '@/contexts/AppShellCoverContext';
+import { useAuth } from '@/contexts/AuthContext';
+import { LocalDbFatalScreen } from '@/components/error/LocalDbFatalScreen';
+import { createLogger } from '@/lib/logger';
+import { isSecondaryWindow } from '@/lib/secondaryWindow';
+import { isSidebarWindow } from '@/lib/sidebarWindow';
+import { toast } from '@/lib/toast';
+import { formatBytes } from '@/features/cc-agent/workdir-browse/lib/fileMeta';
+
+const log = createLogger('LocalDbGate');
+const shownDbSlimmingResultIds = new Set<string>();
+
+type GateDecision =
+  | { phase: 'checking' }
+  | { phase: 'ready' }
+  | { phase: 'fatal'; code?: string; message?: string };
+
+const MAX_DECISION_RETRIES = 2;
+const DECISION_RETRY_DELAY_MS = 1_000;
+const CHECKING_DECISION: GateDecision = { phase: 'checking' };
+
+export function LocalDbGate() {
+  const { t } = useTranslation();
+  const { dataOwnerId, dataOwnerGeneration, mode, logout, exitLocalMode } = useAuth();
+  const { reportLocalDbGate } = useAppShellCover();
+  const navigate = useNavigate();
+  const [result, setResult] = useState<{
+    dataOwnerId: string | null; generation: number; decision: GateDecision;
+  } | null>(null);
+  const decision = result && result.dataOwnerId === dataOwnerId && result.generation === dataOwnerGeneration
+    ? result.decision : CHECKING_DECISION;
+  const setDecision = useCallback((next: GateDecision) => {
+    setResult({ dataOwnerId, generation: dataOwnerGeneration, decision: next });
+  }, [dataOwnerId, dataOwnerGeneration]);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const retryCountRef = useRef(0);
+  const recoveryRequestRef = useRef<import('../../../shared/dataOwnerPush').DataOwnerPushStamp | undefined>(undefined);
+  const previousOwnerRef = useRef<{ id: string | null; generation: number } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let runtimeCorrupted = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribeCorruption = window.electronAPI.localDb.onRuntimeCorruption?.((stamp) => {
+      if (cancelled || !isDataOwnerPushStamp(stamp) || stamp.dataOwnerId !== dataOwnerId
+        || stamp.ownerGeneration !== dataOwnerGeneration) return;
+      runtimeCorrupted = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+      setDecision({ phase: 'fatal', code: 'DB_RUNTIME_CORRUPT' });
+    });
+    const ownerId = dataOwnerId;
+    const ownerChanged = previousOwnerRef.current?.id !== ownerId
+      || previousOwnerRef.current?.generation !== dataOwnerGeneration;
+    previousOwnerRef.current = { id: ownerId, generation: dataOwnerGeneration };
+    if (ownerChanged) {
+      recoveryRequestRef.current = undefined;
+      retryCountRef.current = 0;
+      setDecision({ phase: 'checking' });
+    }
+    if (!ownerId) {
+      return () => {
+        cancelled = true;
+        unsubscribeCorruption?.();
+      };
+    }
+
+    (async () => {
+     const attemptStartedAt = performance.now();
+     try {
+      const recovery = recoveryRequestRef.current;
+      recoveryRequestRef.current = undefined;
+      const ready = await (recovery
+        ? window.electronAPI.localDb.ensureReady(ownerId, recovery)
+        : window.electronAPI.localDb.ensureReady(ownerId));
+      if (cancelled || runtimeCorrupted) return;
+      if (!ready.ready) {
+        log.error('ensureReady failed', ready.error);
+        setDecision({ phase: 'fatal', code: ready.error.code, message: ready.error.message });
+        return;
+      }
+
+      log.info('startup readiness reached', {
+        event: 'renderer.local-db-gate.ready',
+        elapsedMs: Math.round(performance.now() - attemptStartedAt),
+        rendererUptimeMs: Math.round(performance.now()),
+      });
+
+      retryCountRef.current = 0;
+      setDecision({ phase: 'ready' });
+
+      if (!isSecondaryWindow() && !isSidebarWindow()) {
+        void window.electronAPI.localDb.maintenance
+          ?.getLastResult()
+          .then((maintenanceResult) => {
+            if (cancelled || runtimeCorrupted) return;
+            if (
+              maintenanceResult &&
+              !shownDbSlimmingResultIds.has(maintenanceResult.id)
+            ) {
+              shownDbSlimmingResultIds.add(maintenanceResult.id);
+              if (maintenanceResult.status === 'completed') {
+                toast.success(
+                  t('settings.about.storage.dbSlimmingToastCompleted', {
+                    size: formatBytes(maintenanceResult.reclaimedBytes),
+                  }),
+                );
+              } else {
+                toast.error(
+                  t(`settings.about.storage.dbSlimmingFailure.${maintenanceResult.reason}`, {
+                    defaultValue: t('settings.about.storage.dbSlimmingFailure.unknown'),
+                  }),
+                );
+              }
+            }
+          })
+          .catch((error) => {
+            log.warn('database slimming result read failed (non-fatal)', error);
+          });
+
+        void window.electronAPI.appReadyForBot().catch((err) => {
+          log.warn('appReadyForBot signal failed (non-fatal)', err);
+        });
+      }
+     } catch (err) {
+       if (cancelled || runtimeCorrupted) return;
+       if (retryCountRef.current < MAX_DECISION_RETRIES) {
+         retryCountRef.current += 1;
+         log.warn(
+           `local-db gate decision failed, retrying (${retryCountRef.current}/${MAX_DECISION_RETRIES})`,
+           err,
+         );
+         retryTimer = setTimeout(() => setRetryNonce((n) => n + 1), DECISION_RETRY_DELAY_MS);
+         return;
+       }
+       log.error('local-db gate decision failed after retries', err);
+       setDecision({ phase: 'fatal', message: err instanceof Error ? err.message : String(err) });
+     }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubscribeCorruption?.();
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+    };
+  }, [dataOwnerId, dataOwnerGeneration, retryNonce, t, setDecision]);
+
+  useEffect(() => {
+    if (!dataOwnerId || decision.phase === 'checking') {
+      reportLocalDbGate('pending');
+    } else if (decision.phase === 'fatal') {
+      reportLocalDbGate('fatal');
+    } else {
+      reportLocalDbGate('ready');
+    }
+    return () => {
+      reportLocalDbGate('pending');
+    };
+  }, [dataOwnerId, dataOwnerGeneration, decision, reportLocalDbGate]);
+
+  if (!dataOwnerId || decision.phase === 'checking') {
+    return null;
+  }
+
+  if (decision.phase === 'fatal') {
+    return (
+      <LocalDbFatalScreen
+        code={decision.code}
+        message={decision.message}
+        onRetry={() => {
+          recoveryRequestRef.current = decision.code === 'DB_RUNTIME_CORRUPT'
+            ? { dataOwnerId, ownerGeneration: dataOwnerGeneration } : undefined;
+          retryCountRef.current = 0;
+          setDecision({ phase: 'checking' });
+          setRetryNonce((n) => n + 1);
+        }}
+        onBackToLogin={() => {
+          const leave = mode === 'local' ? exitLocalMode() : logout();
+          void leave.then(
+            () => navigate('/login', { replace: true }),
+            (err) => {
+              log.warn('failed to leave the current session from local-db fatal screen', err);
+              navigate('/login', { replace: true });
+            },
+          );
+        }}
+      />
+    );
+  }
+
+  return <Outlet />;
+}

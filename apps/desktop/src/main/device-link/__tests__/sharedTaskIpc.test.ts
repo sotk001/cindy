@@ -1,0 +1,139 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { SHARED_TASK_ACCOUNT_CHANNEL, SHARED_TASK_HOST_CHANNEL } from '@cindy/device-link';
+import { registerSharedTaskIpc } from '../sharedTaskIpc.js';
+
+const h = vi.hoisted(() => ({
+  handlers: new Map<string, (event: unknown, raw: unknown) => Promise<unknown>>(),
+  context: null as null | { sharedTask?: object },
+  trusted: vi.fn(),
+  list: vi.fn(),
+  close: vi.fn(),
+  forget: vi.fn(),
+  host: { activeSharedTaskIds: vi.fn(() => []), open: vi.fn(), close: vi.fn() },
+  settings: {} as { sharedTaskGuestDelegation?: boolean },
+  writeSetting: vi.fn(),
+  waitForRelay: vi.fn(async () => undefined),
+}));
+vi.mock('electron', () => ({ ipcMain: { handle: (channel: string, handler: (event: unknown, raw: unknown) => Promise<unknown>) => h.handlers.set(channel, handler) } }));
+vi.mock('../../authManager.js', () => ({ getCurrentUserId: () => 'owner', getDeviceId: () => 'device-a' }));
+vi.mock('../../security/trustedAppRenderer.js', () => ({ assertTrustedAppRendererEvent: h.trusted }));
+vi.mock('../invoke-context.js', () => ({ getDeviceLinkInvokeContext: () => h.context }));
+vi.mock('../sharedTaskRuntime.js', () => ({ requireSharedTaskHost: () => h.host }));
+vi.mock('../sharedTaskApi.js', () => ({ sharedTaskApi: { list: h.list, close: h.close }, forgetSharedTaskList: h.forget }));
+vi.mock('../settings-store.desktop.js', () => ({
+  readDeviceLinkSettings: () => h.settings,
+  writeDeviceLinkSetting: (key: 'sharedTaskGuestDelegation', value: boolean) => { h.writeSetting(key, value); h.settings = { ...h.settings, [key]: value }; },
+}));
+
+const invoke = (channel: string, command: unknown) => h.handlers.get(channel)!({}, command);
+const commands = [
+  [SHARED_TASK_HOST_CHANNEL, { action: 'state', sessionId: 'task' }],
+  [SHARED_TASK_HOST_CHANNEL, { action: 'open', sessionId: 'task' }],
+  [SHARED_TASK_ACCOUNT_CHANNEL, { action: 'owned' }],
+  [SHARED_TASK_ACCOUNT_CHANNEL, { action: 'close', sharedTaskId: 'share' }],
+] as const;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  h.handlers.clear(); h.context = null; h.settings = {};
+  h.list.mockResolvedValue([]);
+});
+
+describe('shared-task IPC availability', () => {
+  it.each(commands)('returns a retryable disconnect for %s %j without side effects', async (channel, command) => {
+    registerSharedTaskIpc(() => false, () => false, async () => undefined);
+    await expect(invoke(channel, command)).rejects.toMatchObject({ code: 'DEVICE_LINK_NOT_CONNECTED' });
+    expect(h.host.open).not.toHaveBeenCalled();
+    expect(h.host.activeSharedTaskIds).not.toHaveBeenCalled();
+    expect(h.list).not.toHaveBeenCalled();
+    expect(h.close).not.toHaveBeenCalled();
+  });
+
+  it('keeps unsupported capability distinct when the relay is online', async () => {
+    registerSharedTaskIpc(() => false, () => true, async () => undefined);
+    await expect(invoke(SHARED_TASK_HOST_CHANNEL, { action: 'state', sessionId: 'task' }))
+      .resolves.toEqual({ available: false, detail: null });
+    for (const [channel, command] of commands.slice(1)) {
+      await expect(invoke(channel, command)).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' });
+    }
+    expect(h.list).not.toHaveBeenCalled();
+  });
+
+  it('recovers after reconnection without re-registering handlers', async () => {
+    let online = true;
+    registerSharedTaskIpc(() => online, () => online, async () => undefined);
+    const state = () => invoke(SHARED_TASK_HOST_CHANNEL, { action: 'state', sessionId: 'task' });
+    await expect(state()).resolves.toEqual({ available: true, detail: null });
+    online = false;
+    await expect(state()).rejects.toMatchObject({ code: 'DEVICE_LINK_NOT_CONNECTED' });
+    online = true;
+    await expect(state()).resolves.toEqual({ available: true, detail: null });
+    await expect(invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'owned' })).resolves.toEqual([]);
+    expect(h.list).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops the cached directory only for an event-driven fresh read', async () => {
+    registerSharedTaskIpc(() => true, () => true, async () => undefined);
+    await invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'list' });
+    expect(h.forget).not.toHaveBeenCalled();
+    await invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'list', fresh: true });
+    expect(h.forget).toHaveBeenCalledOnce();
+    expect(h.list).toHaveBeenCalledTimes(2);
+  });
+
+  it('recognizes unaccepted current-device shares as local and closes them via host', async () => {
+    registerSharedTaskIpc(() => true, () => true, async () => undefined);
+    h.list.mockResolvedValue([
+      { sharedTaskId: 'stuck-local', sessionId: 'sess-1', ownerAccountId: 'owner', hostDeviceId: 'device-a', title: 'Stuck', revision: 3 },
+      { sharedTaskId: 'remote-other', sessionId: 'sess-2', ownerAccountId: 'owner', hostDeviceId: 'device-b', title: 'Other', revision: 1 },
+    ]);
+    await expect(invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'owned' })).resolves.toEqual([
+      expect.objectContaining({ sharedTaskId: 'stuck-local', local: true }),
+      expect.objectContaining({ sharedTaskId: 'remote-other', local: false }),
+    ]);
+    await expect(invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'close', sharedTaskId: 'stuck-local' }))
+      .resolves.toEqual({ closed: ['stuck-local'], failed: [] });
+    expect(h.host.close).toHaveBeenCalledExactlyOnceWith('stuck-local');
+    expect(h.close).not.toHaveBeenCalled();
+  });
+
+  it('retains the guest and tunneled-account permission guards before availability', async () => {
+    registerSharedTaskIpc(() => false, () => false, async () => undefined);
+    h.context = { sharedTask: {} };
+    for (const [channel, command] of commands) {
+      await expect(invoke(channel, command)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+    }
+    h.context = {};
+    await expect(invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'owned' }))
+      .rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+  });
+});
+
+describe('shared-task guest delegation setting IPC', () => {
+  it('reads and saves the owner setting on this computer even while the relay is offline', async () => {
+    registerSharedTaskIpc(() => false, () => false, h.waitForRelay);
+    await expect(invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'settings' })).resolves.toEqual({ guestDelegation: false });
+    await expect(invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'settings', guestDelegation: true })).resolves.toEqual({ guestDelegation: true });
+    await expect(invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'settings' })).resolves.toEqual({ guestDelegation: true });
+    expect(h.writeSetting).toHaveBeenCalledExactlyOnceWith('sharedTaskGuestDelegation', true);
+    expect(h.waitForRelay).not.toHaveBeenCalled();
+    expect(h.trusted).toHaveBeenCalledTimes(3);
+  });
+
+  it('refuses guests and other devices of the account before reading or writing', async () => {
+    registerSharedTaskIpc(() => true, () => true, h.waitForRelay);
+    for (const context of [{ sharedTask: {} }, {}]) {
+      h.context = context;
+      await expect(invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'settings', guestDelegation: true })).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      await expect(invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'settings' })).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+    }
+    expect(h.writeSetting).not.toHaveBeenCalled();
+    expect(h.settings).toEqual({});
+  });
+
+  it('rejects a non-boolean value without saving', async () => {
+    registerSharedTaskIpc(() => true, () => true, h.waitForRelay);
+    await expect(invoke(SHARED_TASK_ACCOUNT_CHANNEL, { action: 'settings', guestDelegation: 'yes' })).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    expect(h.writeSetting).not.toHaveBeenCalled();
+  });
+});

@@ -1,0 +1,35 @@
+export interface OrcaPassiveRevealDecisionInput {
+  collabEnabled: boolean;
+  ownsRoute: boolean;
+  isCompactRail: boolean;
+  hasExplicitReveal: boolean;
+  collapsedRecord: boolean | null;
+}
+
+export interface OrcaFirstFrameRevealDecisionInput extends OrcaPassiveRevealDecisionInput {
+  hasSynchronousSessionIdentity: boolean;
+}
+
+function canPassivelyRevealOrcaWorkers(
+  input: OrcaPassiveRevealDecisionInput,
+): boolean {
+  return (
+    input.collabEnabled &&
+    input.ownsRoute &&
+    !input.isCompactRail &&
+    !input.hasExplicitReveal &&
+    input.collapsedRecord === null
+  );
+}
+
+export function shouldRevealOrcaWorkersBeforeFirstPaint(
+  input: OrcaFirstFrameRevealDecisionInput,
+): boolean {
+  return input.hasSynchronousSessionIdentity && canPassivelyRevealOrcaWorkers(input);
+}
+
+export function shouldRevealOrcaWorkersAfterPaint(
+  input: OrcaPassiveRevealDecisionInput,
+): boolean {
+  return canPassivelyRevealOrcaWorkers(input);
+}

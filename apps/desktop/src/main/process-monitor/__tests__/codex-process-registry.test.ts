@@ -1,0 +1,100 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+
+import {
+  _resetCodexProcessRegistryForTests,
+  normalizeProcessExecutable,
+  readInitialTaskHostIdentity,
+  registerAgentProcess,
+  registerCodexProcessRole,
+  resolveAgentProcessRegistration,
+  resolveCodexProcessRole,
+} from '../codex-process-registry.js';
+
+beforeEach(() => {
+  _resetCodexProcessRegistryForTests();
+});
+
+describe('codex process registry', () => {
+  it('登记角色并在 disposer 时清理', () => {
+    const dispose = registerCodexProcessRole(101, 'task-host');
+    expect(resolveCodexProcessRole(101)).toBe('task-host');
+    dispose();
+    dispose();
+    expect(resolveCodexProcessRole(101)).toBeNull();
+  });
+
+  it('PID 复用后旧 disposer 不会删除新登记', () => {
+    const disposeOld = registerCodexProcessRole(101, 'task-host');
+    const disposeNew = registerCodexProcessRole(101, 'control-plane-service');
+    disposeOld();
+    expect(resolveCodexProcessRole(101)).toBe('control-plane-service');
+    disposeNew();
+    expect(resolveCodexProcessRole(101)).toBeNull();
+  });
+
+  it('同一 PID 的每次实际 spawn 都获得不同 generation，旧 disposer 不影响新实例', () => {
+    const disposeOld = registerAgentProcess(202, 'claude', 'task-host');
+    const oldRegistration = resolveAgentProcessRegistration(202);
+    const disposeNew = registerAgentProcess(202, 'claude', 'task-host');
+    const newRegistration = resolveAgentProcessRegistration(202);
+
+    expect(oldRegistration).toMatchObject({ kind: 'claude', role: 'task-host' });
+    expect(newRegistration).toMatchObject({ kind: 'claude', role: 'task-host' });
+    expect(newRegistration?.instanceId).not.toBe(oldRegistration?.instanceId);
+
+    disposeOld();
+    expect(resolveAgentProcessRegistration(202)).toEqual(newRegistration);
+    disposeNew();
+    expect(resolveAgentProcessRegistration(202)).toBeNull();
+  });
+
+  it('登记的宿主 sessionId 随登记可查;未传时为 null,换 spawn 时随新值替换', () => {
+    registerAgentProcess(203, 'pi', 'task-host');
+    expect(resolveAgentProcessRegistration(203)?.sessionId).toBeNull();
+
+    registerAgentProcess(204, 'pi', 'task-host', 'session-a');
+    expect(resolveAgentProcessRegistration(204)?.sessionId).toBe('session-a');
+    registerAgentProcess(204, 'pi', 'task-host', 'session-b');
+    expect(resolveAgentProcessRegistration(204)?.sessionId).toBe('session-b');
+  });
+
+  it('未采集到 OS 身份时不附带 osIdentity 键，并规范化 Windows 可执行路径', () => {
+    const dispose = registerAgentProcess(999_991, 'claude', 'task-host', 'claude-task');
+    try {
+      const registration = resolveAgentProcessRegistration(999_991);
+      expect(registration).not.toBeNull();
+      expect('osIdentity' in registration!).toBe(false);
+    } finally {
+      dispose();
+    }
+    expect(normalizeProcessExecutable('\\\\?\\C:\\Tools\\Node.EXE', 'win32')).toBe('c:\\tools\\node.exe');
+    expect(normalizeProcessExecutable('\\\\?\\UNC\\Server\\Share\\Node.EXE', 'win32')).toBe('\\\\server\\share\\node.exe');
+  });
+
+  it('Windows 原生身份探测失败时保持缺省不晚采样回填', () => {
+    expect(
+      readInitialTaskHostIdentity(4321, {
+        platform: 'win32',
+        readWindowsNative: () => ({ status: 'fallback' }),
+      }),
+    ).toBeNull();
+    expect(
+      readInitialTaskHostIdentity(4321, {
+        platform: 'win32',
+        readWindowsNative: () => ({ status: 'missing' }),
+      }),
+    ).toBeNull();
+    const ok = readInitialTaskHostIdentity(4321, {
+      platform: 'win32',
+      readWindowsNative: () => ({
+        status: 'ok',
+        creationTimeTicks: '639000000000000000',
+        executablePath: '\\\\?\\C:\\Tools\\Node.EXE',
+        commandLine: '"C:\\Tools\\Node.EXE" app.js',
+      }),
+    });
+    expect(ok?.start).toBe('639000000000000000');
+    expect(ok?.executable).toBe('c:\\tools\\node.exe');
+    expect(ok?.commandHash).toMatch(/^[0-9a-f]{64}$/);
+  });
+});

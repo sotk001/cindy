@@ -1,0 +1,395 @@
+import { Button } from '@/components/ui/button';
+
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+
+import {
+  findSlashCommandToken,
+  isSlashCommandRuntimeAlias,
+  leadingSlashCommandRange,
+  restoreSlashCommandRuntimeAlias,
+  slashCommandRangeCoversToken,
+} from '@cindy/maker-shared/composer-palette';
+import { cn } from '@/lib/utils';
+import { ListComposerTextarea } from '@/components/new-chat/ListComposerTextarea';
+import { toast } from '@/lib/toast';
+import { ApiError } from '@/lib/httpClient';
+import { rewindPreview } from '@/lib/sessionService';
+import {
+  readSendFollowCancelGeneration,
+  tryRequestFollowLatest,
+} from '@/components/chat/autoFollowIntent';
+import { commitEditAndResendWithRunningRetry } from '@/lib/editLastUserMessage';
+import type { RewindDraftImage } from '@/lib/rewindDraftAttachments';
+import type { FileRef, PastedTextRange, SlashCommandRange } from '@/lib/imageRef';
+import type { AgentInputReference } from '../../../shared/agentInputQueue';
+import { FieldVoiceInputNotice } from '@/voice-input/FieldVoiceInputNotice';
+import { useFieldVoiceInput } from '@/voice-input/useFieldVoiceInput';
+import { VoiceInputButton } from '@/voice-input/VoiceInputButton';
+
+const STOP_WAIT_TIMEOUT_MS = 15_000;
+
+interface UserMessageEditBoxProps {
+  sessionId: string;
+  messageClientId: string;
+  initialText: string;
+  initialSubmitText?: string;
+  images?: readonly RewindDraftImage[];
+  files?: readonly FileRef[];
+  workingDir: string;
+  quotesEncoded?: boolean;
+  agentReferences?: readonly AgentInputReference[];
+  pastedTextRanges?: readonly PastedTextRange[];
+  slashCommandRanges?: readonly SlashCommandRange[];
+  sessionRunning?: boolean;
+  isPendingPersist?: boolean;
+  onRequestStop: () => void;
+  onCancel: () => void;
+  onSent: () => void;
+  onCommitOverride?: (submission: {
+    text: string;
+    quotesEncoded?: boolean;
+    agentReferences?: AgentInputReference[];
+    pastedTextRanges?: PastedTextRange[];
+    slashCommandRanges?: SlashCommandRange[];
+  }) => Promise<void>;
+}
+
+export function UserMessageEditBox({
+  sessionId,
+  messageClientId,
+  initialText,
+  initialSubmitText,
+  images,
+  files,
+  workingDir,
+  quotesEncoded,
+  agentReferences,
+  pastedTextRanges,
+  slashCommandRanges,
+  sessionRunning,
+  isPendingPersist,
+  onRequestStop,
+  onCancel,
+  onSent,
+  onCommitOverride,
+}: UserMessageEditBoxProps) {
+  const { t } = useTranslation();
+  const [text, setText] = useState(initialText);
+  const [submitting, setSubmitting] = useState(false);
+  const [stoppingVoice, setStoppingVoice] = useState(false);
+  const submittingRef = useRef(false);
+  const pendingSendRef = useRef(false);
+  const pendingCommitTextRef = useRef<string | null>(null);
+  const pendingStopRequestedRef = useRef(false);
+  const pendingWaitKindRef = useRef<'persist' | 'stop' | null>(null);
+  const waitTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [rollbackHint, setRollbackHint] = useState<
+    { kind: 'files'; count: number } | { kind: 'conversation-only' } | null
+  >(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const voice = useFieldVoiceInput({
+    draftKey: `user-msg-edit:${sessionId}:${messageClientId}`,
+    inputRef: textareaRef,
+    value: text,
+    onChange: (next) => setText(next),
+    disabled: submitting,
+  });
+
+  useEffect(() => {
+    if (sessionRunning || isPendingPersist) return;
+    let cancelled = false;
+    rewindPreview(sessionId, messageClientId)
+      .then((result) => {
+        if (cancelled) return;
+        const fileCount = result.filesChanged?.length ?? 0;
+        if (result.canRewind && fileCount > 0) {
+          setRollbackHint({ kind: 'files', count: fileCount });
+        } else if (result.canRewind && result.conversationOnly) {
+          setRollbackHint({ kind: 'conversation-only' });
+        }
+      })
+      .catch(() => {
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, messageClientId, sessionRunning, isPendingPersist]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [voice.displayText]);
+
+  const hasAttachments = (images?.length ?? 0) > 0 || (files?.length ?? 0) > 0;
+  const busy = submitting || stoppingVoice;
+  const canSend = (voice.displayText.trim().length > 0 || hasAttachments) && !busy;
+
+  const startWaitTimeout = useCallback((kind: 'persist' | 'stop') => {
+    if (waitTimeoutRef.current) clearTimeout(waitTimeoutRef.current);
+    pendingWaitKindRef.current = kind;
+    waitTimeoutRef.current = setTimeout(() => {
+      if (!pendingSendRef.current) return;
+      pendingSendRef.current = false;
+      pendingCommitTextRef.current = null;
+      pendingStopRequestedRef.current = false;
+      const waitKind = pendingWaitKindRef.current;
+      pendingWaitKindRef.current = null;
+      waitTimeoutRef.current = null;
+      submittingRef.current = false;
+      setSubmitting(false);
+      toast.error(
+        waitKind === 'persist'
+          ? t('chat.userMessage.editPendingPersist')
+          : t('chat.userMessage.editStopTimeout'),
+      );
+    }, STOP_WAIT_TIMEOUT_MS);
+  }, [t]);
+
+  const doCommit = useCallback(async (overrideText?: string, stopAlreadyRequested = false) => {
+    const commitText = overrideText ?? text;
+    try {
+      const visibleTextUnchanged = commitText === initialText;
+      const originalWireText = initialSubmitText ?? initialText;
+      const originalHadConfirmedRange = slashCommandRangeCoversToken(
+        slashCommandRanges,
+        findSlashCommandToken(originalWireText),
+      );
+      const submitText = visibleTextUnchanged
+        ? originalWireText
+        : restoreSlashCommandRuntimeAlias(originalWireText, commitText, slashCommandRanges);
+      const preserveQuoteMetadata = quotesEncoded && visibleTextUnchanged;
+      const preservedAgentReferences =
+        visibleTextUnchanged && agentReferences && agentReferences.length > 0
+          ? [...agentReferences]
+          : undefined;
+      const preservedPastedTextRanges =
+        visibleTextUnchanged && pastedTextRanges && pastedTextRanges.length > 0
+          ? [...pastedTextRanges]
+          : undefined;
+      const rebuiltSlashRange = leadingSlashCommandRange(submitText);
+      const submitTokenIsRuntimeAlias = rebuiltSlashRange
+        ? isSlashCommandRuntimeAlias(submitText.slice(rebuiltSlashRange.start, rebuiltSlashRange.end))
+        : false;
+      const preservedSlashCommandRanges = visibleTextUnchanged && slashCommandRanges !== undefined
+        ? [...slashCommandRanges]
+        : submitTokenIsRuntimeAlias && originalHadConfirmedRange && rebuiltSlashRange
+          ? [rebuiltSlashRange]
+          : undefined;
+      const followStartGeneration = readSendFollowCancelGeneration(sessionId);
+      tryRequestFollowLatest({
+        sourceSessionId: sessionId,
+        currentSessionId: sessionId,
+        startGeneration: followStartGeneration,
+      });
+      if (onCommitOverride) {
+        await onCommitOverride({
+          text: submitText,
+          ...(preserveQuoteMetadata ? { quotesEncoded: true } : {}),
+          ...(preservedAgentReferences ? { agentReferences: preservedAgentReferences } : {}),
+          ...(preservedPastedTextRanges ? { pastedTextRanges: preservedPastedTextRanges } : {}),
+          ...(preservedSlashCommandRanges !== undefined ? { slashCommandRanges: preservedSlashCommandRanges } : {}),
+        });
+      } else {
+        await commitEditAndResendWithRunningRetry({
+          sessionId,
+          clientId: messageClientId,
+          text: submitText,
+          images,
+          files,
+          fallbackWorkingDir: workingDir,
+          ...(preserveQuoteMetadata ? { quotesEncoded: true } : {}),
+          ...(preservedAgentReferences ? { agentReferences: preservedAgentReferences } : {}),
+          ...(preservedPastedTextRanges ? { pastedTextRanges: preservedPastedTextRanges } : {}),
+          ...(preservedSlashCommandRanges !== undefined ? { slashCommandRanges: preservedSlashCommandRanges } : {}),
+          ...(rollbackHint?.kind === 'conversation-only' ? { allowFileRestore: false } : {}),
+          ...(!stopAlreadyRequested ? { onSessionRunning: onRequestStop } : {}),
+        });
+      }
+      submittingRef.current = false;
+      setSubmitting(false);
+      onSent();
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : 'UNKNOWN';
+      const msg =
+        code === 'SESSION_RUNNING'
+          ? t('chat.userMessage.editStopTimeout')
+          : code === 'EDIT_MESSAGE_NOT_PERSISTED'
+            ? t('chat.userMessage.editPendingPersist')
+            : code === 'EDIT_QUEUE_NOT_EMPTY'
+              ? t('chat.userMessage.editQueueNotEmpty')
+              : code === 'EDIT_NOT_LAST_MESSAGE' || code === 'REWIND_TARGET_NOT_LATEST'
+                ? t('chat.userMessage.editNotLast')
+                : code === 'NO_LIVE_QUERY'
+                  ? t('chat.rewind.errors.noLiveQuery')
+                  : code === 'NO_PRIOR_ASSISTANT'
+                    ? t('chat.rewind.errors.noPriorAssistantCommit')
+                    : t('chat.userMessage.editFailed');
+      toast.error(msg);
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  }, [sessionId, messageClientId, text, initialText, initialSubmitText, images, files, workingDir, quotesEncoded, agentReferences, pastedTextRanges, slashCommandRanges, rollbackHint, onRequestStop, onSent, onCommitOverride, t]);
+
+  const handleSend = useCallback(async () => {
+    if (!canSend || submittingRef.current) return;
+    submittingRef.current = true;
+    let finalText = text;
+    if (voice.isBusy) {
+      setStoppingVoice(true);
+      try {
+        const stoppedText = await voice.stop();
+        if (stoppedText === null) {
+          submittingRef.current = false;
+          return;
+        }
+        finalText = stoppedText;
+      } finally {
+        setStoppingVoice(false);
+      }
+      if (!finalText.trim() && !hasAttachments) {
+        submittingRef.current = false;
+        return;
+      }
+    }
+    setSubmitting(true);
+    if (isPendingPersist && !onCommitOverride) {
+      pendingCommitTextRef.current = finalText;
+      pendingSendRef.current = true;
+      pendingStopRequestedRef.current = false;
+      startWaitTimeout('persist');
+      return;
+    }
+    if (sessionRunning) {
+      onRequestStop();
+      pendingCommitTextRef.current = finalText;
+      pendingSendRef.current = true;
+      pendingStopRequestedRef.current = true;
+      startWaitTimeout('stop');
+      return;
+    }
+    void doCommit(finalText, false);
+  }, [canSend, text, voice.isBusy, voice.stop, hasAttachments, isPendingPersist, onCommitOverride, sessionRunning, onRequestStop, startWaitTimeout, doCommit]);
+
+  useEffect(() => {
+    if (!pendingSendRef.current) return;
+    if (isPendingPersist && !onCommitOverride) return;
+    if (sessionRunning) {
+      if (!pendingStopRequestedRef.current) {
+        pendingStopRequestedRef.current = true;
+        onRequestStop();
+        startWaitTimeout('stop');
+      }
+      return;
+    }
+    const stopAlreadyRequested = pendingStopRequestedRef.current;
+    pendingSendRef.current = false;
+    pendingStopRequestedRef.current = false;
+    pendingWaitKindRef.current = null;
+    const queuedText = pendingCommitTextRef.current ?? undefined;
+    pendingCommitTextRef.current = null;
+    if (waitTimeoutRef.current) {
+      clearTimeout(waitTimeoutRef.current);
+      waitTimeoutRef.current = null;
+    }
+    void doCommit(queuedText, stopAlreadyRequested);
+  }, [isPendingPersist, onCommitOverride, sessionRunning, onRequestStop, startWaitTimeout, doCommit]);
+
+  useEffect(
+    () => () => {
+      if (waitTimeoutRef.current) clearTimeout(waitTimeoutRef.current);
+    },
+    [],
+  );
+
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.key === 'Escape') {
+        if (voice.isBusy) return;
+        e.preventDefault();
+        if (!busy) onCancel();
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+        e.preventDefault();
+        void handleSend();
+      }
+    },
+    [voice.isBusy, busy, onCancel, handleSend],
+  );
+
+  return (
+    <div
+      className={cn(
+        'w-full rounded-xl',
+        'border border-[var(--msg-user-border)]',
+        'bg-[var(--msg-user-bg)]',
+        'px-4 pt-3 pb-2.5',
+      )}
+    >
+      <ListComposerTextarea
+        ref={textareaRef}
+        value={voice.displayText}
+        readOnly={voice.isBusy}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={handleKeyDown}
+        disabled={submitting}
+        spellCheck={false}
+        rows={1}
+        className={cn(
+          'chat-content-text block w-full resize-none outline-none border-none bg-transparent p-0',
+          'max-h-[40vh] overflow-y-auto',
+          'text-15 font-normal leading-[1.6] text-[var(--msg-user-text)]',
+          'disabled:opacity-60',
+        )}
+      />
+      <FieldVoiceInputNotice {...voice.noticeProps} className="mt-1.5" />
+      <div className="mt-2 flex items-center justify-end gap-2">
+        {rollbackHint?.kind === 'files' && (
+          <span className="min-w-0 flex-1 truncate text-left text-11 text-[var(--text-tertiary)]">
+            {t('chat.userMessage.editRollbackHint', { count: rollbackHint.count })}
+          </span>
+        )}
+        {rollbackHint?.kind === 'conversation-only' && (
+          <span className="min-w-0 flex-1 truncate text-left text-11 text-[var(--text-tertiary)]">
+            {t('chat.userMessage.editConversationOnlyHint')}
+          </span>
+        )}
+        <VoiceInputButton {...voice.buttonProps} testId="user-message-edit-voice" tipSide="top" />
+        <Button
+          variant="secondary"
+          size="sm"
+          compact
+          type="button"
+          onClick={onCancel}
+          disabled={busy}
+          className="shrink-0"
+        >
+          {t('chat.userMessage.editCancel')}
+        </Button>
+        <Button
+          variant="cta"
+          size="sm"
+          compact
+          loading={busy}
+          type="button"
+          onClick={() => void handleSend()}
+          disabled={!canSend}
+          className="shrink-0"
+        >
+          {t('chat.userMessage.editSend')}
+        </Button>
+      </div>
+    </div>
+  );
+}

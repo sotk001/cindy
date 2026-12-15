@@ -1,0 +1,182 @@
+import { z } from 'zod';
+import { extractIpcError } from '../../shared/ipcError.js';
+import type { IpcErrorCode } from '../../shared/ipc-errors.js';
+import { throwIpcError } from '../utils/ipcValidate.js';
+import { assertTrustedAppRendererEvent } from '../security/trustedAppRenderer.js';
+import { ALL_MAKER_ENGINE_KINDS, type MakerAgentKindWire } from '../../shared/agentKindConversion.js';
+import type { CustomMcpListContext } from '../../shared/customMcp.js';
+import type { McpDuplicateChoice, McpDuplicateReport } from '../../shared/customMcp.js';
+import { BOT_MODEL_CHAIN_INPUT_MAX, normalizeBotModelRoute, type BotModelRoute } from '../../shared/botModelChain.js';
+import type { BotProfileRuntimeDeps } from './botProfileRuntime.js';
+import {
+  createCustomMcpServer,
+  customMcpServerExists,
+  deleteCustomMcpServer,
+  listCustomMcpServers,
+  updateCustomMcpServer,
+  validateCustomMcpConfig,
+  type CustomMcpConfig,
+} from '../maker-host/custom-mcp-store.desktop.js';
+import { MAKER_INVOKE } from './channels.js';
+import type { IpcHandlerRegistry } from './ipcHandlerRegistry.js';
+
+export interface McpHandlerDeps {
+  listDuplicates?(): Promise<McpDuplicateReport>;
+  chooseDuplicate?(id: string, choice: McpDuplicateChoice | null): Promise<boolean>;
+  listMcpServers(context: { agentKind: MakerAgentKindWire; remoteHostId?: string }): ReturnType<NonNullable<BotProfileRuntimeDeps['listMcpServers']>>;
+  resolveBotContext(sessionId: string, chain?: BotModelRoute[]): Promise<{
+    agentKind: CustomMcpListContext['agentKind']; agentDeviceId?: string | null; remoteHostId?: string;
+  } | null>;
+  refreshProviders(): Promise<void>;
+  broadcastChanged(): void;
+  invalidateCodex?(): Promise<void>;
+  getReservedMcpIds?(): string[];
+  storeMcpToken?(mcpId: string, token: string): boolean;
+}
+
+const listContextSchema = z.object({
+  agentKind: z.enum(ALL_MAKER_ENGINE_KINDS),
+  botSessionId: z.string().min(1).optional(),
+  modelChain: z.array(z.object({
+    harness: z.enum(['claude', 'codex', 'pi', 'acp']),
+    agentDeviceId: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/).nullable().optional(),
+    model: z.string().trim().min(1),
+    providerId: z.string().nullable(),
+    effort: z.string(),
+    fastMode: z.union([z.boolean(), z.literal('ultrafast')]),
+  }).refine((route) => route.harness !== 'acp' || normalizeBotModelRoute(route) !== null))
+    .min(1).max(BOT_MODEL_CHAIN_INPUT_MAX).optional(),
+}).refine((value) => value.modelChain === undefined || value.botSessionId !== undefined);
+
+export interface SetupMcpCreateReceipt {
+  configurationSaved: true;
+  token: 'not-requested' | 'saved' | 'failed';
+  refreshError: IpcErrorCode | null;
+}
+let mainProcessMcpSetupCreate: ((input: unknown, token: string | null) => Promise<SetupMcpCreateReceipt>) | null = null;
+
+export function createCustomMcpServerForSetup(input: unknown, token: string | null): Promise<SetupMcpCreateReceipt> {
+  if (!mainProcessMcpSetupCreate) throw new Error('MCP handlers are not registered');
+  return mainProcessMcpSetupCreate(input, token);
+}
+
+let mainProcessMcpCreate: ((input: unknown, token: string | null) => Promise<void>) | null = null;
+
+export function createCustomMcpServerFromMain(input: unknown, token: string | null): Promise<void> {
+  if (!mainProcessMcpCreate) throw new Error('MCP handlers are not registered');
+  return mainProcessMcpCreate(input, token);
+}
+
+export function registerMcpHandlers(registry: IpcHandlerRegistry, deps: McpHandlerDeps): void {
+  registry.handle(MAKER_INVOKE.MCP_DUPLICATES_LIST, async (event) => {
+    assertTrustedAppRendererEvent(event as Parameters<typeof assertTrustedAppRendererEvent>[0]);
+    return deps.listDuplicates?.() ?? { connections: [], complete: false };
+  });
+  registry.handle(MAKER_INVOKE.MCP_DUPLICATES_CHOOSE, async (event, input: unknown) => {
+    assertTrustedAppRendererEvent(event as Parameters<typeof assertTrustedAppRendererEvent>[0]);
+    const parsed = z.object({ id: z.string().regex(/^[a-f0-9]{64}$/),
+      choice: z.enum(['cindy', 'claude', 'both']).nullable() }).strict().safeParse(input);
+    if (!parsed.success) throwIpcError('INVALID_PARAMS', 'Invalid MCP duplicate choice');
+    if (!await deps.chooseDuplicate?.(parsed.data.id, parsed.data.choice)) {
+      throwIpcError('NOT_FOUND', 'MCP connections changed; check the current connections');
+    }
+    deps.broadcastChanged();
+    return { ok: true };
+  });
+  registry.handle(MAKER_INVOKE.MCP_CUSTOM_LIST, async (_event, context: unknown) => {
+    const parsed = context === undefined ? undefined : listContextSchema.safeParse(context);
+    if (parsed && !parsed.success) throwIpcError('INVALID_PARAMS', 'Invalid MCP catalog context');
+    const input = parsed?.data;
+    const runtime = input?.botSessionId
+      ? await deps.resolveBotContext(input.botSessionId, input.modelChain)
+      : input ? { agentKind: input.agentKind } : undefined;
+    if (input?.botSessionId && !runtime) throwIpcError('NOT_FOUND', 'Canonical Bot task not found');
+    const servers = await listCustomMcpServers();
+    if (!runtime) return { servers };
+    const engineKind = runtime.agentKind;
+    const agentKind = engineKind === 'acp' ? 'pi' : engineKind;
+    const catalog = await deps.listMcpServers({ agentKind, remoteHostId: runtime.remoteHostId });
+    const available = new Set(catalog
+      .filter((entry) => entry.source === 'custom' && entry.available !== false)
+      .map((entry) => entry.name));
+    return {
+      agentKind,
+      ...(engineKind === 'acp' && !runtime.agentDeviceId ? { engineKind } : {}),
+      servers: servers.map((server) => ({ ...server, available: available.has(server.id) })),
+    };
+  });
+
+  async function afterChange(): Promise<void> {
+    await deps.refreshProviders();
+    deps.broadcastChanged();
+    try {
+      await deps.invalidateCodex?.();
+    } catch {
+    }
+  }
+
+  async function createConfiguration(input: unknown): Promise<CustomMcpConfig> {
+    const v = validateCustomMcpConfig(input, deps.getReservedMcpIds?.() ?? []);
+    if (!v.ok) throwIpcError(v.code, v.message);
+    const config = input as CustomMcpConfig;
+    if (await customMcpServerExists(config.id)) {
+      throwIpcError('ALREADY_EXISTS', `custom mcp '${config.id}' already exists`);
+    }
+    await createCustomMcpServer(config);
+    return config;
+  }
+
+  async function createServer(input: unknown, token: string | null): Promise<void> {
+    const config = await createConfiguration(input);
+    if (token) deps.storeMcpToken?.(config.id, token);
+    await afterChange();
+  }
+
+  registry.handle(MAKER_INVOKE.MCP_CUSTOM_CREATE, async (_event, input: unknown) => {
+    await createServer(input, null);
+    return { ok: true };
+  });
+  mainProcessMcpCreate = createServer;
+  mainProcessMcpSetupCreate = async (input, token) => {
+    const config = await createConfiguration(input);
+    let tokenResult: SetupMcpCreateReceipt['token'] = 'not-requested';
+    if (token) {
+      try {
+        tokenResult = deps.storeMcpToken?.(config.id, token) === true ? 'saved' : 'failed';
+      } catch {
+        tokenResult = 'failed';
+      }
+    }
+    let refreshError: IpcErrorCode | null = null;
+    try {
+      await afterChange();
+    } catch (error) {
+      refreshError = extractIpcError(error)?.code ?? 'INTERNAL';
+    }
+    return { configurationSaved: true, token: tokenResult, refreshError };
+  };
+
+  registry.handle(MAKER_INVOKE.MCP_CUSTOM_UPDATE, async (_event, input: unknown) => {
+    const v = validateCustomMcpConfig(input, deps.getReservedMcpIds?.() ?? []);
+    if (!v.ok) throwIpcError(v.code, v.message);
+    const config = input as CustomMcpConfig;
+    const updated = await updateCustomMcpServer(config.id, config);
+    if (!updated) throwIpcError('NOT_FOUND', `custom mcp '${config.id}' not found`);
+    await afterChange();
+    return { ok: true };
+  });
+
+  registry.handle(MAKER_INVOKE.MCP_CUSTOM_DELETE, async (_event, mcpId: unknown) => {
+    if (typeof mcpId !== 'string' || mcpId.length === 0) {
+      throwIpcError('INVALID_PARAMS', 'mcpId required');
+    }
+    await deleteCustomMcpServer(mcpId);
+    await afterChange();
+    return { ok: true };
+  });
+
+  registry.handle(MAKER_INVOKE.MCP_CUSTOM_REFRESH, async () => {
+    await afterChange();
+    return { ok: true };
+  });
+}

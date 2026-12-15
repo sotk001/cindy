@@ -1,0 +1,109 @@
+export const MAX_AUTO_LOAD_ATTEMPTS = 5;
+
+export const NO_SCROLL_TOLERANCE_PX = 1;
+
+export const TOP_HISTORY_TRIGGER_PX = 50;
+
+export interface ViewportFillCheckArgs {
+  scrollHeight: number;
+  clientHeight: number;
+  hasMoreMessages: boolean;
+  isLoadingMore: boolean;
+  attemptCount: number;
+  maxAttempts?: number;
+}
+
+export function shouldAutoLoadMoreHistory({
+  scrollHeight,
+  clientHeight,
+  hasMoreMessages,
+  isLoadingMore,
+  attemptCount,
+  maxAttempts = MAX_AUTO_LOAD_ATTEMPTS,
+}: ViewportFillCheckArgs): boolean {
+  if (Math.abs(scrollHeight - clientHeight) > NO_SCROLL_TOLERANCE_PX) return false;
+  if (!hasMoreMessages) return false;
+  if (isLoadingMore) return false;
+  if (attemptCount >= maxAttempts) return false;
+  return true;
+}
+
+export interface ExpandWindowCheckArgs {
+  scrollHeight: number;
+  clientHeight: number;
+  windowAtTop: boolean;
+}
+
+export function shouldAutoExpandRenderWindow({
+  scrollHeight,
+  clientHeight,
+  windowAtTop,
+}: ExpandWindowCheckArgs): boolean {
+  if (Math.abs(scrollHeight - clientHeight) > NO_SCROLL_TOLERANCE_PX) return false;
+  if (windowAtTop) return false;
+  return true;
+}
+
+export type AutoFillAction = 'none' | 'expand-window' | 'load-from-db';
+
+export interface AutoFillDecisionArgs {
+  scrollHeight: number;
+  clientHeight: number;
+  windowAtTop: boolean;
+  hasMoreMessages: boolean;
+  isLoadingMore: boolean;
+  attemptCount: number;
+  maxAttempts?: number;
+}
+
+export type UserIntentFillDecisionArgs = Omit<
+  AutoFillDecisionArgs,
+  'attemptCount' | 'maxAttempts'
+> & {
+  scrollTop: number;
+  triggerDistancePx?: number;
+};
+
+export function decideAutoFillAction({
+  scrollHeight,
+  clientHeight,
+  windowAtTop,
+  hasMoreMessages,
+  isLoadingMore,
+  attemptCount,
+  maxAttempts,
+}: AutoFillDecisionArgs): AutoFillAction {
+  if (shouldAutoExpandRenderWindow({ scrollHeight, clientHeight, windowAtTop })) {
+    return 'expand-window';
+  }
+  if (
+    shouldAutoLoadMoreHistory({
+      scrollHeight,
+      clientHeight,
+      hasMoreMessages,
+      isLoadingMore,
+      attemptCount,
+      maxAttempts,
+    })
+  ) {
+    return 'load-from-db';
+  }
+  return 'none';
+}
+
+export function decideUserIntentFillAction({
+  scrollTop,
+  scrollHeight,
+  clientHeight,
+  windowAtTop,
+  hasMoreMessages,
+  isLoadingMore,
+  triggerDistancePx = TOP_HISTORY_TRIGGER_PX,
+}: UserIntentFillDecisionArgs): AutoFillAction {
+  const unscrollable = Math.abs(scrollHeight - clientHeight) <= NO_SCROLL_TOLERANCE_PX;
+  const parkedNearTop = scrollTop < triggerDistancePx;
+  if (!unscrollable && !parkedNearTop) return 'none';
+  if (!windowAtTop) return 'expand-window';
+  if (hasMoreMessages && !isLoadingMore) return 'load-from-db';
+  return 'none';
+}

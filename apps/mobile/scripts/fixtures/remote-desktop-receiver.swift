@@ -1,0 +1,389 @@
+final class UIApplication {
+  enum State { case active, background }
+  static let shared = UIApplication()
+  var applicationState = State.active
+}
+func RTCInitializeSSL() {}
+protocol RTCPeerConnectionDelegate: AnyObject {}
+protocol RTCDataChannelDelegate: AnyObject {}
+protocol RTCVideoRenderer: AnyObject {
+  func setSize(_ size: CGSize)
+  func renderFrame(_ frame: RTCVideoFrame?)
+}
+final class RTCDefaultVideoEncoderFactory {}
+final class RTCDefaultVideoDecoderFactory {}
+final class RTCPeerConnectionFactory {
+  static var latest: RTCPeerConnection!
+  static var latestConfig: RTCConfiguration!
+  init(encoderFactory: RTCDefaultVideoEncoderFactory, decoderFactory: RTCDefaultVideoDecoderFactory) {}
+  func peerConnection(with: RTCConfiguration, constraints: RTCMediaConstraints, delegate: RTCPeerConnectionDelegate) -> RTCPeerConnection? {
+    let peer = RTCPeerConnection(); peer.delegate = delegate; Self.latest = peer; Self.latestConfig = with; return peer
+  }
+}
+enum RTCSignalingState { case stable }
+enum RTCIceConnectionState: Int { case connected }
+enum RTCIceGatheringState: Int { case gathering, complete }
+enum RTCPeerConnectionState: Int { case new, connected, disconnected, failed, closed }
+final class RTCIceCandidateErrorEvent { var errorCode = 701; var url = "stun:test.invalid:3478" }
+final class RTCConfiguration {
+  enum Semantics { case unifiedPlan }
+  enum BundlePolicy { case balanced, maxBundle }
+  enum IceTransportPolicy { case all, relay }
+  var bundlePolicy = BundlePolicy.balanced
+  var iceTransportPolicy = IceTransportPolicy.all
+  var sdpSemantics = Semantics.unifiedPlan
+  var iceServers: [RTCIceServer] = []
+}
+final class RTCIceServer {
+  let urls: [String]
+  let username: String?
+  let credential: String?
+  init(urlStrings: [String], username: String?, credential: String?) {
+    self.urls = urlStrings; self.username = username; self.credential = credential
+  }
+}
+final class RTCMediaConstraints {
+  init(mandatoryConstraints: [String: String]?, optionalConstraints: [String: String]?) {}
+}
+final class RTCSessionDescription {
+  enum Kind { case offer, answer }
+  let sdp: String
+  init(type: Kind, sdp: String) { self.sdp = sdp }
+}
+final class RTCRtpTransceiverInit {
+  enum Direction { case recvOnly }
+  var direction = Direction.recvOnly
+}
+class RTCMediaStreamTrack {}
+final class RTCAudioTrack: RTCMediaStreamTrack { var isEnabled = false }
+final class RTCVideoFrame {}
+final class RTCVideoTrack: RTCMediaStreamTrack {
+  var sink: RTCVideoRenderer?
+  func add(_ sink: RTCVideoRenderer) { self.sink = sink }
+  func remove(_ sink: RTCVideoRenderer) { self.sink = nil }
+}
+final class RTCRtpTransceiver {
+  final class Receiver { var track: RTCMediaStreamTrack? }
+  let receiver = Receiver()
+  var codecPreferences: [RTCRtpCodecCapability] = []
+  func setCodecPreferences(_ codecs: [RTCRtpCodecCapability]?, error: ()) throws { codecPreferences = codecs ?? [] }
+}
+final class RTCRtpCodecCapability {
+  let name: String; let parameters: [String: String]
+  init(_ name: String, _ parameters: [String: String] = [:]) { self.name = name; self.parameters = parameters }
+}
+final class RTCRtpCapabilities { var codecs: [RTCRtpCodecCapability] = [] }
+let kRTCMediaStreamTrackKindVideo = "video"
+extension RTCPeerConnectionFactory {
+  static let capabilities = [RTCRtpCodecCapability("VP8"), RTCRtpCodecCapability("rtx"),
+    RTCRtpCodecCapability("H264", ["packetization-mode": "0"]), RTCRtpCodecCapability("H264", ["packetization-mode": "1"]),
+    RTCRtpCodecCapability("VP9"), RTCRtpCodecCapability("red")]
+  func rtpReceiverCapabilities(forKind: String) -> RTCRtpCapabilities {
+    let value = RTCRtpCapabilities(); value.codecs = Self.capabilities; return value
+  }
+}
+final class RTCMediaStream {}
+final class RTCDataChannelConfiguration {}
+final class RTCDataBuffer {
+  let data: Data; let isBinary: Bool
+  init(data: Data, isBinary: Bool) { self.data = data; self.isBinary = isBinary }
+}
+final class RTCDataChannel {
+  enum State { case open, closed }
+  weak var delegate: RTCDataChannelDelegate?
+  var readyState = State.open
+  var bufferedAmount = 0
+  var sent: [Data] = []
+  var closes = 0
+  func sendData(_ data: RTCDataBuffer) -> Bool { sent.append(data.data); return true }
+  func close() { closes += 1; readyState = .closed }
+}
+final class RTCIceCandidate {
+  let sdp: String; let sdpMLineIndex: Int32; let sdpMid: String?
+  init(sdp: String, sdpMLineIndex: Int32, sdpMid: String?) {
+    self.sdp = sdp; self.sdpMLineIndex = sdpMLineIndex; self.sdpMid = sdpMid
+  }
+}
+final class RTCStatistics {
+  var type = ""; var values: [String: Any] = [:]; var timestamp_us = 0.0; var id = ""
+}
+final class RTCStatisticsReport { var statistics: [String: RTCStatistics] = [:] }
+final class RTCPeerConnection {
+  enum Media { case video, audio }
+  weak var delegate: RTCPeerConnectionDelegate?
+  var localDescription: RTCSessionDescription?
+  var remoteDescription: RTCSessionDescription?
+  var iceGatheringState = RTCIceGatheringState.complete
+  var connectionState = RTCPeerConnectionState.new
+  let channel = RTCDataChannel()
+  var offerCallback: ((RTCSessionDescription?, Error?) -> Void)?
+  var answerCallback: ((Error?) -> Void)?
+  var candidateCallbacks: [(Error?) -> Void] = []
+  var closes = 0
+  var answers = 0
+  var transceivers: [Media: RTCRtpTransceiver] = [:]
+  func addTransceiver(of media: Media, init: RTCRtpTransceiverInit) -> RTCRtpTransceiver? {
+    let value = RTCRtpTransceiver(); transceivers[media] = value; return value
+  }
+  func dataChannel(forLabel: String, configuration: RTCDataChannelConfiguration) -> RTCDataChannel? { channel }
+  func offer(for: RTCMediaConstraints, completionHandler: @escaping (RTCSessionDescription?, Error?) -> Void) { offerCallback = completionHandler }
+  func setLocalDescription(_ description: RTCSessionDescription, completionHandler: @escaping (Error?) -> Void) { localDescription = description; completionHandler(nil) }
+  func setRemoteDescription(_ description: RTCSessionDescription, completionHandler: @escaping (Error?) -> Void) { answers += 1; remoteDescription = description; answerCallback = completionHandler }
+  func add(_ candidate: RTCIceCandidate, completionHandler: @escaping (Error?) -> Void) { candidateCallbacks.append(completionHandler) }
+  var statsReport = RTCStatisticsReport()
+  func statistics(_ completionHandler: @escaping (RTCStatisticsReport) -> Void) { completionHandler(statsReport) }
+  func close() { closes += 1; connectionState = .closed }
+}
+
+@main
+struct ReceiverTests {
+  static func drain(_ seconds: Double = 0.02) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+  static func main() {
+    func message(_ receiver: RemoteDesktopReceiver, _ type: String, _ data: [String: Any] = [:]) -> [String: Any] {
+      data.merging(["type": type, "epoch": receiver.epoch, "attemptId": receiver.attempt]) { _, value in value }
+    }
+    func start() -> (RemoteDesktopReceiver, RTCPeerConnection) {
+      let receiver = RemoteDesktopReceiver(epoch: "lease", audio: false, trickle: true, net: ["disconnectedMs": 30.0])
+      receiver.receive(message(receiver, "iceConfig"))
+      return (receiver, RTCPeerConnectionFactory.latest)
+    }
+    let bridge = RemoteDesktopReceiver(epoch: "lease", audio: false, trickle: true, net: [:])
+    bridge.receive(message(bridge, "iceConfig", ["iceServers": [
+      ["urls": ["turn:first.test:3478"], "username": "unit", "credential": "placeholder"],
+      ["urls": ["turns:second.test:5349?transport=tcp"], "username": "unit", "credential": "placeholder"],
+    ]]))
+    let applied = RTCPeerConnectionFactory.latestConfig!
+    assert(applied.bundlePolicy == .maxBundle)
+    assert(applied.iceTransportPolicy == .all)
+    assert(applied.iceServers.map(\.urls) == [["turn:first.test:3478"], ["turns:second.test:5349?transport=tcp"]])
+    assert(applied.iceServers.allSatisfy { $0.username == "unit" && $0.credential == "placeholder" })
+    bridge.stop()
+    let relayBridge = RemoteDesktopReceiver(epoch: "lease", audio: false, trickle: true, net: [:])
+    relayBridge.receive(message(relayBridge, "iceConfig", [
+      "iceTransportPolicy": "relay",
+      "iceServers": [["urls": ["turn:first.test:3478"], "username": "unit", "credential": "placeholder"]],
+    ]))
+    assert(RTCPeerConnectionFactory.latestConfig!.iceTransportPolicy == .relay)
+    relayBridge.stop()
+    let (old, oldPeer) = start()
+    assert(oldPeer.transceivers[.video]!.codecPreferences.map { "\($0.name)\($0.parameters["packetization-mode"] ?? "")" }
+      == ["H2641", "H2640", "VP8", "rtx", "VP9", "red"])
+    assert(oldPeer.transceivers[.audio]!.codecPreferences.isEmpty)
+    old.stop(); old.stop()
+    assert(oldPeer.closes == 1 && oldPeer.channel.closes == 1)
+    let (current, peer) = start()
+    current.receive(message(old, "answer", ["sdp": "stale"]))
+    current.receive(message(old, "fallback"))
+    assert(peer.answers == 0 && peer.closes == 0)
+    var events: [String] = []
+    current.emit = { events.append($0["type"] as! String) }
+    oldPeer.offerCallback?(RTCSessionDescription(type: .offer, sdp: "late"), nil)
+    drain()
+    assert(events.isEmpty && oldPeer.localDescription == nil)
+    current.receive(message(current, "answer", ["sdp": "answer"]))
+    current.peerConnection(peer, didChange: RTCPeerConnectionState.disconnected)
+    drain()
+    current.stop(); let count = events.count
+    peer.answerCallback?(nil); drain(0.06)
+    assert(events.count == count && peer.closes == 1)
+
+    let (ice, icePeer) = start()
+    var iceEvents: [[String: Any]] = []
+    ice.emit = { iceEvents.append($0) }
+    ice.receive(message(ice, "answer", ["sdp": "answer"]))
+    icePeer.answerCallback?(nil); drain()
+    let exchange = iceEvents.first { $0["type"] as? String == "ice" }!["exchangeId"] as! Int
+    let candidate: [String: Any] = ["candidate": "candidate:one", "sdpMLineIndex": Double(0)]
+    ice.receive(message(old, "ice", ["exchangeId": exchange, "candidates": [candidate], "next": 1]))
+    assert(icePeer.candidateCallbacks.isEmpty)
+    ice.receive(message(ice, "ice", ["exchangeId": exchange + 1, "candidates": [candidate], "next": 1]))
+    assert(icePeer.candidateCallbacks.isEmpty)
+    ice.receive(message(ice, "ice", ["exchangeId": Double(exchange), "candidates": [candidate], "next": Double(1)]))
+    assert(icePeer.candidateCallbacks.count == 1)
+    ice.stop(); let iceCount = iceEvents.count
+    icePeer.candidateCallbacks[0](nil); drain()
+    assert(iceEvents.count == iceCount)
+
+    let (numeric, numericPeer) = start()
+    var numericEvents: [[String: Any]] = []
+    numeric.emit = { numericEvents.append($0) }
+    numeric.peerConnection(numericPeer, didGenerate: RTCIceCandidate(sdp: "candidate:local", sdpMLineIndex: 0, sdpMid: "0"))
+    drain()
+    numeric.receive(message(numeric, "answer", ["sdp": "answer"]))
+    numericPeer.answerCallback?(nil); drain()
+    let sent = numericEvents.first { $0["type"] as? String == "ice" }!
+    let numericID = Double(sent["exchangeId"] as! Int)
+    numeric.receive(message(numeric, "ice", ["exchangeId": numericID, "candidates": [candidate], "next": Double(1)]))
+    assert(numericPeer.candidateCallbacks.count == 1)
+    numericPeer.candidateCallbacks[0](nil); drain(0.3)
+    let next = numericEvents.last { $0["type"] as? String == "ice" }!
+    assert(next["after"] as? Int == 1)
+    assert((next["candidates"] as? [[String: Any]])?.isEmpty == true)
+    numericPeer.connectionState = .connected
+    assert(numeric.sendInput(["sequence": Double(1), "events": [["type": "move"]]]))
+    assert(!numeric.sendInput(["sequence": true, "events": [["type": "move"]]]))
+    assert(!numeric.sendInput(["sequence": 1.5, "events": [["type": "move"]]]))
+    numeric.stop()
+
+    let slowConfig = RemoteDesktopReceiver(epoch: "slow", audio: false, trickle: true, net: ["iceConfigMs": 8_000.0])
+    let beforeConfig = RTCPeerConnectionFactory.latest
+    slowConfig.begin(fallbackServers: [])
+    drain(3.6)
+    assert(RTCPeerConnectionFactory.latest === beforeConfig)
+    slowConfig.receive(message(slowConfig, "iceConfig"))
+    assert(RTCPeerConnectionFactory.latest !== beforeConfig)
+    slowConfig.stop()
+
+    let (frames, framePeer) = start()
+    let transceiver = RTCRtpTransceiver()
+    let track = RTCVideoTrack()
+    transceiver.receiver.track = track
+    var rendered = 0
+    frames.onFrame = { _ in rendered += 1; return true }
+    frames.peerConnection(framePeer, didStartReceivingOn: transceiver); drain()
+    let sink = track.sink!
+    sink.renderFrame(RTCVideoFrame()); drain()
+    assert(rendered == 1)
+    sink.renderFrame(RTCVideoFrame())
+    frames.stop(); drain()
+    assert(rendered == 1 && track.sink == nil)
+
+    let (view, viewPeer) = start()
+    var presenting = false; var authorized = false
+    view.isPresenting = { presenting }; view.isPresentationAuthorized = { authorized }
+    UIApplication.shared.applicationState = .background
+    let ping = RTCDataBuffer(data: Data("{\"type\":\"viewPing\",\"challenge\":\"nonce\"}".utf8), isBinary: false)
+    view.dataChannel(viewPeer.channel, didReceiveMessageWith: ping); drain()
+    assert(viewPeer.channel.sent.isEmpty)
+    authorized = true; view.replyToViewChallenge(); assert(viewPeer.channel.sent.isEmpty)
+    authorized = false
+    presenting = true; view.replyToViewChallenge(); assert(viewPeer.channel.sent.isEmpty)
+    authorized = true; view.replyToViewChallenge(); view.replyToViewChallenge()
+    assert(viewPeer.channel.sent == [Data("nonce".utf8)])
+    authorized = false; view.dataChannel(viewPeer.channel, didReceiveMessageWith: ping); drain()
+    view.stop(); authorized = true; view.replyToViewChallenge()
+    assert(viewPeer.channel.sent.count == 1)
+    UIApplication.shared.applicationState = .active
+
+    let (recovered, recoveredPeer) = start()
+    recovered.peerConnection(recoveredPeer, didChange: RTCPeerConnectionState.disconnected)
+    recoveredPeer.connectionState = .connected
+    recovered.peerConnection(recoveredPeer, didChange: RTCPeerConnectionState.connected); drain(0.06)
+    assert(recoveredPeer.closes == 0); recovered.stop()
+    let (failed, failedPeer) = start()
+    var failures = 0
+    failed.emit = { if $0["type"] as? String == "fallback" { failures += 1 } }
+    failed.peerConnection(failedPeer, didChange: RTCPeerConnectionState.disconnected); drain(0.08)
+    assert(failures == 1 && failedPeer.closes == 1)
+    failed.stop(); assert(failedPeer.closes == 1)
+    let (measured, measuredPeer) = start()
+    measuredPeer.connectionState = .connected
+    var samples: [[String: Any]] = []
+    measured.emit = { if $0["type"] as? String == "network" { samples.append($0) } }
+    func sample(_ us: Double, _ frames: Int, _ received: Int, _ lost: Int) {
+      let rtp = RTCStatistics(); rtp.type = "inbound-rtp"; rtp.id = "stream"; rtp.timestamp_us = us
+      rtp.values = ["kind": "video", "framesDecoded": NSNumber(value: frames),
+                    "packetsReceived": NSNumber(value: received), "packetsLost": NSNumber(value: lost)]
+      let transport = RTCStatistics(); transport.type = "transport"
+      transport.values = ["selectedCandidatePairId": "pair"]
+      let pair = RTCStatistics(); pair.id = "pair"; pair.type = "candidate-pair"
+      measuredPeer.statsReport.statistics = ["stream": rtp, "transport": transport, "pair": pair]
+      drain(1.04)
+    }
+    sample(1_000_000, 13, 0, -2)
+    assert(samples.last?["type"] as? String == "network" && samples.last?["decodedFps"] == nil)
+    sample(2_500_000, 15, 99, -1)
+    assert(samples.last?["decodedFps"] as? Double == 4.0 / 3.0)
+    assert(samples.last?["packetLossPercent"] as? Double == 1)
+    sample(3_500_000, 15, 100, -2)
+    assert(samples.last?["decodedFps"] as? Double == 0 && samples.last?["packetLossPercent"] == nil)
+    measured.resetStats()
+    sample(4_500_000, 16, 101, -2)
+    assert(samples.last?["decodedFps"] == nil && samples.last?["packetLossPercent"] == nil)
+    measured.stop()
+
+    let filtered = RemoteDesktopReceiver(epoch: "lease", audio: false, trickle: true, net: ["pollMs": 20.0], diagnostics: true)
+    var filteredEvents: [[String: Any]] = []
+    filtered.emit = { filteredEvents.append($0) }
+    filtered.receive(message(filtered, "iceConfig", [
+      "iceTransportPolicy": "all",
+      "iceServers": [["urls": ["turn:first.test:3478"], "username": "unit", "credential": "placeholder"]],
+    ]))
+    let filteredPeer = RTCPeerConnectionFactory.latest!
+    let skippedCandidates = [
+      "candidate:1 1 udp 2122260223 169.254.49.51 60254 typ host generation 0",
+      "candidate:2 1 tcp 1518280447 169.254.182.221 9 typ host tcptype active",
+      "candidate:3 1 udp 2122260223 fe80::b6:9199:a91:9a4c 51234 typ host",
+      "candidate:4 1 udp 2122260223 FEBF::1%en15 51234 typ host",
+      "candidate:5 1 udp 2122260223 ::ffff:169.254.10.2 51234 typ host",
+    ]
+    let keptCandidates = [
+      "candidate:10 1 udp 2122063615 192.168.68.59 62232 typ host generation 0",
+      "candidate:11 1 udp 2121801471 100.82.251.65 57013 typ host generation 0",
+      "candidate:12 1 udp 2122199807 fd7a:115c:a1e0::1601:bdb5 38403 typ host",
+      "candidate:13 1 udp 2122260223 240e:3b7:1::10 5353 typ host",
+      "candidate:14 1 udp 1685855999 169.254.1.2 5000 typ srflx raddr 192.168.68.59 rport 5000",
+      "candidate:15 1 udp 41885439 101.132.33.83 54321 typ relay raddr 169.254.49.51 rport 60254",
+      "candidate:16 1 udp 2122260223 169.254.300.1 5000 typ host",
+      "candidate:17 1 udp 2122260223 fec0::1 5000 typ host",
+    ]
+    for sdp in skippedCandidates + keptCandidates {
+      filtered.peerConnection(filteredPeer, didGenerate: RTCIceCandidate(sdp: sdp, sdpMLineIndex: 0, sdpMid: "0"))
+    }
+    for i in 0..<125 {
+      filtered.peerConnection(
+        filteredPeer,
+        didGenerate: RTCIceCandidate(
+          sdp: "candidate:\(100 + i) 1 udp 2122063615 192.168.68.96 \(20000 + i) typ host",
+          sdpMLineIndex: 0,
+          sdpMid: "0"
+        )
+      )
+    }
+    drain()
+    assert(filteredPeer.closes == 0)
+    assert(!filteredEvents.contains { $0["type"] as? String == "fallback" })
+    filtered.receive(message(filtered, "answer", ["sdp": "answer"]))
+    filteredPeer.answerCallback?(nil); drain()
+    var sentCandidates: [[String: Any]] = []
+    for _ in 0..<10 {
+      guard let iceReq = filteredEvents.last(where: { $0["type"] as? String == "ice" }),
+            let id = iceReq["exchangeId"] as? Int,
+            let batch = iceReq["candidates"] as? [[String: Any]] else { break }
+      sentCandidates.append(contentsOf: batch)
+      let prevCount = filteredEvents.count
+      filtered.receive(message(filtered, "ice", ["exchangeId": Double(id), "candidates": [], "next": Double(0)]))
+      drain(0.05)
+      if batch.isEmpty || filteredEvents.count == prevCount { break }
+    }
+    assert(sentCandidates.count == 128)
+    let sentSdps = sentCandidates.compactMap { $0["candidate"] as? String }
+    for skipped in skippedCandidates { assert(!sentSdps.contains(skipped)) }
+    for kept in keptCandidates { assert(sentSdps.contains(kept)) }
+    let diagEvents = filteredEvents.filter { $0["type"] as? String == "rtcDiagnostic" }
+    let appliedDiag = diagEvents.first { $0["stage"] as? String == "config-applied" }!
+    assert(appliedDiag["transportPolicy"] as? String == "all")
+    let latestDiag = diagEvents.last!
+    assert(latestDiag["local_link_local"] as? Int == skippedCandidates.count)
+    assert(latestDiag["local_capped"] as? Int == 5)
+    filteredPeer.connectionState = .connected
+    let transportStat = RTCStatistics(); transportStat.type = "transport"; transportStat.id = "t"
+    transportStat.values = ["selectedCandidatePairId": "p"]
+    let pairStat = RTCStatistics(); pairStat.type = "candidate-pair"; pairStat.id = "p"
+    pairStat.values = ["localCandidateId": "lc", "remoteCandidateId": "rc", "currentRoundTripTime": 0.042]
+    let localCand = RTCStatistics(); localCand.type = "local-candidate"; localCand.id = "lc"
+    localCand.values = ["candidateType": "relay", "networkType": "cellular", "protocol": "udp", "relayProtocol": "udp"]
+    let remoteCand = RTCStatistics(); remoteCand.type = "remote-candidate"; remoteCand.id = "rc"
+    remoteCand.values = ["candidateType": "prflx"]
+    filteredPeer.statsReport.statistics = ["t": transportStat, "p": pairStat, "lc": localCand, "rc": remoteCand]
+    drain(1.04)
+    let pairDiag = filteredEvents.last { $0["type"] as? String == "rtcDiagnostic" && $0["stage"] as? String == "selected-pair" }!
+    assert(pairDiag["localKind"] as? String == "relay")
+    assert(pairDiag["remoteKind"] as? String == "prflx")
+    assert(pairDiag["localNetwork"] as? String == "cellular")
+    assert(pairDiag["protocol"] as? String == "udp")
+    assert(pairDiag["relayProtocol"] as? String == "udp")
+    filtered.stop()
+    print("Receiver lifecycle and network sampling tests passed")
+  }
+}

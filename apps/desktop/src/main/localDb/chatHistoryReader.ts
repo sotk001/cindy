@@ -1,0 +1,462 @@
+import { and, asc, desc, eq, gt, gte, lt, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
+
+import type { HistoryCompanion } from '@cindy/mcps';
+import { historyCompanionJson, parseHistoryCompanion, teammateHistoryFilter } from './historyCompanion';
+import { getDbClient } from './client/current';
+import { historyPageWithinBudget } from './historyPageBudget';
+import { sessions, messages } from './schema';
+import { fetchMessageCounts } from './messageCounts.js';
+import { messageToCamel } from './mapper';
+import { parseOrcaRemoteLead, type OrcaRemoteLead } from '../../shared/orcaRemoteWorker.js';
+import { parseSessionCreatedBy, type SessionCreatedBy } from '../../shared/sessionOrigin.js';
+import { remoteVisibleSessionSql } from './ipc/botRemoteVisibility.js';
+import {
+  managedDialogueRootLikePatterns,
+  normalizeHistoryWorkingDir,
+  resolveStoredWorkingDirCandidates,
+} from './workingDirHistoryFilter';
+
+const messageRowid = sql<number>`"messages"."rowid"`;
+
+function remoteOrcaHistoryIdentity(raw: unknown): { orcaRemoteLead?: OrcaRemoteLead } {
+  const lead = parseOrcaRemoteLead(raw);
+  return lead ? { orcaRemoteLead: lead } : {};
+}
+
+function sessionCreatedByHistoryIdentity(raw: unknown): { createdBySession?: SessionCreatedBy } {
+  const origin = parseSessionCreatedBy(raw);
+  return origin ? { createdBySession: origin } : {};
+}
+
+export type HistoryOrder = 'asc' | 'desc';
+export type HistoryAgentKind = 'cc' | 'codex' | 'pi' | 'acp';
+
+export interface HistoryCursor {
+  createdAt: number;
+  id: string;
+  rowid?: number;
+}
+
+export interface HistoryPage<T> {
+  items: T[];
+  nextCursor: HistoryCursor | null;
+  hasMore: boolean;
+}
+
+export interface ListWorkdirsParams {
+  sessionIds?: string[] | null;
+  limit: number;
+  cursor: HistoryCursor | null;
+  order: HistoryOrder;
+}
+
+export interface WorkdirAggregate {
+  workingDir: string;
+  sessionCount: number;
+  firstSessionAt: number;
+  lastSessionAt: number;
+  agentKinds: string[];
+}
+
+export async function listWorkdirsForHistory(
+  params: ListWorkdirsParams,
+): Promise<HistoryPage<WorkdirAggregate>> {
+  const scopedSessionIds = params.sessionIds ?? null;
+  if (scopedSessionIds !== null && scopedSessionIds.length === 0) {
+    return { items: [], nextCursor: null, hasMore: false };
+  }
+  const db = getDbClient().drizzle;
+  const orderFn = params.order === 'asc' ? asc : desc;
+  const lastTs = sql<number>`MAX(${sessions.createdAt})`;
+  const firstTs = sql<number>`MIN(${sessions.createdAt})`;
+  const cnt = sql<number>`COUNT(*)`;
+  const kinds = sql<string>`GROUP_CONCAT(DISTINCT ${sessions.agentKind})`;
+
+  const baseConds = [ne(sessions.status, 'deleted'), isNotNull(sessions.workingDir)];
+  if (scopedSessionIds !== null) baseConds.push(inArray(sessions.id, scopedSessionIds));
+  for (const pattern of managedDialogueRootLikePatterns()) {
+    baseConds.push(sql`${sessions.workingDir} NOT LIKE ${pattern} ESCAPE '!'`);
+  }
+
+  const rows = await db
+    .select({
+      workingDir: sessions.workingDir,
+      sessionCount: cnt,
+      firstSessionAt: firstTs,
+      lastSessionAt: lastTs,
+      agentKinds: kinds,
+    })
+    .from(sessions)
+    .where(and(...baseConds))
+    .groupBy(sessions.workingDir)
+    .orderBy(orderFn(lastTs), orderFn(sessions.workingDir));
+
+  const merged = new Map<string, WorkdirAggregate>();
+  for (const r of rows) {
+    const key = normalizeHistoryWorkingDir(r.workingDir) ?? (r.workingDir as string);
+    const agentKinds = (r.agentKinds ?? '').split(',').filter((s) => s.length > 0);
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, {
+        workingDir: key,
+        sessionCount: Number(r.sessionCount),
+        firstSessionAt: Number(r.firstSessionAt),
+        lastSessionAt: Number(r.lastSessionAt),
+        agentKinds,
+      });
+      continue;
+    }
+    existing.sessionCount += Number(r.sessionCount);
+    existing.firstSessionAt = Math.min(existing.firstSessionAt, Number(r.firstSessionAt));
+    existing.lastSessionAt = Math.max(existing.lastSessionAt, Number(r.lastSessionAt));
+    existing.agentKinds = [...new Set([...existing.agentKinds, ...agentKinds])];
+  }
+  const compareDir = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+  const ordered = [...merged.values()].sort((a, b) => {
+    const byTime = params.order === 'asc'
+      ? a.lastSessionAt - b.lastSessionAt
+      : b.lastSessionAt - a.lastSessionAt;
+    if (byTime !== 0) return byTime;
+    return params.order === 'asc'
+      ? compareDir(a.workingDir, b.workingDir)
+      : compareDir(b.workingDir, a.workingDir);
+  });
+  const afterCursor = params.cursor
+    ? ordered.filter((item) => params.order === 'asc'
+      ? item.lastSessionAt > params.cursor!.createdAt ||
+        (item.lastSessionAt === params.cursor!.createdAt && item.workingDir > params.cursor!.id)
+      : item.lastSessionAt < params.cursor!.createdAt ||
+        (item.lastSessionAt === params.cursor!.createdAt && item.workingDir < params.cursor!.id))
+    : ordered;
+  const hasMore = afterCursor.length > params.limit;
+  const items = hasMore ? afterCursor.slice(0, params.limit) : afterCursor;
+  const last = items[items.length - 1];
+  const nextCursor: HistoryCursor | null = hasMore && last
+    ? { createdAt: last.lastSessionAt, id: last.workingDir }
+    : null;
+  return { items, nextCursor, hasMore };
+}
+
+export interface ListSessionsParams {
+  teammateId?: string;
+  source?: string;
+  timeField?: 'created' | 'activity';
+  remoteVisibleOnly?: boolean;
+  sessionIds?: string[] | null;
+  workdir: string | null;
+  fromMs: number | null;
+  toMs: number | null;
+  agentKind: HistoryAgentKind | null;
+  includeDeleted: boolean;
+  limit: number;
+  cursor: HistoryCursor | null;
+  order: HistoryOrder;
+}
+
+export interface SessionSummary {
+  pinnedAt: number | null;
+  hiddenAt: number | null;
+  lastActivityAt: number;
+  companion: HistoryCompanion | null;
+  id: string;
+  title: string;
+  workingDir: string | null;
+  agentKind: string;
+  workspaceKind: string;
+  model: string;
+  status: string;
+  source: string;
+  orcaRole: string | null;
+  orcaRemoteLead?: OrcaRemoteLead;
+  createdBySession?: SessionCreatedBy;
+  parentSessionId: string | null;
+  createdAt: number;
+  updatedAt: number;
+  userSendAt: number | null;
+  messageCount: number;
+}
+
+export async function listSessionsForHistory(
+  params: ListSessionsParams,
+): Promise<HistoryPage<SessionSummary>> {
+  const scopedSessionIds = params.sessionIds ?? null;
+  if (scopedSessionIds !== null && scopedSessionIds.length === 0) {
+    return { items: [], nextCursor: null, hasMore: false };
+  }
+  const db = getDbClient().drizzle;
+  const orderFn = params.order === 'asc' ? asc : desc;
+
+  const lastActivityAt = sql<number>`MAX(${sessions.createdAt}, ${sessions.updatedAt}, COALESCE(${sessions.userSendAt}, 0))`;
+  const time = params.timeField === 'activity' ? lastActivityAt : sql<number>`${sessions.createdAt}`;
+  const conds = [];
+  if (params.teammateId) conds.push(teammateHistoryFilter(sql`${sessions.id}`, params.teammateId));
+  if (params.source) conds.push(sql`${sessions.source} = ${params.source}`);
+  if (params.remoteVisibleOnly) conds.push(sql.raw(remoteVisibleSessionSql('sessions')));
+  if (scopedSessionIds !== null) conds.push(inArray(sessions.id, scopedSessionIds));
+  if (!params.includeDeleted) conds.push(ne(sessions.status, 'deleted'));
+  if (params.workdir !== null) {
+    const candidates = await resolveStoredWorkingDirCandidates(params.workdir);
+    if (candidates.length === 0) return { items: [], nextCursor: null, hasMore: false };
+    conds.push(inArray(sessions.workingDir, candidates));
+  }
+  if (params.fromMs !== null) conds.push(gte(time, params.fromMs));
+  if (params.toMs !== null) conds.push(lt(time, params.toMs));
+  if (params.agentKind !== null) conds.push(eq(sessions.agentKind, params.agentKind));
+
+  if (params.cursor) {
+    const { createdAt: c, id } = params.cursor;
+    if (params.order === 'desc') {
+      conds.push(
+        or(lt(time, c), and(eq(time, c), lt(sessions.id, id))),
+      );
+    } else {
+      conds.push(
+        or(
+          sql`${time} > ${c}`,
+          and(eq(time, c), sql`${sessions.id} > ${id}`),
+        ),
+      );
+    }
+  }
+
+  const fetchLimit = params.limit + 1;
+
+  const sessionRows = await db
+    .select({
+      lastActivityAt,
+      companionJson: historyCompanionJson(sql`${sessions.id}`),
+      id: sessions.id,
+      title: sessions.title,
+      workingDir: sessions.workingDir,
+      agentKind: sessions.agentKind,
+      workspaceKind: sessions.workspaceKind,
+      model: sessions.model,
+      status: sessions.status,
+      pinnedAt: sessions.pinnedAt,
+      hiddenAt: sessions.hiddenAt,
+      source: sessions.source,
+      orcaRole: sessions.orcaRole,
+      orcaRemoteLead: sessions.orcaRemoteLead,
+      createdBySession: sessions.createdBySession,
+      parentSessionId: sessions.parentSessionId,
+      createdAt: sessions.createdAt,
+      updatedAt: sessions.updatedAt,
+      userSendAt: sessions.userSendAt,
+    })
+    .from(sessions)
+    .where(and(...conds))
+    .orderBy(orderFn(time), orderFn(sessions.id))
+    .limit(fetchLimit);
+
+  const sliced = sessionRows.slice(0, params.limit);
+
+  const countMap = await fetchMessageCounts(db, sliced.map(session => session.id));
+
+  const items: SessionSummary[] = historyPageWithinBudget(sliced.map((r) => ({
+    lastActivityAt: r.lastActivityAt,
+    companion: parseHistoryCompanion(r.companionJson),
+    id: r.id,
+    title: r.title,
+    workingDir: r.workingDir,
+    agentKind: r.agentKind,
+    workspaceKind: r.workspaceKind,
+    model: r.model,
+    status: r.status,
+    pinnedAt: r.pinnedAt,
+    hiddenAt: r.hiddenAt,
+    source: r.source,
+    orcaRole: r.orcaRole,
+    ...remoteOrcaHistoryIdentity(r.orcaRemoteLead),
+    ...sessionCreatedByHistoryIdentity(r.createdBySession),
+    parentSessionId: r.parentSessionId,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    userSendAt: r.userSendAt,
+    messageCount: countMap.get(r.id) ?? 0,
+  })));
+  const hasMore = sessionRows.length > items.length;
+  const last = items[items.length - 1];
+  const nextCursor: HistoryCursor | null = hasMore && last
+    ? { createdAt: params.timeField === 'activity' ? last.lastActivityAt : last.createdAt, id: last.id }
+    : null;
+  return { items, nextCursor, hasMore };
+}
+
+export type HistoryRole =
+  | 'user'
+  | 'assistant'
+  | 'tool_use'
+  | 'tool_result'
+  | 'ask_user'
+  | 'plan_review'
+  | 'thinking'
+  | 'error';
+
+export interface GetMessagesParams {
+  sessionIds: string[] | null;
+  workdir: string | null;
+  fromMs: number | null;
+  toMs: number | null;
+  agentKind: HistoryAgentKind | null;
+  roles: HistoryRole[] | null;
+  pluginProgressInputId?: string;
+  includeRewound: boolean;
+  limit: number;
+  cursor: HistoryCursor | null;
+  order: HistoryOrder;
+}
+
+export interface HistoryMessage {
+  id: string;
+  clientId?: string;
+  sessionId: string;
+  sessionWorkingDir: string | null;
+  sessionAgentKind: string;
+  sessionTitle: string;
+  role: string;
+  content: unknown;
+  toolUseId: string | null;
+  agentMeta: unknown;
+  createdAt: number;
+  rewindAt: number | null;
+}
+
+const MAX_WORKDIR_SESSION_RESOLUTION = 5000;
+
+export async function getMessagesForHistory(
+  params: GetMessagesParams,
+): Promise<HistoryPage<HistoryMessage>> {
+  if (params.sessionIds !== null && params.sessionIds.length === 0) {
+    return { items: [], nextCursor: null, hasMore: false };
+  }
+  const db = getDbClient().drizzle;
+  const orderFn = params.order === 'asc' ? asc : desc;
+
+  let sessionIdsToFilter = params.sessionIds;
+  let dropSessionTableConds = false;
+  const workdirCandidates =
+    params.workdir !== null ? await resolveStoredWorkingDirCandidates(params.workdir) : null;
+  if (workdirCandidates !== null && workdirCandidates.length === 0) {
+    return { items: [], nextCursor: null, hasMore: false };
+  }
+  if (params.workdir !== null || params.agentKind !== null) {
+    const sessionConds = [];
+    if (workdirCandidates !== null) {
+      sessionConds.push(inArray(sessions.workingDir, workdirCandidates));
+    }
+    if (params.agentKind !== null) sessionConds.push(eq(sessions.agentKind, params.agentKind));
+    if (sessionIdsToFilter !== null && sessionIdsToFilter.length > 0) {
+      sessionConds.push(inArray(sessions.id, sessionIdsToFilter));
+    }
+    const sessionRows = await db
+      .select({ id: sessions.id })
+      .from(sessions)
+      .where(and(...sessionConds))
+      .limit(MAX_WORKDIR_SESSION_RESOLUTION + 1);
+    if (sessionRows.length <= MAX_WORKDIR_SESSION_RESOLUTION) {
+      const ids = sessionRows.map((r) => r.id);
+      if (ids.length === 0) {
+        return { items: [], nextCursor: null, hasMore: false };
+      }
+      sessionIdsToFilter = ids;
+      dropSessionTableConds = true;
+    }
+  }
+
+  const conds = [];
+  if (!params.includeRewound) conds.push(isNull(messages.rewindAt));
+  if (sessionIdsToFilter !== null && sessionIdsToFilter.length > 0) {
+    conds.push(inArray(messages.sessionId, sessionIdsToFilter));
+  }
+  if (!dropSessionTableConds) {
+    if (workdirCandidates !== null) {
+      conds.push(inArray(sessions.workingDir, workdirCandidates));
+    }
+    if (params.agentKind !== null) conds.push(eq(sessions.agentKind, params.agentKind));
+  }
+  if (params.fromMs !== null) conds.push(gte(messages.createdAt, params.fromMs));
+  if (params.toMs !== null) conds.push(lt(messages.createdAt, params.toMs));
+  if (params.pluginProgressInputId !== undefined) {
+    conds.push(eq(messages.role, 'assistant'),
+      sql`json_extract(${messages.agentMeta}, '$.pluginProgressInputId') = ${params.pluginProgressInputId}`,
+      sql`json_extract(${messages.agentMeta}, '$.failedSamplingAttempt') IS NULL`);
+  }
+  if (params.roles !== null && params.roles.length > 0) {
+    conds.push(inArray(messages.role, params.roles));
+  }
+
+  if (params.cursor) {
+    const { createdAt: c, id, rowid } = params.cursor;
+    const tieBreaker = rowid === undefined
+      ? params.order === 'desc'
+        ? lt(messages.id, id)
+        : sql`${messages.id} > ${id}`
+      : params.order === 'desc'
+        ? lt(messageRowid, rowid)
+        : gt(messageRowid, rowid);
+    if (params.order === 'desc') {
+      conds.push(
+        or(
+          lt(messages.createdAt, c),
+          and(eq(messages.createdAt, c), tieBreaker),
+        ),
+      );
+    } else {
+      conds.push(
+        or(
+          sql`${messages.createdAt} > ${c}`,
+          and(eq(messages.createdAt, c), tieBreaker),
+        ),
+      );
+    }
+  }
+
+  const fetchLimit = params.limit + 1;
+
+  const rows = await db
+    .select({
+      m: messages,
+      rowid: messageRowid,
+      sWorkingDir: sessions.workingDir,
+      sAgentKind: sessions.agentKind,
+      sTitle: sessions.title,
+    })
+    .from(messages)
+    .innerJoin(sessions, eq(messages.sessionId, sessions.id))
+    .where(and(...conds))
+    .orderBy(orderFn(messages.createdAt), orderFn(!params.cursor || params.cursor.rowid !== undefined
+      ? messageRowid
+      : messages.id))
+    .limit(fetchLimit);
+
+  const sliced = rows.slice(0, params.limit);
+  const items: HistoryMessage[] = historyPageWithinBudget(sliced.map((r) => {
+    const camel = messageToCamel(r.m);
+    return {
+      id: camel.id,
+      clientId: camel.clientId,
+      sessionId: camel.sessionId,
+      sessionWorkingDir: r.sWorkingDir,
+      sessionAgentKind: r.sAgentKind,
+      sessionTitle: r.sTitle,
+      role: camel.role,
+      content: camel.content,
+      toolUseId: camel.toolUseId,
+      agentMeta: camel.agentMeta,
+      createdAt: r.m.createdAt,
+      rewindAt: r.m.rewindAt,
+    };
+  }));
+  const hasMore = rows.length > items.length;
+  const last = items[items.length - 1];
+  const nextCursor: HistoryCursor | null = hasMore && last
+    ? {
+      createdAt: last.createdAt,
+      id: last.id,
+      ...(typeof sliced[items.length - 1]?.rowid === 'number'
+        ? { rowid: sliced[items.length - 1].rowid }
+        : {}),
+    }
+    : null;
+  return { items, nextCursor, hasMore };
+}

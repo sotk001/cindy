@@ -1,0 +1,329 @@
+import { validFileVersion } from '@cindy/device-link';
+
+export interface RemoteMediaDiskCacheIO {
+  ensureDir(): void | Promise<void>;
+  readIndexText(): Promise<string | null>;
+  writeIndexText(text: string): void | Promise<void>;
+  fileExists(name: string): boolean | Promise<boolean>;
+  fileSize?(name: string): number | Promise<number>;
+  fileUri(name: string): string;
+  deleteFile(name: string): void | Promise<void>;
+  download(url: string, name: string, expectedSize?: number): Promise<number | null>;
+  writeFileBase64?(name: string, base64: string): number | null | Promise<number | null>;
+  listFiles(): string[] | Promise<string[]>;
+}
+
+export interface RemoteMediaDiskCacheOptions {
+  maxBytes?: number;
+  availableBytes?(): number;
+  reserveBytes?: number;
+  persistAccess?: boolean;
+  canEvict?(mimeType: string): boolean;
+  now?(): number;
+}
+
+export interface RemoteMediaDiskCacheHit {
+  uri: string;
+  mimeType: string;
+  size: number;
+  version?: string;
+}
+
+export interface RemoteMediaDiskCache {
+  protect(sourceUrl: string): () => void;
+  lookup(sourceUrl: string, version?: string): Promise<RemoteMediaDiskCacheHit | null>;
+  prune(requiredBytes?: number, protectedSourceUrl?: string): Promise<boolean>;
+  remove(sourceUrl: string): Promise<void>;
+  store(sourceUrl: string, downloadUrl: string, mimeType: string, expectedSize?: number, version?: string): Promise<boolean>;
+  storeBytes(sourceUrl: string, base64: string, mimeType: string): Promise<boolean>;
+}
+
+const DEFAULT_MAX_BYTES = Infinity;
+const INDEX_VERSION = 1;
+const protectedFiles = new Map<string, number>();
+
+interface IndexEntry {
+  name: string;
+  mimeType: string;
+  size: number;
+  lastUsedAt: number;
+  version?: string;
+}
+
+interface IndexShape {
+  version: number;
+  entries: Record<string, IndexEntry>;
+}
+
+export function createRemoteMediaDiskCache(
+  io: RemoteMediaDiskCacheIO,
+  options: RemoteMediaDiskCacheOptions = {},
+): RemoteMediaDiskCache {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  const now = options.now ?? (() => Date.now());
+
+  let entries: Map<string, IndexEntry> | null = null;
+  let initPromise: Promise<void> | null = null;
+  const downloading = new Map<string, { downloadUrl: string; task: Promise<boolean> }>();
+
+  function init(): Promise<void> {
+    return initPromise ??= (async () => {
+      await io.ensureDir();
+      const text = await io.readIndexText();
+      entries = new Map(Object.entries(parseIndex(text)));
+      const known = new Set([...entries.values()].map((entry) => entry.name));
+      const files = await Promise.resolve(io.listFiles()).catch(() => [] as string[]);
+      for (const name of files) {
+        if (known.has(name)) continue;
+        await Promise.resolve(io.deleteFile(name)).catch(() => undefined);
+      }
+    })().catch(error => {
+      entries = null;
+      initPromise = null;
+      throw error;
+    });
+  }
+
+  function tryInit(): Promise<boolean> {
+    return init().then(() => true, () => false);
+  }
+
+  async function persistIndex(): Promise<void> {
+    if (!entries) return;
+    const shape: IndexShape = { version: INDEX_VERSION, entries: Object.fromEntries(entries) };
+    await io.writeIndexText(JSON.stringify(shape));
+  }
+
+  async function commitWrittenFile(
+    key: string,
+    name: string,
+    prev: IndexEntry | undefined,
+    size: number | null,
+    mimeType: string,
+    version?: string,
+    expectedSize?: number,
+  ): Promise<boolean> {
+    if (size === null) {
+      if (!prev || prev.name !== name) {
+        await Promise.resolve(io.deleteFile(name)).catch(() => undefined);
+      }
+      return false;
+    }
+    if (size < 0 || (size === 0 && expectedSize !== 0) || !entries) {
+      await Promise.resolve(io.deleteFile(name)).catch(() => undefined);
+      if (prev && prev.name === name && entries) {
+        entries.delete(key);
+        await persistIndex().catch(() => undefined);
+      }
+      return false;
+    }
+    if (prev && prev.name !== name) {
+      await Promise.resolve(io.deleteFile(prev.name)).catch(() => undefined);
+    }
+    entries.set(key, { name, mimeType, size, lastUsedAt: now(), ...(version ? { version } : {}) });
+    await evictOverBudget();
+    await persistIndex().catch(() => undefined);
+    return entries.get(key)?.name === name;
+  }
+
+  async function evictOverBudget(): Promise<void> {
+    if (!entries || !Number.isFinite(maxBytes)) return;
+    let total = 0;
+    for (const entry of entries.values()) total += entry.size;
+    if (total <= maxBytes) return;
+    const byOldest = [...entries.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+    for (const [key, entry] of byOldest) {
+      if (total <= maxBytes) break;
+      if (protectedFiles.has(io.fileUri(entry.name)) || options.canEvict?.(entry.mimeType) === false) continue;
+      entries.delete(key);
+      total -= entry.size;
+      await Promise.resolve(io.deleteFile(entry.name)).catch(() => undefined);
+    }
+  }
+
+  async function prune(requiredBytes = 0, protectedSourceUrl?: string): Promise<boolean> {
+    if (!await tryInit()) return false;
+    const protectedKey = protectedSourceUrl === undefined ? undefined : cacheKeyOf(protectedSourceUrl);
+    const enough = () => !options.availableBytes ||
+      options.availableBytes() >= requiredBytes + (options.reserveBytes ?? 0);
+    if (enough()) return true;
+    const oldest = [...entries!.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+    for (const [key, entry] of oldest) {
+      if (enough()) break;
+      if (key === protectedKey || downloading.has(key) || protectedFiles.has(io.fileUri(entry.name)) ||
+        options.canEvict?.(entry.mimeType) === false) continue;
+      try {
+        await io.deleteFile(entry.name);
+        entries!.delete(key);
+      } catch { }
+    }
+    await persistIndex().catch(() => undefined);
+    return enough();
+  }
+
+  return {
+    protect(sourceUrl) {
+      const entry = entries?.get(cacheKeyOf(sourceUrl));
+      if (!entry) return () => undefined;
+      const uri = io.fileUri(entry.name);
+      protectedFiles.set(uri, (protectedFiles.get(uri) ?? 0) + 1);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const count = protectedFiles.get(uri) ?? 0;
+        if (count <= 1) protectedFiles.delete(uri);
+        else protectedFiles.set(uri, count - 1);
+      };
+    },
+    prune,
+    async remove(sourceUrl) {
+      await init();
+      const key = cacheKeyOf(sourceUrl);
+      await downloading.get(key)?.task.catch(() => false);
+      const entry = entries?.get(key);
+      if (!entry) return;
+      entries!.delete(key);
+      await Promise.resolve(io.deleteFile(entry.name)).catch(() => undefined);
+      await persistIndex().catch(() => undefined);
+    },
+    async lookup(sourceUrl, version) {
+      if (version !== undefined && !validFileVersion(version)) return null;
+      if (!await tryInit()) return null;
+      const key = cacheKeyOf(sourceUrl);
+      const entry = entries?.get(key);
+      if (!entry) return null;
+      if (version !== undefined && entry.version !== version) {
+        return null;
+      }
+      const exists = await Promise.resolve(io.fileExists(entry.name)).catch(() => false);
+      const sizeMatches = !io.fileSize || await Promise.resolve(io.fileSize(entry.name)).catch(() => -1) === entry.size;
+      if (!exists || !sizeMatches) {
+        entries?.delete(key);
+        return null;
+      }
+      entry.lastUsedAt = now();
+      if (options.persistAccess) await persistIndex().catch(() => undefined);
+      return { uri: io.fileUri(entry.name), mimeType: entry.mimeType, size: entry.size,
+        ...(entry.version ? { version: entry.version } : {}) };
+    },
+
+    async store(sourceUrl, downloadUrl, mimeType, expectedSize, version) {
+      if (version !== undefined && !validFileVersion(version)) return false;
+      if (!await tryInit()) return false;
+      if (expectedSize !== undefined && expectedSize > maxBytes) return false;
+      if (options.availableBytes && !(await prune(expectedSize ?? 0, sourceUrl))) return false;
+      const key = cacheKeyOf(sourceUrl);
+      const run = async (): Promise<boolean> => {
+        await io.ensureDir();
+        const name = `${key}${version ? `-${version}` : ''}.${extOfMime(mimeType)}`;
+        const prev = entries?.get(key);
+        const size = await io.download(downloadUrl, name, expectedSize);
+        return commitWrittenFile(key, name, prev, size, mimeType, version, expectedSize);
+      };
+      const pending = downloading.get(key);
+      if (pending && pending.downloadUrl === `${downloadUrl}\n${version ?? ''}`) return pending.task;
+      const base: Promise<boolean> = pending
+        ? pending.task.catch(() => undefined).then(run)
+        : run();
+      const entry = { downloadUrl: `${downloadUrl}\n${version ?? ''}`, task: base };
+      entry.task = base.finally(() => {
+        if (downloading.get(key) === entry) downloading.delete(key);
+      });
+      downloading.set(key, entry);
+      return entry.task;
+    },
+
+    async storeBytes(sourceUrl, base64, mimeType) {
+      if (!io.writeFileBase64 || !base64) return false;
+      if (!await tryInit()) return false;
+      const key = cacheKeyOf(sourceUrl);
+      const run = async (): Promise<boolean> => {
+        await io.ensureDir();
+        const name = `${key}.${extOfMime(mimeType)}`;
+        const prev = entries?.get(key);
+        const size = await Promise.resolve(io.writeFileBase64!(name, base64)).catch(() => null);
+        return commitWrittenFile(key, name, prev, size, mimeType);
+      };
+      const pending = downloading.get(key);
+      const base: Promise<boolean> = pending
+        ? pending.task.catch(() => undefined).then(run)
+        : run();
+      const entry = { downloadUrl: 'inline:bytes', task: base };
+      entry.task = base.finally(() => {
+        if (downloading.get(key) === entry) downloading.delete(key);
+      });
+      downloading.set(key, entry);
+      return entry.task;
+    },
+  };
+}
+
+function parseIndex(text: string | null): Record<string, IndexEntry> {
+  if (!text) return {};
+  try {
+    const parsed = JSON.parse(text) as IndexShape;
+    if (!parsed || parsed.version !== INDEX_VERSION || typeof parsed.entries !== 'object' || !parsed.entries) {
+      return {};
+    }
+    const out: Record<string, IndexEntry> = {};
+    for (const [key, value] of Object.entries(parsed.entries)) {
+      if (value
+        && typeof value.name === 'string'
+        && /^[a-f0-9]{18}(?:-[a-f0-9]{64})?\.[a-z0-9]+$/.test(value.name)
+        && typeof value.mimeType === 'string'
+        && Number.isSafeInteger(value.size) && value.size >= 0
+        && Number.isFinite(value.lastUsedAt)
+        && (value.version === undefined || validFileVersion(value.version))) {
+        out[key] = value;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function cacheKeyOf(sourceUrl: string): string {
+  const h1 = fnv1a(sourceUrl, 0x811c9dc5);
+  const h2 = fnv1a(sourceUrl, h1 || 0x811c9dc5);
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}${(sourceUrl.length % 0xff).toString(16).padStart(2, '0')}`;
+}
+
+function fnv1a(input: string, seed: number): number {
+  let hash = seed >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+export function imageMimeFromUrl(url: string): string | null {
+  const match = /\.([a-z0-9]+)(?:[?#]|$)/i.exec(url);
+  const ext = match?.[1]?.toLowerCase();
+  if (!ext) return null;
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'svg') return 'image/svg+xml';
+  if (ext === 'bmp') return 'image/bmp';
+  return null;
+}
+
+export function extOfMime(mimeType: string): string {
+  if (mimeType === 'image/jpeg') return 'jpg';
+  if (mimeType === 'image/png') return 'png';
+  if (mimeType === 'image/gif') return 'gif';
+  if (mimeType === 'image/webp') return 'webp';
+  if (mimeType === 'image/svg+xml') return 'svg';
+  if (mimeType === 'image/bmp') return 'bmp';
+  if (mimeType === 'video/mp4') return 'mp4';
+  if (mimeType === 'video/quicktime') return 'mov';
+  if (mimeType === 'video/webm') return 'webm';
+  if (mimeType === 'video/x-matroska') return 'mkv';
+  return 'img';
+}
+
+export const __testing = { parseIndex, fnv1a };

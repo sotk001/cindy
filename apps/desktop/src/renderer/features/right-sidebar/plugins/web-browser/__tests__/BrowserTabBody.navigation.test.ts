@@ -1,0 +1,1119 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createElement, type ReactElement } from 'react';
+import userEvent from '@testing-library/user-event';
+import type { WebviewTag } from 'electron';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { UseBrowserWebviewResult } from '../../../hooks/useBrowserWebview';
+import type { TabKindHostContext } from '../../../types';
+import {
+  _resetNativePopupTabsForTests,
+  registerNativePopupTab,
+} from '../../../lib/nativePopupTabs';
+import { browserWebviewPool } from '../../../lib/browserWebviewPool';
+import * as sidebarTabs from '../../../store';
+import { BrowserTabBody } from '../BrowserTabBody';
+import { useLocalHtmlAutoReload } from '../useLocalHtmlAutoReload';
+
+const toastMocks = vi.hoisted(() => ({
+  error: vi.fn(),
+  success: vi.fn(),
+}));
+
+const browserNavigate = vi.fn();
+let browserState: UseBrowserWebviewResult;
+const nativePopupHook = vi.hoisted(() => vi.fn());
+
+const poolMocks = vi.hoisted(() => ({
+  currentWrapper: null as HTMLDivElement | null,
+}));
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string) => key,
+  }),
+}));
+
+vi.mock('@/lib/toast', () => ({ toast: toastMocks }));
+
+vi.mock('@/components/ui/dropdown-menu', () => {
+  const react = require('react') as typeof import('react');
+  return {
+    DropdownMenu: ({
+      children,
+      onOpenChange,
+    }: {
+      children: React.ReactNode;
+      onOpenChange?: (open: boolean) => void;
+    }) =>
+      react.createElement(
+        react.Fragment,
+        null,
+        react.createElement('button', {
+          type: 'button',
+          'aria-label': 'mock.dropdown.open',
+          onClick: () => onOpenChange?.(true),
+        }),
+        react.createElement('button', {
+          type: 'button',
+          'aria-label': 'mock.dropdown.close',
+          onClick: () => onOpenChange?.(false),
+        }),
+        children,
+      ),
+    DropdownMenuSub: () => null,
+    DropdownMenuSubTrigger: () => null,
+    DropdownMenuSubContent: () => null,
+    DropdownMenuTrigger: ({ children }: { children: React.ReactNode }) =>
+      react.createElement(react.Fragment, null, children),
+    DropdownMenuContent: ({ children }: { children: React.ReactNode }) =>
+      react.createElement('div', null, children),
+    DropdownMenuItem: ({
+      children,
+      onSelect,
+      disabled,
+    }: {
+      children: React.ReactNode;
+      onSelect?: () => void;
+      disabled?: boolean;
+    }) =>
+      react.createElement(
+        'button',
+        { type: 'button', disabled, onClick: () => onSelect?.() },
+        children,
+      ),
+  };
+});
+
+vi.mock('../../../hooks/useBrowserWebview', () => ({
+  useBrowserWebview: () => browserState,
+}));
+
+vi.mock('../../../hooks/useNativePopupSurface', () => ({
+  useNativePopupSurface: (...args: unknown[]) => nativePopupHook(...args),
+}));
+
+vi.mock('../useLocalHtmlAutoReload', () => ({
+  useLocalHtmlAutoReload: vi.fn(),
+}));
+
+vi.mock('../../../lib/browserWebviewPool', () => ({
+  browserWebviewPool: {
+    release: vi.fn(),
+    park: vi.fn(),
+    projectToSlot: vi.fn(),
+    peek: vi.fn(() => poolMocks.currentWrapper
+      ? { wrapper: poolMocks.currentWrapper, webview: null }
+      : null),
+  },
+}));
+
+const sharedWrapper = document.createElement('div');
+
+function makeBrowserState(
+  patch: Partial<UseBrowserWebviewResult> = {},
+): UseBrowserWebviewResult {
+  return {
+    wrapper: sharedWrapper,
+    webview: null,
+    url: 'https://www.taptap.cn/',
+    title: '',
+    favicon: '',
+    isLoading: false,
+    canGoBack: false,
+    canGoForward: false,
+    isAudible: false,
+    crash: null,
+    resourceAlert: null,
+    navigate: browserNavigate,
+    reload: vi.fn(),
+    goBack: vi.fn(),
+    goForward: vi.fn(),
+    stop: vi.fn(),
+    dismissResourceAlert: vi.fn(),
+    ...patch,
+  };
+}
+
+function renderBrowserTab(
+  stateUrl: string,
+  patchState = vi.fn(),
+  active = true,
+  statePatch: Partial<{
+    title: string;
+    favicon: string | null;
+    isAudible: boolean;
+  }> = {},
+  deviceLinkDeviceId?: string | null,
+): ReactElement {
+  const resolvedDeviceLinkDeviceId = arguments.length >= 5 ? deviceLinkDeviceId : null;
+  const ctx: TabKindHostContext = {
+    tabId: 'tab-browser',
+    sessionId: 'session-a',
+    workdir: 'C:/repo',
+    remoteHostId: null,
+    deviceLinkDeviceId: resolvedDeviceLinkDeviceId,
+    patchState,
+    onVisibilityChange: vi.fn(),
+    setCloseInterceptor: vi.fn(() => () => undefined),
+  };
+  return createElement(BrowserTabBody, {
+    active,
+    ctx,
+    state: {
+      url: stateUrl,
+      title: '',
+      favicon: null,
+      isAudible: false,
+      ...statePatch,
+    },
+  });
+}
+
+const bookmarkStorageKey = 'xdt:browserBookmarks:v1:none';
+
+function seedStartPageBookmark() {
+  const url = 'https://example.com/';
+  localStorage.setItem(bookmarkStorageKey, JSON.stringify([{ url, title: 'Example', favicon: null }]));
+  return url;
+}
+
+describe('BrowserTabBody navigation', () => {
+  beforeEach(() => {
+    _resetNativePopupTabsForTests();
+    nativePopupHook.mockReturnValue({
+      ...makeBrowserState({ wrapper: null, webview: null, url: 'about:blank' }),
+      closed: false,
+    });
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        platform: 'win32',
+        openExternal: vi.fn().mockResolvedValue({ success: true }),
+        openFileInBrowser: vi.fn().mockResolvedValue({ success: true }),
+        onRsbBrowserFocusUrlBar: vi.fn(() => vi.fn()),
+        onRsbBrowserCommand: vi.fn(() => vi.fn()),
+      },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    localStorage.removeItem(bookmarkStorageKey);
+    _resetNativePopupTabsForTests();
+    poolMocks.currentWrapper = null;
+    document.getElementById('browser-webview-pool')?.remove();
+    vi.clearAllMocks();
+    toastMocks.error.mockReset();
+    toastMocks.success.mockReset();
+    browserState = makeBrowserState();
+  });
+
+  it('recovers a live native popup surface after plugin hydration strips its id', () => {
+    registerNativePopupTab('tab-browser', 'session-a', 'surface-oauth');
+    browserState = makeBrowserState({ wrapper: sharedWrapper, url: 'about:blank' });
+
+    render(renderBrowserTab('about:blank'));
+
+    expect(screen.queryByText('rightSidebar.browser.bookmarks.empty')).toBeNull();
+    expect(nativePopupHook).toHaveBeenLastCalledWith(
+      'surface-oauth',
+      'session-a',
+      'tab-browser',
+      expect.any(Object),
+      true,
+      0,
+    );
+    expect(sharedWrapper.isConnected).toBe(false);
+    expect(browserNavigate).not.toHaveBeenCalled();
+  });
+
+  it('ignores browser shortcuts when a different guest has keyboard focus', () => {
+    browserState = makeBrowserState({ canGoBack: true, canGoForward: true });
+    const close = vi.spyOn(sidebarTabs, 'closeTab').mockResolvedValue(undefined);
+    const other = document.createElement('webview') as HTMLElement;
+    try {
+      render(renderBrowserTab('https://example.com/'));
+      const command = vi.mocked(window.electronAPI.onRsbBrowserCommand).mock.lastCall![0];
+      other.tabIndex = 0;
+      document.body.appendChild(other);
+      other.focus();
+      act(() => vi.mocked(window.electronAPI.onRsbBrowserFocusUrlBar).mock.lastCall![0]());
+      expect(document.activeElement).toBe(other);
+      act(() => command({ command: 'close-tab' }));
+      act(() => command({ command: 'reload' }));
+      act(() => command({ command: 'go-back' }));
+      act(() => command({ command: 'go-forward' }));
+      expect(close).not.toHaveBeenCalled();
+      expect(browserState.reload).not.toHaveBeenCalled();
+      expect(browserState.goBack).not.toHaveBeenCalled();
+      expect(browserState.goForward).not.toHaveBeenCalled();
+      other.blur();
+      act(() => command({ command: 'close-tab' }));
+      expect(close).toHaveBeenCalledWith('session-a', 'tab-browser');
+    } finally {
+      other.remove();
+      close.mockRestore();
+    }
+  });
+
+  it('hides a native popup view while the renderer more-menu portal is open', () => {
+    registerNativePopupTab('tab-browser', 'session-a', 'surface-oauth');
+    browserState = makeBrowserState({ wrapper: sharedWrapper, url: 'about:blank' });
+    render(renderBrowserTab('about:blank'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'mock.dropdown.open' }));
+    expect(nativePopupHook).toHaveBeenLastCalledWith(
+      'surface-oauth',
+      'session-a',
+      'tab-browser',
+      expect.any(Object),
+      false,
+      0,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'mock.dropdown.close' }));
+    expect(nativePopupHook).toHaveBeenLastCalledWith(
+      'surface-oauth',
+      'session-a',
+      'tab-browser',
+      expect.any(Object),
+      true,
+      0,
+    );
+  });
+
+  it('keeps a hidden wrapper parked in the pool without navigating or reparenting on activation', () => {
+    const parking = document.createElement('div');
+    parking.id = 'browser-webview-pool';
+    document.body.appendChild(parking);
+    parking.appendChild(sharedWrapper);
+    poolMocks.currentWrapper = sharedWrapper;
+    browserState = makeBrowserState({ wrapper: sharedWrapper, url: '' });
+
+    const view = render(renderBrowserTab('https://example.com/persisted', vi.fn(), false));
+
+    expect(sharedWrapper.parentElement).toBe(parking);
+    expect(browserWebviewPool.park).toHaveBeenCalledWith('tab-browser', expect.any(HTMLElement));
+    expect(browserNavigate).not.toHaveBeenCalled();
+
+    const slot = view.container.querySelector<HTMLElement>('[data-browser-tab-slot="tab-browser"]')!;
+    vi.spyOn(slot, 'getBoundingClientRect').mockReturnValue({
+      x: 400, y: 80, left: 400, top: 80, right: 1000, bottom: 720, width: 600, height: 640,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    view.rerender(renderBrowserTab('https://example.com/persisted', vi.fn(), true));
+
+    expect(sharedWrapper.parentElement).toBe(parking);
+    expect(browserWebviewPool.projectToSlot).toHaveBeenCalledWith(
+      'tab-browser',
+      slot,
+      expect.objectContaining({ left: 400, top: 80, width: 600, height: 640 }),
+    );
+    expect(browserNavigate).toHaveBeenCalledOnce();
+    expect(browserNavigate).toHaveBeenCalledWith('https://example.com/persisted');
+  });
+
+  it('parks an opener webview in place without releasing or reparenting when the shell unmounts', () => {
+    const parking = document.createElement('div');
+    parking.id = 'browser-webview-pool';
+    document.body.appendChild(parking);
+    parking.appendChild(sharedWrapper);
+    poolMocks.currentWrapper = sharedWrapper;
+    browserState = makeBrowserState({ wrapper: sharedWrapper });
+    const view = render(renderBrowserTab('https://www.taptap.cn/'));
+
+    vi.mocked(browserWebviewPool.park).mockClear();
+    view.unmount();
+
+    expect(sharedWrapper.parentElement).toBe(parking);
+    expect(browserWebviewPool.park).toHaveBeenCalledWith('tab-browser', expect.any(HTMLElement));
+    expect(browserWebviewPool.release).not.toHaveBeenCalled();
+  });
+
+  it('does not reconnect a released wrapper when a replacement arrives', () => {
+    const parking = document.createElement('div');
+    parking.id = 'browser-webview-pool';
+    document.body.appendChild(parking);
+    parking.appendChild(sharedWrapper);
+    poolMocks.currentWrapper = sharedWrapper;
+    browserState = makeBrowserState({ wrapper: sharedWrapper });
+    const patchState = vi.fn();
+    const view = render(renderBrowserTab('https://www.taptap.cn/', patchState));
+
+    expect(sharedWrapper.isConnected).toBe(true);
+    poolMocks.currentWrapper = null;
+    sharedWrapper.remove();
+    browserState = makeBrowserState({ wrapper: null });
+    view.rerender(renderBrowserTab('https://www.taptap.cn/', patchState));
+
+    const replacement = document.createElement('div');
+    parking.appendChild(replacement);
+    poolMocks.currentWrapper = replacement;
+    browserState = makeBrowserState({ wrapper: replacement, url: '' });
+    view.rerender(renderBrowserTab('https://www.taptap.cn/', patchState));
+
+    expect(sharedWrapper.isConnected).toBe(false);
+    expect(replacement.isConnected).toBe(true);
+    expect(replacement.parentElement).toBe(parking);
+  });
+
+  it('preserves a live background guest URL instead of overwriting it with stale tab state', () => {
+    const parking = document.createElement('div');
+    parking.id = 'browser-webview-pool';
+    document.body.appendChild(parking);
+    parking.appendChild(sharedWrapper);
+    poolMocks.currentWrapper = sharedWrapper;
+    browserState = makeBrowserState({
+      wrapper: sharedWrapper,
+      url: 'http://127.0.0.1:8721/level-2',
+    });
+
+    render(renderBrowserTab('http://127.0.0.1:8721/start', vi.fn(), true));
+
+    expect(browserNavigate).not.toHaveBeenCalled();
+  });
+
+  it('handles guest shortcuts when the tab webview inside the pool wrapper has focus', () => {
+    const parking = document.createElement('div');
+    parking.id = 'browser-webview-pool';
+    document.body.appendChild(parking);
+    const ownWebview = document.createElement('webview') as HTMLElement;
+    ownWebview.tabIndex = 0;
+    sharedWrapper.appendChild(ownWebview);
+    parking.appendChild(sharedWrapper);
+    poolMocks.currentWrapper = sharedWrapper;
+    browserState = makeBrowserState({ wrapper: sharedWrapper, canGoBack: true });
+    const close = vi.spyOn(sidebarTabs, 'closeTab').mockResolvedValue(undefined);
+    try {
+      render(renderBrowserTab('https://example.com/'));
+      const command = vi.mocked(window.electronAPI.onRsbBrowserCommand).mock.lastCall![0];
+      ownWebview.focus();
+      expect(document.activeElement).toBe(ownWebview);
+      act(() => command({ command: 'go-back' }));
+      act(() => command({ command: 'close-tab' }));
+      expect(browserState.goBack).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledWith('session-a', 'tab-browser');
+    } finally {
+      ownWebview.remove();
+      close.mockRestore();
+    }
+  });
+
+  it('only exposes page comments while a WebView generation exists', () => {
+    browserState = makeBrowserState({ webview: null });
+    const view = render(renderBrowserTab('https://www.taptap.cn/'));
+
+    expect(
+      screen.queryByRole('button', { name: 'rightSidebar.browser.comment' }),
+    ).toBeNull();
+
+    const webview = {
+      send: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as WebviewTag;
+    browserState = makeBrowserState({ webview });
+    view.rerender(renderBrowserTab('https://www.taptap.cn/'));
+
+    expect(
+      screen.getByRole('button', { name: 'rightSidebar.browser.comment' }),
+    ).toBeTruthy();
+  });
+
+  it('does not patch the old webview URL back over a user-entered navigation while loading', () => {
+    browserState = makeBrowserState({
+      url: 'https://www.taptap.cn/',
+      isLoading: false,
+    });
+    const patchState = vi.fn();
+    const view = render(renderBrowserTab('https://www.taptap.cn/', patchState));
+
+    fireEvent.click(screen.getByRole('button', { name: 'https://www.taptap.cn/' }));
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'google' } });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+
+    expect(browserNavigate).toHaveBeenCalledWith('https://www.google.com');
+    expect(patchState).toHaveBeenCalledWith({
+      url: 'https://www.google.com',
+      title: '',
+      favicon: null,
+      isAudible: false,
+    });
+
+    patchState.mockClear();
+    browserState = makeBrowserState({
+      url: 'https://www.taptap.cn/',
+      isLoading: true,
+    });
+    view.rerender(renderBrowserTab('https://www.google.com', patchState));
+
+    expect(patchState).not.toHaveBeenCalledWith({ url: 'https://www.taptap.cn/' });
+  });
+
+  it('does not issue a second webview navigation after a URL-bar submit patches state', () => {
+    browserState = makeBrowserState({
+      url: 'https://www.taptap.cn/',
+      isLoading: false,
+    });
+    const patchState = vi.fn();
+    const view = render(renderBrowserTab('https://www.taptap.cn/', patchState));
+    browserNavigate.mockClear();
+
+    fireEvent.click(screen.getByRole('button', { name: 'https://www.taptap.cn/' }));
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'google' } });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+
+    expect(browserNavigate).toHaveBeenCalledTimes(1);
+    expect(browserNavigate).toHaveBeenCalledWith('https://www.google.com');
+
+    view.rerender(renderBrowserTab('https://www.google.com', patchState));
+
+    expect(browserNavigate).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not reload when state syncs to an already-current canonical URL', () => {
+    browserState = makeBrowserState({
+      url: 'https://www.google.com/',
+      isLoading: false,
+    });
+    const patchState = vi.fn();
+    const view = render(renderBrowserTab('https://www.google.com', patchState));
+    browserNavigate.mockClear();
+
+    view.rerender(renderBrowserTab('https://www.google.com/', patchState));
+
+    expect(browserNavigate).not.toHaveBeenCalled();
+  });
+
+  it('keeps a persisted favicon while the new webview has not observed one yet', () => {
+    browserState = makeBrowserState({ favicon: null });
+    const patchState = vi.fn();
+
+    render(renderBrowserTab(
+      'https://www.taptap.cn/',
+      patchState,
+      true,
+      { favicon: 'https://www.taptap.cn/favicon.ico' },
+    ));
+
+    expect(patchState).not.toHaveBeenCalledWith({ favicon: null });
+  });
+
+  it('clears a persisted favicon after the webview explicitly reports none', () => {
+    browserState = makeBrowserState({ favicon: '' });
+    const patchState = vi.fn();
+
+    render(renderBrowserTab(
+      'https://www.taptap.cn/',
+      patchState,
+      true,
+      { favicon: 'https://www.taptap.cn/favicon.ico' },
+    ));
+
+    expect(patchState).toHaveBeenCalledWith({ favicon: null });
+  });
+
+  it('clears a persisted favicon when a native popup explicitly reports none', () => {
+    registerNativePopupTab('tab-browser', 'session-a', 'surface-oauth');
+    nativePopupHook.mockReturnValue({
+      ...makeBrowserState({ wrapper: null, webview: null, favicon: '' }),
+      closed: false,
+    });
+    const patchState = vi.fn();
+
+    render(renderBrowserTab(
+      'https://www.taptap.cn/',
+      patchState,
+      true,
+      { favicon: 'https://www.taptap.cn/favicon.ico' },
+    ));
+
+    expect(patchState).toHaveBeenCalledWith({ favicon: null });
+  });
+
+  it('does not persist a non-persistable favicon reported by a native popup', () => {
+    registerNativePopupTab('tab-browser', 'session-a', 'surface-oauth');
+    nativePopupHook.mockReturnValue({
+      ...makeBrowserState({
+        wrapper: null,
+        webview: null,
+        favicon: 'blob:https://oauth.example/favicon',
+      }),
+      closed: false,
+    });
+    const patchState = vi.fn();
+
+    render(renderBrowserTab(
+      'https://www.taptap.cn/',
+      patchState,
+      true,
+      { favicon: 'https://www.taptap.cn/favicon.ico' },
+    ));
+
+    expect(patchState).not.toHaveBeenCalledWith({ favicon: 'blob:https://oauth.example/favicon' });
+    expect(patchState).not.toHaveBeenCalledWith({ favicon: null });
+  });
+
+  it('persists a small data: favicon reported by a native popup', () => {
+    registerNativePopupTab('tab-browser', 'session-a', 'surface-oauth');
+    nativePopupHook.mockReturnValue({
+      ...makeBrowserState({
+        wrapper: null,
+        webview: null,
+        favicon: 'data:image/png;base64,eA==',
+      }),
+      closed: false,
+    });
+    const patchState = vi.fn();
+
+    render(renderBrowserTab(
+      'https://www.taptap.cn/',
+      patchState,
+      true,
+      { favicon: 'https://www.taptap.cn/favicon.ico' },
+    ));
+
+    expect(patchState).toHaveBeenCalledWith({ favicon: 'data:image/png;base64,eA==' });
+  });
+
+  it('does not run browser shortcuts while an editable target has focus', () => {
+    const reload = vi.fn();
+    const goBack = vi.fn();
+    browserState = makeBrowserState({
+      url: 'https://www.taptap.cn/',
+      canGoBack: true,
+      reload,
+      goBack,
+    });
+    render(renderBrowserTab('https://www.taptap.cn/'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'https://www.taptap.cn/' }));
+    const input = screen.getByRole('textbox');
+    fireEvent.keyDown(input, { key: 'r', ctrlKey: true });
+    fireEvent.keyDown(input, { key: 'ArrowLeft', altKey: true });
+
+    expect(reload).not.toHaveBeenCalled();
+    expect(goBack).not.toHaveBeenCalled();
+  });
+
+  it('does not patch slash-normalized old URLs back over a user-entered navigation', () => {
+    browserState = makeBrowserState({
+      url: 'https://www.taptap.cn',
+      isLoading: false,
+    });
+    const patchState = vi.fn();
+    const view = render(renderBrowserTab('https://www.taptap.cn', patchState));
+
+    fireEvent.click(screen.getByRole('button', { name: 'https://www.taptap.cn' }));
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'google' } });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+
+    expect(browserNavigate).toHaveBeenCalledWith('https://www.google.com');
+
+    patchState.mockClear();
+    browserState = makeBrowserState({
+      url: 'https://www.taptap.cn/',
+      isLoading: false,
+    });
+    view.rerender(renderBrowserTab('https://www.google.com', patchState));
+
+    expect(patchState).not.toHaveBeenCalledWith({ url: 'https://www.taptap.cn/' });
+  });
+
+  it('only suppresses one stale URL report after user-entered navigation', () => {
+    browserState = makeBrowserState({
+      url: 'https://www.taptap.cn/',
+      isLoading: false,
+    });
+    const patchState = vi.fn();
+    const view = render(renderBrowserTab('https://www.taptap.cn/', patchState));
+
+    fireEvent.click(screen.getByRole('button', { name: 'https://www.taptap.cn/' }));
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'google' } });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+
+    patchState.mockClear();
+    browserState = makeBrowserState({
+      url: 'https://www.taptap.cn/',
+      isLoading: true,
+    });
+    view.rerender(renderBrowserTab('https://www.google.com', patchState));
+    expect(patchState).not.toHaveBeenCalledWith({ url: 'https://www.taptap.cn/' });
+
+    patchState.mockClear();
+    browserState = makeBrowserState({
+      url: 'https://accounts.taptap.cn/login',
+      isLoading: true,
+    });
+    view.rerender(renderBrowserTab('https://www.google.com', patchState));
+    expect(patchState).toHaveBeenCalledWith({ url: 'https://accounts.taptap.cn/login' });
+
+    patchState.mockClear();
+    browserState = makeBrowserState({
+      url: 'https://www.taptap.cn/',
+      isLoading: false,
+    });
+    view.rerender(renderBrowserTab('https://accounts.taptap.cn/login', patchState));
+    expect(patchState).toHaveBeenCalledWith({ url: 'https://www.taptap.cn/' });
+  });
+
+  it('accepts canonical target URLs reported by the webview', () => {
+    browserState = makeBrowserState({
+      url: 'https://www.taptap.cn',
+      isLoading: false,
+    });
+    const patchState = vi.fn();
+    const view = render(renderBrowserTab('https://www.taptap.cn', patchState));
+
+    fireEvent.click(screen.getByRole('button', { name: 'https://www.taptap.cn' }));
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'google' } });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+
+    patchState.mockClear();
+    browserState = makeBrowserState({
+      url: 'https://www.google.com/',
+      isLoading: false,
+    });
+    view.rerender(renderBrowserTab('https://www.google.com', patchState));
+
+    expect(patchState).toHaveBeenCalledWith({ url: 'https://www.google.com/' });
+  });
+
+  it.each(['{Enter}', ' ', 'outside focus'])(
+    'keeps focus usable when opening a start-page bookmark with %s',
+    async (activation) => {
+      const user = userEvent.setup();
+      const url = seedStartPageBookmark();
+      const patchState = vi.fn();
+      browserState = makeBrowserState({ url: 'about:blank' });
+      const outside = document.createElement('button');
+      document.body.append(outside);
+      try {
+        const view = render(renderBrowserTab('about:blank', patchState));
+        const tile = screen.getByRole('button', { name: 'Example' });
+        if (activation === 'outside focus') {
+          act(() => outside.focus());
+          fireEvent.click(tile);
+        } else {
+          act(() => tile.focus());
+          await user.keyboard(activation);
+        }
+        expect(browserNavigate).toHaveBeenCalledWith(url);
+
+        view.rerender(renderBrowserTab(url, patchState));
+        expect(screen.queryByRole('button', { name: 'Example' })).toBeNull();
+        if (activation === 'outside focus') {
+          expect(document.activeElement).toBe(outside);
+        } else {
+          const address = screen.getByRole('button', { name: url });
+          expect(document.activeElement).toBe(address);
+          fireEvent.keyDown(address, { key: 'F5', code: 'F5' });
+          expect(browserState.reload).toHaveBeenCalledOnce();
+        }
+      } finally {
+        outside.remove();
+      }
+    },
+  );
+
+  it.each(['open', 'edit'] as const)(
+    'does not navigate to an address draft when you %s a start-page bookmark',
+    async (action) => {
+      const user = userEvent.setup();
+      const url = seedStartPageBookmark();
+      browserState = makeBrowserState({ url: 'about:blank' });
+      const patchState = vi.fn(({ url: nextUrl }: { url: string }) => {
+        view.rerender(renderBrowserTab(nextUrl, patchState));
+      });
+      const view = render(renderBrowserTab('about:blank', patchState));
+      await user.click(screen.getByRole('button', { name: 'rightSidebar.browser.newTab' }));
+      const address = screen.getByRole('textbox');
+      await waitFor(() => expect(document.activeElement).toBe(address));
+      await user.clear(address);
+      await user.type(address, 'draft.example');
+      const tile = screen.getByRole('button', { name: 'Example' });
+      if (action === 'open') {
+        await user.click(tile);
+        expect(browserNavigate.mock.calls).toEqual([[url]]);
+        expect(document.activeElement).toBe(screen.getByRole('button', { name: url }));
+      } else {
+        await act(async () => { fireEvent.contextMenu(tile); });
+        const editor = await screen.findByRole('dialog');
+        await waitFor(() => expect(editor.contains(document.activeElement)).toBe(true));
+        expect(browserNavigate).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('keeps the focused bookmark mounted while reloading a blank tab', () => {
+    seedStartPageBookmark();
+    const reload = vi.fn();
+    browserState = makeBrowserState({ url: 'about:blank', reload });
+    const view = render(renderBrowserTab('about:blank'));
+    const tile = screen.getByRole('button', { name: 'Example' });
+    act(() => tile.focus());
+
+    fireEvent.keyDown(tile, { key: 'F5', code: 'F5' });
+    expect(reload).toHaveBeenCalledOnce();
+    browserState = { ...browserState, isLoading: true };
+    view.rerender(renderBrowserTab('about:blank'));
+
+    expect(screen.getByRole('button', { name: 'Example' })).toBe(tile);
+    expect(document.activeElement).toBe(tile);
+    expect(screen.getByRole('button', { name: 'rightSidebar.browser.stop' })).toBeTruthy();
+
+    browserState = { ...browserState, isLoading: false };
+    view.rerender(renderBrowserTab('about:blank'));
+    expect(document.activeElement).toBe(tile);
+    fireEvent.keyDown(tile, { key: 'F5', code: 'F5' });
+    expect(reload).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not patch about:blank back over a user-entered navigation before loading flips true', () => {
+    browserState = makeBrowserState({
+      url: 'about:blank',
+      isLoading: false,
+    });
+    const patchState = vi.fn();
+    const view = render(renderBrowserTab('about:blank', patchState));
+
+    expect(screen.getByText('rightSidebar.browser.bookmarks.empty')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'rightSidebar.browser.newTab' }));
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'baidu.com' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(browserNavigate).toHaveBeenCalledWith('https://baidu.com');
+    expect(patchState).toHaveBeenCalledWith({
+      url: 'https://baidu.com',
+      title: '',
+      favicon: null,
+      isAudible: false,
+    });
+
+    patchState.mockClear();
+    browserState = makeBrowserState({
+      url: 'about:blank',
+      isLoading: false,
+    });
+    view.rerender(renderBrowserTab('https://baidu.com', patchState));
+
+    expect(patchState).not.toHaveBeenCalledWith({ url: 'about:blank' });
+  });
+
+  it('accepts the real webview URL after it leaves the pre-navigation URL', () => {
+    browserState = makeBrowserState({
+      url: 'about:blank',
+      isLoading: false,
+    });
+    const patchState = vi.fn();
+    const view = render(renderBrowserTab('about:blank', patchState));
+
+    fireEvent.click(screen.getByRole('button', { name: 'rightSidebar.browser.newTab' }));
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'google' } });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+
+    patchState.mockClear();
+    browserState = makeBrowserState({
+      url: 'https://www.google.com/search?q=111',
+      isLoading: false,
+    });
+    view.rerender(renderBrowserTab('https://www.google.com', patchState));
+
+    expect(patchState).toHaveBeenCalledWith({
+      url: 'https://www.google.com/search?q=111',
+    });
+  });
+
+  it('does not let initial about:blank overwrite a popup-created tab target before state navigation runs', () => {
+    browserState = makeBrowserState({
+      url: '',
+      isLoading: false,
+    });
+    const patchState = vi.fn();
+
+    render(renderBrowserTab('https://accounts.taptap.cn/login', patchState));
+
+    expect(browserNavigate).toHaveBeenCalledWith('https://accounts.taptap.cn/login');
+    expect(patchState).not.toHaveBeenCalledWith({ url: 'about:blank' });
+  });
+
+  it('never turns lagging persisted redirect state into a new navigation command', () => {
+    const login = 'http://127.0.0.1:3360/auth/login';
+    const authorize = 'http://127.0.0.1:3370/authorize?state=s';
+    const callback = 'http://127.0.0.1:3360/auth/callback?code=c&state=s';
+    const patchState = vi.fn();
+
+    browserState = makeBrowserState({ url: login, isLoading: true });
+    const view = render(renderBrowserTab(login, patchState));
+    browserNavigate.mockClear();
+
+    browserState = makeBrowserState({ url: authorize, isLoading: true });
+    view.rerender(renderBrowserTab(login, patchState));
+    browserState = makeBrowserState({ url: callback, isLoading: true });
+    view.rerender(renderBrowserTab(authorize, patchState));
+    browserState = makeBrowserState({ url: authorize, isLoading: true });
+    view.rerender(renderBrowserTab(callback, patchState));
+
+    expect(browserNavigate).not.toHaveBeenCalled();
+  });
+
+  it('opens a local HTML page through the file opener, preserving URL state', async () => {
+    const openExternal = vi.fn().mockResolvedValue({ success: true });
+    const openFileInBrowser = vi.fn().mockResolvedValue({ success: true });
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        platform: 'win32',
+        openExternal,
+        openFileInBrowser,
+        onRsbBrowserFocusUrlBar: vi.fn(() => vi.fn()),
+        onRsbBrowserCommand: vi.fn(() => vi.fn()),
+      },
+    });
+    browserState = makeBrowserState({
+      url: 'file:///C:/repo/%E6%B5%8B%E8%AF%95%20page.html?mode=review#section',
+    });
+    render(
+      renderBrowserTab(
+        'file:///C:/repo/%E6%B5%8B%E8%AF%95%20page.html?mode=review#section',
+      ),
+    );
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'rightSidebar.browser.openInSystemBrowser' }),
+    );
+    await Promise.resolve();
+
+    expect(openFileInBrowser).toHaveBeenCalledWith(
+      'file:///C:/repo/%E6%B5%8B%E8%AF%95%20page.html?mode=review#section',
+    );
+    expect(openExternal).not.toHaveBeenCalled();
+  });
+
+  it('shows the file opener error when opening a local HTML page fails', async () => {
+    const openFileInBrowser = vi.fn().mockRejectedValue(
+      new Error('[BROWSER_FILE_NOT_FOUND] 文件不存在'),
+    );
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        platform: 'win32',
+        openExternal: vi.fn().mockResolvedValue({ success: true }),
+        openFileInBrowser,
+        onRsbBrowserFocusUrlBar: vi.fn(() => vi.fn()),
+        onRsbBrowserCommand: vi.fn(() => vi.fn()),
+      },
+    });
+    browserState = makeBrowserState({ url: 'file:///tmp/missing.html' });
+    render(renderBrowserTab('file:///tmp/missing.html'));
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'rightSidebar.browser.openInSystemBrowser' }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(toastMocks.error).toHaveBeenCalledWith(
+      'chat.markdownRenderer.BROWSER_FILE_NOT_FOUND',
+    );
+  });
+
+  it('keeps HTTP pages on the external URL opener', async () => {
+    const openExternal = vi.fn().mockResolvedValue({ success: true });
+    const openFileInBrowser = vi.fn().mockResolvedValue({ success: true });
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        platform: 'win32',
+        openExternal,
+        openFileInBrowser,
+        onRsbBrowserFocusUrlBar: vi.fn(() => vi.fn()),
+        onRsbBrowserCommand: vi.fn(() => vi.fn()),
+      },
+    });
+    browserState = makeBrowserState({ url: 'https://example.com/path?q=1' });
+    render(renderBrowserTab('https://example.com/path?q=1'));
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'rightSidebar.browser.openInSystemBrowser' }),
+    );
+    await Promise.resolve();
+
+    expect(openExternal).toHaveBeenCalledWith('https://example.com/path?q=1');
+    expect(openFileInBrowser).not.toHaveBeenCalled();
+  });
+
+  it('disables system-browser opening for remote local-file URLs', () => {
+    browserState = makeBrowserState({ url: 'file:///remote/repo/index.html' });
+    const ctx: TabKindHostContext = {
+      tabId: 'tab-browser',
+      sessionId: 'session-a',
+      workdir: 'C:/repo',
+      remoteHostId: 'ssh-host',
+      patchState: vi.fn(),
+      onVisibilityChange: vi.fn(),
+      setCloseInterceptor: vi.fn(() => () => undefined),
+    };
+    render(
+      createElement(BrowserTabBody, {
+        active: true,
+        ctx,
+        state: {
+          url: 'file:///remote/repo/index.html',
+          title: '',
+          favicon: null,
+          isAudible: false,
+        },
+      }),
+    );
+
+    expect(
+      (screen.getByRole('button', {
+        name: 'rightSidebar.browser.openInSystemBrowser',
+      }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole('button', { name: 'rightSidebar.browser.copyLink' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
+
+  it('disables system-browser opening for device-link local-file URLs', async () => {
+    browserState = makeBrowserState({ url: 'file:///remote/repo/index.html' });
+    render(renderBrowserTab('file:///remote/repo/index.html', vi.fn(), true, {}, 'device-1'));
+
+    expect(
+      (screen.getByRole('button', {
+        name: 'rightSidebar.browser.openInSystemBrowser',
+      }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it('disables system-browser opening until device-link ownership is resolved', () => {
+    browserState = makeBrowserState({ url: 'file:///remote/repo/index.html' });
+    render(renderBrowserTab('file:///remote/repo/index.html', vi.fn(), true, {}, undefined));
+
+    expect(
+      (screen.getByRole('button', {
+        name: 'rightSidebar.browser.openInSystemBrowser',
+      }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it.each([
+    ['remote device-link', 'device-1' as string | undefined],
+    ['unresolved device-link', undefined],
+  ])('disables local HTML auto reload for %s sessions', (_label, deviceLinkDeviceId) => {
+    browserState = makeBrowserState({ url: 'file:///remote/repo/index.html' });
+    render(renderBrowserTab('file:///remote/repo/index.html', vi.fn(), true, {}, deviceLinkDeviceId));
+
+    expect(vi.mocked(useLocalHtmlAutoReload).mock.lastCall?.[0].enabled).toBe(false);
+  });
+});
+
+describe('BrowserTabBody hidden audio', () => {
+  type FakeWebview = WebviewTag & { muted: boolean; attached: boolean };
+  let emitWindowHidden: (hidden: boolean) => void;
+
+  function makeFakeWebview(initial: Partial<{ muted: boolean; attached: boolean }> = {}) {
+    const target = new EventTarget() as unknown as FakeWebview;
+    target.muted = initial.muted ?? false;
+    target.attached = initial.attached ?? true;
+    target.isAudioMuted = () => {
+      if (!target.attached) throw new Error('The WebView must be attached to the DOM');
+      return target.muted;
+    };
+    target.setAudioMuted = (muted: boolean) => {
+      if (!target.attached) throw new Error('The WebView must be attached to the DOM');
+      target.muted = muted;
+    };
+    return target;
+  }
+
+  beforeEach(() => {
+    emitWindowHidden = () => undefined;
+    nativePopupHook.mockReturnValue({
+      ...makeBrowserState({ wrapper: null, webview: null, url: 'about:blank' }),
+      closed: false,
+    });
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        platform: 'darwin',
+        onRsbBrowserFocusUrlBar: vi.fn(() => vi.fn()),
+        onRsbBrowserCommand: vi.fn(() => vi.fn()),
+        onWindowHiddenChange: vi.fn((cb: (hidden: boolean) => void) => {
+          emitWindowHidden = cb;
+          return vi.fn();
+        }),
+      },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+    browserState = makeBrowserState();
+  });
+
+  it('mutes a page when its tab is no longer shown and restores it without reloading', () => {
+    const webview = makeFakeWebview();
+    browserState = makeBrowserState({ webview });
+    const view = render(renderBrowserTab('https://www.taptap.cn/'));
+    expect(webview.muted).toBe(false);
+
+    view.rerender(renderBrowserTab('https://www.taptap.cn/', vi.fn(), false));
+    expect(webview.muted).toBe(true);
+
+    view.rerender(renderBrowserTab('https://www.taptap.cn/'));
+    expect(webview.muted).toBe(false);
+    expect(browserState.reload).not.toHaveBeenCalled();
+    expect(browserNavigate).not.toHaveBeenCalled();
+  });
+
+  it('mutes the visible page while the window is minimized', () => {
+    const webview = makeFakeWebview();
+    browserState = makeBrowserState({ webview });
+    render(renderBrowserTab('https://www.taptap.cn/'));
+
+    act(() => emitWindowHidden(true));
+    expect(webview.muted).toBe(true);
+
+    act(() => emitWindowHidden(false));
+    expect(webview.muted).toBe(false);
+  });
+
+  it('keeps a page that was already muted muted after it is shown again', () => {
+    const webview = makeFakeWebview({ muted: true });
+    browserState = makeBrowserState({ webview });
+    const view = render(renderBrowserTab('https://www.taptap.cn/', vi.fn(), false));
+    expect(webview.muted).toBe(true);
+
+    view.rerender(renderBrowserTab('https://www.taptap.cn/'));
+    expect(webview.muted).toBe(true);
+  });
+
+  it('mutes a hidden page once its guest finishes attaching', () => {
+    const webview = makeFakeWebview({ attached: false });
+    browserState = makeBrowserState({ webview });
+    render(renderBrowserTab('https://www.taptap.cn/', vi.fn(), false));
+    expect(webview.muted).toBe(false);
+
+    webview.attached = true;
+    act(() => {
+      webview.dispatchEvent(new Event('dom-ready'));
+    });
+    expect(webview.muted).toBe(true);
+  });
+});

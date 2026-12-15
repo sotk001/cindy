@@ -1,0 +1,58 @@
+import { isSharedTaskPeer } from '@cindy/device-link';
+import { isExplicitRemoteNotFoundError } from './newSessionWorktree';
+import { isHostManagedSession } from './hostManagedSession';
+import {
+  remoteSessionStore,
+  resolveSessionWriteDevices,
+  sessionPendingWrites,
+} from './remoteSessionStore';
+import type { RemoteSession } from './types';
+
+export type SessionPatchInvoke = <T = unknown>(
+  deviceId: string,
+  channel: string,
+  args?: unknown[],
+  options?: { preSend?: () => void },
+) => Promise<T>;
+
+export async function unarchiveSessionAfterSend(
+  sessionId: string,
+  deviceId: string,
+  invoke: SessionPatchInvoke,
+  readSession?: () => Promise<Pick<RemoteSession, 'status' | 'orcaRole' | 'source'> | null>,
+): Promise<void> {
+  if (isSharedTaskPeer(deviceId)) return;
+  const row = remoteSessionStore.getSessions().find(item => item.id === sessionId);
+  if (!row) {
+    if (!readSession) return;
+    try {
+      const fresh = await readSession();
+      if (fresh?.status === 'active' && fresh.orcaRole !== 'worker' && !isHostManagedSession(fresh)) {
+        remoteSessionStore.requestReseed(deviceId);
+      }
+    } catch {}
+    return;
+  }
+  if (row.status !== 'archived' || row.orcaRole === 'worker' || isHostManagedSession(row)) return;
+  const target = resolveSessionWriteDevices(sessionId, row, deviceId);
+  if (!target || isSharedTaskPeer(target.rpcDeviceId)) return;
+  const { shardId, rpcDeviceId } = target;
+  const current = () => remoteSessionStore.getSessions().find(item => item.id === sessionId) === row
+    && !sessionPendingWrites.pendingFields(sessionId).includes('status');
+  if (!current()) return;
+  try {
+    const fresh = await invoke<RemoteSession | null>(rpcDeviceId, 'local-db:sessions:get', [sessionId]);
+    if (!current()) return;
+    if (!fresh || fresh.id !== sessionId || fresh.status !== 'active' || fresh.orcaRole === 'worker' || isHostManagedSession(fresh)) {
+      remoteSessionStore.requestReseed(shardId);
+      return;
+    }
+    remoteSessionStore.applySessionPatch(shardId, sessionId, {
+      status: fresh.status, archivedAt: fresh.archivedAt ?? null, updatedAt: fresh.updatedAt,
+    });
+  } catch (error) {
+    if (!current()) return;
+    if (isExplicitRemoteNotFoundError(error)) remoteSessionStore.applySessionPatch(shardId, sessionId, { status: 'deleted' });
+    remoteSessionStore.requestReseed(shardId);
+  }
+}

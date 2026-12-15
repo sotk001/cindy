@@ -1,0 +1,196 @@
+import { createHash } from 'node:crypto';
+
+import { createLogger } from '../logger.js';
+import {
+  XAI_ACCOUNT_USER_URL,
+  buildXaiCliProxyHeaders,
+} from '../maker-host/model-discovery/xaiHeaders.js';
+import {
+  buildXaiSubscriptionUsageSnapshot,
+  parseXaiBillingCreditsConfig,
+  parseXaiSettingsPlanLabel,
+  type XaiSubscriptionUsageSnapshot,
+} from '../../shared/xaiSubscriptionUsage.js';
+
+const log = createLogger('usage:xai-subscription');
+
+const XAI_SETTINGS_URL = 'https://cli-chat-proxy.grok.com/v1/settings';
+const XAI_BILLING_CREDITS_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits';
+const XAI_USERINFO_URL = 'https://auth.x.ai/oauth2/userinfo';
+const XAI_SUB_FINGERPRINT_SALT = 'cindy-xai-subscription-sub-fp-v1';
+const QUOTA_FETCH_TIMEOUT_MS = 8_000;
+const IDENTITY_FETCH_TIMEOUT_MS = 2_500;
+
+export class XaiSubscriptionUsageUnauthorizedError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`xAI subscription usage unauthorized (${status})`);
+    this.name = 'XaiSubscriptionUsageUnauthorizedError';
+    this.status = status;
+  }
+}
+
+export class XaiSubscriptionUsageRateLimitedError extends Error {
+  constructor() {
+    super('xAI subscription usage rate limited (429)');
+    this.name = 'XaiSubscriptionUsageRateLimitedError';
+  }
+}
+
+export const XAI_SUBSCRIPTION_USAGE_EMPTY = 'empty' as const;
+export type XaiSubscriptionUsageFetchResult =
+  | XaiSubscriptionUsageSnapshot
+  | typeof XAI_SUBSCRIPTION_USAGE_EMPTY
+  | null;
+
+export function fingerprintXaiSubject(sub: string): string {
+  return createHash('sha256')
+    .update(`${XAI_SUB_FINGERPRINT_SALT}:${sub}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function throwIfQuotaFatalStatus(status: number): void {
+  if (status === 401 || status === 403) {
+    throw new XaiSubscriptionUsageUnauthorizedError(status);
+  }
+  if (status === 429) {
+    throw new XaiSubscriptionUsageRateLimitedError();
+  }
+}
+
+async function readQuotaJson(
+  fetchFn: typeof fetch,
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<{ ok: boolean; data: unknown }> {
+  const res = await fetchFn(url, {
+    method: 'GET',
+    headers,
+    signal,
+  });
+  throwIfQuotaFatalStatus(res.status);
+  if (!res.ok) return { ok: false, data: null };
+  try {
+    return { ok: true, data: await res.json() };
+  } catch {
+    return { ok: false, data: null };
+  }
+}
+
+async function readIdentityJson(
+  fetchFn: typeof fetch,
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<unknown> {
+  try {
+    const res = await fetchFn(url, {
+      method: 'GET',
+      headers,
+      signal,
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+function subjectFromUserinfo(data: unknown): string | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const sub = (data as { sub?: unknown }).sub;
+  return typeof sub === 'string' && sub.trim().length > 0 ? sub.trim() : null;
+}
+
+function userIdFromAccountUser(data: unknown): string | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const userId = (data as { userId?: unknown }).userId;
+  return typeof userId === 'string' && userId.trim().length > 0 ? userId.trim() : null;
+}
+
+export async function fetchXaiSubscriptionUsageSnapshot(opts: {
+  accessToken: string;
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+  identityTimeoutMs?: number;
+  now?: number;
+}): Promise<XaiSubscriptionUsageFetchResult> {
+  const quotaController = new AbortController();
+  const identityController = new AbortController();
+  const quotaTimeout = setTimeout(
+    () => quotaController.abort(),
+    opts.timeoutMs ?? QUOTA_FETCH_TIMEOUT_MS,
+  );
+  const identityTimeout = setTimeout(
+    () => identityController.abort(),
+    opts.identityTimeoutMs ?? IDENTITY_FETCH_TIMEOUT_MS,
+  );
+  const fetchFn = opts.fetchFn ?? fetch;
+  const now = opts.now ?? Date.now();
+  const baseHeaders = buildXaiCliProxyHeaders(opts.accessToken);
+  try {
+    const accountUserPromise = readIdentityJson(
+      fetchFn,
+      XAI_ACCOUNT_USER_URL,
+      baseHeaders,
+      identityController.signal,
+    );
+    const userinfoPromise = readIdentityJson(
+      fetchFn,
+      XAI_USERINFO_URL,
+      baseHeaders,
+      identityController.signal,
+    );
+    const [settings, credits] = await Promise.all([
+      readQuotaJson(fetchFn, XAI_SETTINGS_URL, baseHeaders, quotaController.signal),
+      readQuotaJson(fetchFn, XAI_BILLING_CREDITS_URL, baseHeaders, quotaController.signal),
+    ]);
+    const [accountUser, userinfo] = await Promise.all([accountUserPromise, userinfoPromise]);
+    void userIdFromAccountUser(accountUser);
+
+    const planLabel = parseXaiSettingsPlanLabel(settings.data);
+    const parsedCredits = parseXaiBillingCreditsConfig(credits.data, now);
+    const subject = subjectFromUserinfo(userinfo);
+    if (
+      !settings.ok
+      || !credits.ok
+      || !parsedCredits
+      || typeof parsedCredits.creditUsagePercent !== 'number'
+    ) {
+      return null;
+    }
+    const snapshot = buildXaiSubscriptionUsageSnapshot({
+      planLabel,
+      credits: parsedCredits,
+      accountFingerprint: subject ? fingerprintXaiSubject(subject) : null,
+      now,
+    });
+    if (!snapshot) {
+      if (settings.ok) {
+        log.warn('xAI subscription usage response had no parsable plan or weekly window');
+        return XAI_SUBSCRIPTION_USAGE_EMPTY;
+      }
+      return null;
+    }
+    return snapshot;
+  } catch (err) {
+    if (
+      err instanceof XaiSubscriptionUsageUnauthorizedError
+      || err instanceof XaiSubscriptionUsageRateLimitedError
+    ) {
+      throw err;
+    }
+    log.warn('xAI subscription usage fetch failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  } finally {
+    clearTimeout(quotaTimeout);
+    clearTimeout(identityTimeout);
+    if (!quotaController.signal.aborted) quotaController.abort();
+    if (!identityController.signal.aborted) identityController.abort();
+  }
+}

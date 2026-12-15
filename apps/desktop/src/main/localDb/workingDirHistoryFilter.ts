@@ -1,0 +1,70 @@
+import path from 'node:path';
+
+import type { DbClient } from './client/DbClient.js';
+import { getDbClient } from './client/current.js';
+import { dialogueWorkspaceRoots } from './dialogueWorkspace.js';
+import { normalizeWorkingDirForStorage } from '../../shared/workingDir.js';
+
+export function normalizeHistoryWorkingDir(raw: string | null | undefined): string | null {
+  return normalizeWorkingDirForStorage(raw);
+}
+
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[!%_]/g, (m) => `!${m}`);
+}
+
+export function managedDialogueRootLikePatterns(): string[] {
+  return [...new Set(dialogueWorkspaceRoots().flatMap(managedRootLikePatterns))];
+}
+
+function managedRootLikePatterns(rawRoot: string): string[] {
+  const patterns = new Set<string>([`${escapeLikePattern(rawRoot)}${path.sep}%`]);
+  const normRoot = normalizeWorkingDirForStorage(rawRoot);
+  if (normRoot) patterns.add(`${escapeLikePattern(normRoot)}/%`);
+  patterns.add(`${escapeLikePattern(rawRoot.replace(/\\/g, '/'))}/%`);
+  return [...patterns];
+}
+
+function isUnderManagedDialogueRoot(normalizedDir: string): boolean {
+  return dialogueWorkspaceRoots().some((root) => {
+    const normRoot = (normalizeWorkingDirForStorage(root) ?? '').replace(/\\/g, '/');
+    return !!normRoot && (normalizedDir === normRoot || normalizedDir.startsWith(`${normRoot}/`));
+  });
+}
+
+export async function resolveStoredWorkingDirCandidates(
+  raw: string | null | undefined,
+  readClient: () => DbClient = getDbClient,
+): Promise<string[]> {
+  const original = typeof raw === 'string' ? raw : '';
+  const target = normalizeWorkingDirForStorage(original);
+  if (!target) return [];
+
+  if (isUnderManagedDialogueRoot(target)) {
+    const probes = [...new Set([original, target])];
+    const rows = await readClient().query<{ workingDir: string | null }>(
+      `SELECT DISTINCT working_dir AS workingDir FROM sessions
+        WHERE working_dir IN (${probes.map(() => '?').join(',')})`,
+      probes,
+    );
+    return rows
+      .map((row) => row.workingDir)
+      .filter((stored): stored is string => typeof stored === 'string');
+  }
+
+  const exclusions = managedDialogueRootLikePatterns();
+  const rows = await readClient().query<{ workingDir: string | null }>(
+    `SELECT DISTINCT working_dir AS workingDir FROM sessions
+      WHERE working_dir IS NOT NULL
+        ${exclusions.map(() => "AND working_dir NOT LIKE ? ESCAPE '!'").join('\n        ')}`,
+    exclusions,
+  );
+  const out = new Set<string>();
+  for (const row of rows) {
+    const stored = row.workingDir;
+    if (typeof stored === 'string' && normalizeWorkingDirForStorage(stored) === target) {
+      out.add(stored);
+    }
+  }
+  return [...out];
+}

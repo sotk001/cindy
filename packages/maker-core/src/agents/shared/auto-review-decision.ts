@@ -1,0 +1,662 @@
+import { createAutoReviewIntentProjection, type AutoReviewUserIntent } from '@cindy/maker-shared/auto-review-intent';
+import { redactSensitiveText } from '@cindy/maker-shared/error-redaction';
+import type { EngineKind, UserMessage } from '../../types/common.js';
+import { AUTO_REVIEW_DELEGATED_CONTINUATION, AUTO_REVIEW_SOURCE_CONTENT, AUTO_REVIEW_USER_INTENT, MAIN_OWNED_SEND_CONTEXT, type SendOptions } from '../base-agent.js';
+
+import {
+  MAX_AUTO_REVIEW_ACTION_TEXT_CHARS,
+  MAX_AUTO_REVIEW_STATIC_TEXT_CHARS,
+  reviewAction,
+  type ReviewableAction,
+  type ReviewVerdict,
+} from './auto-review.js';
+
+export type AutoReviewDecision = {
+  verdict: 'allow' | 'block' | 'ask';
+  reason?: string;
+  policyReason?: true;
+  hostReason?: true;
+  unavailable?: boolean;
+  unavailableReason?: 'no_available_model' | 'quota_exhausted';
+};
+
+export const AUTO_REVIEW_UNAVAILABLE_CODE = 'AUTO_REVIEW_UNAVAILABLE';
+export const AUTO_REVIEW_NO_AVAILABLE_MODEL_CODE = 'AUTO_REVIEW_NO_AVAILABLE_MODEL';
+export const AUTO_REVIEW_UNAVAILABLE_QUOTA_CODE = 'AUTO_REVIEW_UNAVAILABLE_QUOTA';
+const AUTO_REVIEW_UNAVAILABLE_QUOTA_TEXT =
+  'An automatic review provider has exhausted its quota. Check its usage or billing, '
+  + 'or customize Auxiliary models in Settings on the computer running the Agent. '
+  + 'Actions that need review still require your confirmation.';
+const AUTO_REVIEW_NO_AVAILABLE_MODEL_TEXT =
+  'No automatic review model is available. On the computer running the Agent, '
+  + 'enable and connect a review provider in Model providers, or customize Auxiliary models in Settings. '
+  + 'Actions that need review still require your confirmation.';
+
+const AUTO_REVIEW_UNAVAILABLE_FALLBACK_TEXT =
+  'Auto-review could not reach a decision, so actions that need review now need your '
+  + 'confirmation. Switch this task to Full access if you would rather not be interrupted. '
+  + 'That mode is higher risk.';
+
+export function isAutoReviewUnavailableNotice(message: unknown): boolean {
+  return typeof message === 'string'
+    && (message.startsWith(`[${AUTO_REVIEW_UNAVAILABLE_CODE}]`)
+      || isAutoReviewNoAvailableModelNotice(message)
+      || isAutoReviewQuotaExhaustedNotice(message));
+}
+
+export function isAutoReviewQuotaExhaustedNotice(message: unknown): boolean {
+  return typeof message === 'string' && message.startsWith(`[${AUTO_REVIEW_UNAVAILABLE_QUOTA_CODE}]`);
+}
+
+export function isAutoReviewNoAvailableModelNotice(message: unknown): boolean {
+  return typeof message === 'string' && message.startsWith(`[${AUTO_REVIEW_NO_AVAILABLE_MODEL_CODE}]`);
+}
+
+export function createAutoReviewUnavailableNotice(
+  emit: (message: string) => void,
+): { notify(decision?: AutoReviewDecision): void; reset(): void } {
+  let sent = false;
+  return {
+    notify(decision): void {
+      if (sent) return;
+      sent = true;
+      emit(decision?.unavailable === true && decision.unavailableReason === 'quota_exhausted'
+        ? `[${AUTO_REVIEW_UNAVAILABLE_QUOTA_CODE}] ${AUTO_REVIEW_UNAVAILABLE_QUOTA_TEXT}`
+        : decision?.unavailable === true && decision.unavailableReason === 'no_available_model'
+        ? `[${AUTO_REVIEW_NO_AVAILABLE_MODEL_CODE}] ${AUTO_REVIEW_NO_AVAILABLE_MODEL_TEXT}`
+        : `[${AUTO_REVIEW_UNAVAILABLE_CODE}] ${AUTO_REVIEW_UNAVAILABLE_FALLBACK_TEXT}`);
+    },
+    reset(): void {
+      sent = false;
+    },
+  };
+}
+
+export const AUTO_REVIEW_UNAVAILABLE_PROMPT_TEXT =
+  'Automatic review could not finish, so this action needs your confirmation.';
+
+export const AUTO_REVIEW_UNAVAILABLE_METADATA_KEY = 'autoReviewUnavailable';
+
+export const AUTO_REVIEW_CONFIRM_UNDELIVERED_CODE = 'AUTO_REVIEW_CONFIRM_UNDELIVERED';
+
+const AUTO_REVIEW_CONFIRM_UNDELIVERED_FALLBACK_TEXT =
+  'Automatic review was unavailable, and the confirmation request was not completed. '
+  + 'This is not a user rejection — do not retry the same action as if the user declined.';
+
+export function isAutoReviewConfirmUndeliveredNotice(message: unknown): boolean {
+  return typeof message === 'string'
+    && message.startsWith(`[${AUTO_REVIEW_CONFIRM_UNDELIVERED_CODE}]`);
+}
+
+export function createAutoReviewConfirmUndeliveredNotice(
+  emit: (message: string) => void,
+): { notify(): void; reset(): void } {
+  let sent = false;
+  return {
+    notify(): void {
+      if (sent) return;
+      sent = true;
+      emit(
+        `[${AUTO_REVIEW_CONFIRM_UNDELIVERED_CODE}] ${AUTO_REVIEW_CONFIRM_UNDELIVERED_FALLBACK_TEXT}`,
+      );
+    },
+    reset(): void {
+      sent = false;
+    },
+  };
+}
+
+export const SYSTEM_PERMISSION_DENIAL_REASONS: ReadonlySet<string> = new Set([
+  'no_interaction_resolver',
+  'no_resolver_attached',
+  'no_interaction_route',
+  'no_listener_attached',
+  'interaction_resolver_error',
+  'resolver_threw',
+  'approval_timeout',
+  'interaction_handler_failed',
+  'interaction_timeout',
+  'hook_interaction_timeout',
+  'timeout',
+  'stale_turn',
+  'stale_route',
+  'duplicate_request_id',
+  'session_closed',
+  'session_aborted',
+  'session_cleanup',
+  'session_disposed',
+  'session disposed',
+  'interaction_route_released',
+  'hook_turn_terminal',
+  'turn_terminal',
+  'not_renderable',
+  'headless_interaction_unavailable',
+  'no_card',
+  'rich_output_not_supported',
+  'replaced_by_new_request',
+  'wecom_interaction_disconnected',
+  'wecom_interaction_timeout',
+  'wecom_interaction_send_failed',
+  'wecom_interaction_cancelled_by_stop',
+  'wechat_interaction_timeout',
+  'wechat_interaction_send_failed',
+  'wechat_binding_stopped',
+  'wechat_user_stopped',
+  'turn_idle_reconcile',
+  'orca_disable',
+  'session_running_race',
+  'turn_not_dispatched',
+  'unattended_permission_blocked',
+]);
+
+export const SYSTEM_PERMISSION_DENIAL_PREFIXES: readonly string[] = Object.freeze([
+  'card send failed:',
+  'pending failed:',
+  'text interaction failed:',
+  'register failed:',
+  'permission_mode_changed_to_',
+  'plan_mode_',
+  'wecom_interaction_',
+  'wechat_interaction_',
+]);
+
+export function isSystemPermissionDenialReason(reason: unknown): boolean {
+  if (typeof reason !== 'string' || reason.length === 0) return false;
+  if (SYSTEM_PERMISSION_DENIAL_REASONS.has(reason)) return true;
+  return SYSTEM_PERMISSION_DENIAL_PREFIXES.some((prefix) => reason.startsWith(prefix));
+}
+
+export function isPermissionConfirmationTimeoutReason(reason: unknown): reason is string {
+  return isSystemPermissionDenialReason(reason)
+    && (reason === 'timeout' || (reason as string).endsWith('_timeout'));
+}
+
+export const PERMISSION_CONFIRMATION_TIMEOUT_GUIDANCE = 'No one confirmed it before the confirmation timed out; the user did not reject it. Do not retry the same call automatically. Use an approach that does not need confirmation, or tell the user this step needs their confirmation.';
+
+export const PERMISSION_UNATTENDED_BLOCKED_GUIDANCE = 'This scheduled run is unattended and an earlier permission confirmation timed out or had no approval channel; the user did not reject it. Do not retry interactive permission calls in this run. Use a non-interactive path or stop and report which permission is needed.';
+
+export function formatPermissionDenial(source: 'auto' | 'user' | 'system', reason?: string): string {
+  const label = source === 'auto' ? 'Cindy Auto-review denied this tool call'
+    : source === 'user' ? 'User denied this tool call via Cindy'
+      : 'Cindy could not approve this tool call';
+  const trimmed = reason?.trim();
+  if (source === 'system' && trimmed === 'unattended_permission_blocked') {
+    return `${label} (${trimmed}). ${PERMISSION_UNATTENDED_BLOCKED_GUIDANCE}`;
+  }
+  if (source === 'system' && isPermissionConfirmationTimeoutReason(trimmed)) {
+    return `${label} (${trimmed!.slice(0, 240)}). ${PERMISSION_CONFIRMATION_TIMEOUT_GUIDANCE}`;
+  }
+  const detail = trimmed?.slice(0, 240);
+  return detail ? `${label}: ${detail}` : `${label}.`;
+}
+
+export function isAutoReviewUnavailableMetadata(
+  metadata: Record<string, unknown> | undefined,
+): boolean {
+  return metadata?.[AUTO_REVIEW_UNAVAILABLE_METADATA_KEY] === true;
+}
+
+export function annotatePermissionRequestForUnavailableReview<
+  T extends {
+    kind: 'permission';
+    description?: string;
+    metadata?: Record<string, unknown>;
+  },
+>(req: T, reason?: string): T {
+  const { autoReviewUnavailableReason: _previousReason, ...metadata } = req.metadata ?? {};
+  return {
+    ...req,
+    description: AUTO_REVIEW_UNAVAILABLE_PROMPT_TEXT,
+    metadata: {
+      ...metadata,
+      [AUTO_REVIEW_UNAVAILABLE_METADATA_KEY]: true,
+      ...(reason === AUTO_REVIEW_UNAVAILABLE_QUOTA_TEXT ? { autoReviewUnavailableReason: 'quota_exhausted' } : {}),
+    },
+  };
+}
+
+export const AUTO_REVIEW_REASON_METADATA_KEY = 'autoReviewReason';
+
+export function autoReviewReasonFromMetadata(
+  metadata: Record<string, unknown> | undefined,
+): string | undefined {
+  const reason = metadata?.[AUTO_REVIEW_REASON_METADATA_KEY];
+  return typeof reason === 'string' && reason.trim() ? reason.trim() : undefined;
+}
+
+export function annotatePermissionRequestForAutoReview<
+  T extends {
+    kind: 'permission';
+    description?: string;
+    metadata?: Record<string, unknown>;
+  },
+>(req: T, review: { unavailable?: boolean; reason?: string } | undefined): T {
+  if (review?.unavailable) return annotatePermissionRequestForUnavailableReview(req, review.reason);
+  const reason = review?.reason?.trim().slice(0, MAX_AUTO_REVIEW_REASON_CHARS);
+  if (!reason) return req;
+  return { ...req, metadata: { ...req.metadata, [AUTO_REVIEW_REASON_METADATA_KEY]: reason } };
+}
+
+export interface AutoReviewRequest {
+  sessionId?: string;
+  agentKind: EngineKind;
+  providerId?: string | null;
+  model: string;
+  userIntent: AutoReviewUserIntent;
+  precedingBlockedActions?: readonly ReviewableAction[];
+  agentContext?: AutoReviewAgentContext;
+  subagentCall?: true;
+  authorizationContext?: {
+    requesterAuthority: 'owner' | 'guest' | 'unknown';
+    source: 'group' | 'direct';
+  };
+  verifiedOrcaWorkerRoute?: {
+    executionDeviceConfirmed: true;
+    modelSourceConfirmed: true;
+    revision: string;
+  };
+  delegatedTask?: {
+    source: 'approved-plugin';
+    pluginId: string;
+    role: 'coordinator' | 'worker';
+    task: string;
+    workingDir: string;
+    authorizationRevision: string;
+  };
+  authorizationError?: string;
+  action: ReviewableAction;
+  workspaceRoots: string[];
+  writableRoots?: string[];
+  platform: NodeJS.Platform;
+}
+
+export type AutoReviewDelegate = ((request: AutoReviewRequest) => Promise<AutoReviewDecision | null>) & {
+  prepareRequest?: (request: AutoReviewRequest) => Promise<AutoReviewRequest>;
+};
+
+export async function withAutoReviewContext(
+  request: AutoReviewRequest,
+  delegate: AutoReviewDelegate | undefined,
+  evaluate: (prepared: AutoReviewRequest) => Promise<AutoReviewDecision>,
+  finalize: (decision: AutoReviewDecision) => AutoReviewDecision = decision => decision,
+): Promise<AutoReviewDecision> {
+  try {
+    const prepared = delegate?.prepareRequest ? await delegate.prepareRequest(request) : request;
+    if (prepared.authorizationError) {
+      return { verdict: 'block', reason: prepared.authorizationError, policyReason: true };
+    }
+    const fingerprint = JSON.stringify(prepared);
+    const decision = await evaluate(prepared);
+    if (delegate?.prepareRequest) {
+      const current = await delegate.prepareRequest(request);
+      if (current.authorizationError || JSON.stringify(current) !== fingerprint) {
+        return {
+          verdict: 'block',
+          reason: 'Delegated authorization changed; retry against the current scope.',
+          policyReason: true,
+        };
+      }
+    }
+    return finalize(decision);
+  } catch {
+    return {
+      verdict: 'ask',
+      unavailable: true,
+      reason: 'Host could not verify the current authorization; this action needs your confirmation.',
+      policyReason: true,
+    };
+  }
+}
+
+export function toolAutoReviewAction(
+  toolName: string,
+  input: unknown,
+  context?: string,
+  executionEvidence?: unknown,
+): ReviewableAction {
+  const evidence = executionEvidence && typeof executionEvidence === 'object'
+    ? executionEvidence as Record<string, unknown> : undefined;
+  const action = evidence?.action && typeof evidence.action === 'object'
+    ? evidence.action as Record<string, unknown> : evidence;
+  if (action?.kind === 'file-write') {
+    input = undefined;
+  }
+  return { kind: 'other', description: JSON.stringify({ toolName, input, context, executionEvidence }) };
+}
+
+export { MAX_AUTO_REVIEW_ACTION_TEXT_CHARS } from './auto-review.js';
+const MAX_AUTO_REVIEW_REASON_CHARS = 240;
+export interface AutoReviewTimeoutPolicy {
+  requestTimeoutMs: number;
+  delegateTimeoutMs: number;
+}
+
+export const DEFAULT_AUTO_REVIEW_TIMEOUT_POLICY: Readonly<AutoReviewTimeoutPolicy> = Object.freeze({
+  requestTimeoutMs: 12_000,
+  delegateTimeoutMs: 13_000,
+});
+
+export const AUTO_REVIEW_RETRY_ATTEMPTS = 3;
+export const AUTO_REVIEW_RETRY_BACKOFF_MS: readonly number[] = Object.freeze([100, 200]);
+
+export const AUTO_REVIEW_MAX_REQUEST_TIMEOUT_MS = 30_000;
+
+export const AUTO_REVIEW_RETRY_SCHEDULING_SLACK_MS = 2_000;
+
+export function autoReviewRetryBudgetMs(
+  requestTimeoutMs: number,
+  attempts: number = AUTO_REVIEW_RETRY_ATTEMPTS,
+): number {
+  const backoffTotal = AUTO_REVIEW_RETRY_BACKOFF_MS
+    .slice(0, Math.max(0, attempts - 1))
+    .reduce((sum, ms) => sum + ms, 0);
+  return requestTimeoutMs * attempts + backoffTotal;
+}
+
+const AUTO_REVIEW_DELEGATE_HARD_CEILING_MS =
+  autoReviewRetryBudgetMs(AUTO_REVIEW_MAX_REQUEST_TIMEOUT_MS)
+  + AUTO_REVIEW_RETRY_SCHEDULING_SLACK_MS * 2;
+
+export function getAutoReviewDelegateHardCeilingMs(): number {
+  return AUTO_REVIEW_DELEGATE_HARD_CEILING_MS;
+}
+const AUTO_REVIEW_TIMEOUT = Symbol('auto-review-timeout');
+
+export function getAutoReviewActionTextLength(action: ReviewableAction): number {
+  switch (action.kind) {
+    case 'exec':
+      return action.command.length + (action.cwd?.length ?? 0);
+    case 'read':
+      return action.path?.length ?? 0;
+    case 'file-write':
+      return (action.path?.length ?? 0) + (action.resolvedPath?.length ?? 0)
+        + (action.resolvedWritableRoots?.reduce((total, root) => total + root.length, 0) ?? 0);
+    case 'network':
+      return (action.target?.length ?? 0) + (action.operation?.length ?? 0)
+        + (action.request?.length ?? 0);
+    case 'other':
+      return action.description?.length ?? 0;
+    default:
+      return 0;
+  }
+}
+
+export type LocalAutoReviewTier = Exclude<ReviewVerdict, 'prompt'> | 'needs-review';
+
+export function classifyLocalAutoReviewTier(
+  request: AutoReviewRequest,
+): LocalAutoReviewTier {
+  if (getAutoReviewActionTextLength(request.action) > MAX_AUTO_REVIEW_STATIC_TEXT_CHARS) return 'needs-review';
+  const verdict = reviewAction(
+    request.action,
+    request.workspaceRoots,
+    { platform: request.platform, writableRoots: request.writableRoots },
+  );
+  return verdict === 'prompt' ? 'needs-review' : verdict;
+}
+
+function missingReviewEvidence(action: ReviewableAction): string | null {
+  switch (action.kind) {
+    case 'file-write':
+      return action.path?.trim()
+        ? null
+        : 'File-write review needs a concrete destination path.';
+    case 'exec':
+      return action.command.trim()
+        ? null
+        : 'Command review needs concrete command text.';
+    case 'network':
+      return action.target?.trim()
+        ? null
+        : 'Network review needs a concrete destination or query.';
+    case 'other':
+      if (!action.description?.trim()) return 'Unknown actions cannot be reviewed without concrete action details.';
+      return fileChangeWithoutPaths(action.description)
+        ? 'File-change review needs concrete paths.'
+        : null;
+    default:
+      return null;
+  }
+}
+
+function fileChangeWithoutPaths(description: string): boolean {
+  let envelope: unknown;
+  try { envelope = JSON.parse(description); } catch { return false; }
+  if (!envelope || typeof envelope !== 'object') return false;
+  const { toolName, input } = envelope as { toolName?: unknown; input?: unknown };
+  if (toolName !== 'file_change') return false;
+  const changes = input && typeof input === 'object' ? (input as { changes?: unknown }).changes : undefined;
+  const paths = Array.isArray(changes)
+    ? changes.map((change) => (change && typeof change === 'object' ? (change as { path?: unknown }).path : undefined))
+    : changes && typeof changes === 'object' ? Object.keys(changes) : [];
+  return !paths.some((path) => typeof path === 'string' && path.trim().length > 0);
+}
+
+function oversizedReviewEvidence(action: ReviewableAction): string | null {
+  return getAutoReviewActionTextLength(action) > MAX_AUTO_REVIEW_ACTION_TEXT_CHARS
+    ? 'This action is too large for automatic review in full, so it needs your confirmation.'
+    : null;
+}
+
+export async function resolveAutoReviewDecision(
+  request: AutoReviewRequest,
+  delegate: AutoReviewDelegate | undefined,
+  hostAutoApprove = false,
+  hostShortcutOnly = false,
+): Promise<AutoReviewDecision> {
+  if (hostAutoApprove && !request.delegatedTask) return { verdict: 'allow' };
+  if (hostShortcutOnly) return { verdict: 'ask' };
+  const oversizedEvidenceReason = oversizedReviewEvidence(request.action);
+  if (oversizedEvidenceReason) {
+    return { verdict: 'ask', reason: oversizedEvidenceReason, policyReason: true };
+  }
+  const localTier = classifyLocalAutoReviewTier(request);
+  if (localTier === 'auto-approve' && !request.delegatedTask) return { verdict: 'allow' };
+  const missingEvidenceReason = missingReviewEvidence(request.action);
+  if (missingEvidenceReason) {
+    return {
+      verdict: 'block',
+      reason: missingEvidenceReason,
+      policyReason: true,
+    };
+  }
+  if (!delegate) {
+    return {
+      verdict: 'ask',
+      reason: 'Automatic review is unavailable, so this action needs your confirmation.',
+      policyReason: true,
+      unavailable: true,
+    };
+  }
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const decision = await Promise.race([
+      delegate(request),
+      new Promise<typeof AUTO_REVIEW_TIMEOUT>((resolve) => {
+        timeout = setTimeout(
+          () => resolve(AUTO_REVIEW_TIMEOUT),
+          AUTO_REVIEW_DELEGATE_HARD_CEILING_MS,
+        );
+      }),
+    ]);
+    if (
+      decision !== AUTO_REVIEW_TIMEOUT
+      && (
+        decision?.verdict === 'allow'
+        || decision?.verdict === 'block'
+        || decision?.verdict === 'ask'
+      )
+    ) {
+      if (decision.verdict === 'ask' && decision.unavailable === true
+        && (decision.unavailableReason === 'no_available_model' || decision.unavailableReason === 'quota_exhausted')) {
+        return {
+          verdict: 'ask', unavailable: true, unavailableReason: decision.unavailableReason,
+          reason: decision.unavailableReason === 'quota_exhausted'
+            ? AUTO_REVIEW_UNAVAILABLE_QUOTA_TEXT : AUTO_REVIEW_NO_AVAILABLE_MODEL_TEXT,
+        };
+      }
+      const reason = typeof decision.reason === 'string'
+        ? decision.reason.trim().slice(0, MAX_AUTO_REVIEW_REASON_CHARS)
+        : '';
+      const hostAuthored = decision.hostReason === true;
+      return {
+        verdict: decision.verdict,
+        ...(reason ? { reason } : {}),
+        ...(hostAuthored ? { policyReason: true } : {}),
+      };
+    }
+  } catch {
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+  return {
+    verdict: 'ask',
+    reason: 'Automatic review could not complete, so this action needs your confirmation.',
+    policyReason: true,
+    unavailable: true,
+  };
+}
+
+export type { AutoReviewUserIntent, AutoReviewUserReferences } from '@cindy/maker-shared/auto-review-intent';
+const intentProjection = createAutoReviewIntentProjection();
+const compactCurrentUserIntent = intentProjection.compact;
+function userIntentText(content: UserMessage['content']): string {
+  return (typeof content === 'string'
+    ? content
+    : content
+      .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n')).trim();
+}
+
+export function extractAutoReviewUserIntent(content: UserMessage['content']): string {
+  return compactCurrentUserIntent(userIntentText(content));
+}
+
+export const normalizeAutoReviewUserIntent = intentProjection.normalize;
+
+export function appendAutoReviewUserIntent(previous: AutoReviewUserIntent | undefined, content: UserMessage['content'], sendOpts?: SendOptions): AutoReviewUserIntent {
+  if (sendOpts?.[AUTO_REVIEW_DELEGATED_CONTINUATION] && previous !== undefined) return normalizeAutoReviewUserIntent(previous);
+  if (sendOpts?.[AUTO_REVIEW_USER_INTENT] !== undefined) {
+    return intentProjection.withReferences(
+      normalizeAutoReviewUserIntent(sendOpts[AUTO_REVIEW_USER_INTENT]),
+      sendOpts?.[MAIN_OWNED_SEND_CONTEXT]?.autoReviewReferences,
+    );
+  }
+  const sourceContent = sendOpts?.[AUTO_REVIEW_SOURCE_CONTENT] ?? content;
+  const latest = userIntentText(sendOpts?.[MAIN_OWNED_SEND_CONTEXT]?.rawChannelText ?? sourceContent);
+  const hasAttachments = Array.isArray(sourceContent) && sourceContent.some((block) => block.type !== 'text');
+  return intentProjection.withReferences(
+    intentProjection.append(hasAttachments ? '' : previous, latest),
+    sendOpts?.[MAIN_OWNED_SEND_CONTEXT]?.autoReviewReferences,
+  );
+}
+
+export function isAutoReviewNewUserInput(sendOpts?: SendOptions): boolean {
+  return !sendOpts?.[AUTO_REVIEW_DELEGATED_CONTINUATION];
+}
+
+export interface AutoReviewAgentContext {
+  lastReplyToUser?: string;
+  statedPurpose?: string;
+}
+
+export const MAX_AUTO_REVIEW_AGENT_CONTEXT_CHARS = 2_000;
+
+const MAX_AGENT_TEXT_WINDOW_CHARS = 32_000;
+
+function tailOf(text: string): string {
+  const trimmed = redactSensitiveText(text).trim();
+  return trimmed.length <= MAX_AUTO_REVIEW_AGENT_CONTEXT_CHARS
+    ? trimmed
+    : `…${trimmed.slice(-(MAX_AUTO_REVIEW_AGENT_CONTEXT_CHARS - 1))}`;
+}
+
+export function createAutoReviewAgentTextTracker() {
+  let explanation = '';
+  let afterTool = false;
+  let lastReplyToUser = '';
+  let textSinceInput = false;
+  return {
+    observe(event: { type: string; data?: unknown; turnScope?: string; agentMeta?: Record<string, unknown> | null }): void {
+      if (event.turnScope === 'background' || event.agentMeta?.parentUuid || event.agentMeta?.parentToolUseId) return;
+      if (event.type === 'tool_use') { afterTool = true; return; }
+      if (event.type !== 'text') return;
+      const data = event.data && typeof event.data === 'object' ? event.data as { text?: unknown; isFinal?: unknown; runtimeActivity?: unknown } : {};
+      if (typeof data.text !== 'string' || data.runtimeActivity === 'snapshot') return;
+      if (afterTool || data.isFinal === true) explanation = '';
+      afterTool = false;
+      textSinceInput = true;
+      explanation = (explanation + data.text).slice(-MAX_AGENT_TEXT_WINDOW_CHARS);
+    },
+    beginUserInput(): void {
+      if (textSinceInput) lastReplyToUser = explanation;
+      textSinceInput = false;
+      explanation = '';
+      afterTool = false;
+    },
+    snapshot(toolDescription?: unknown, mainScope = true): AutoReviewAgentContext | undefined {
+      const purpose = [typeof toolDescription === 'string' ? toolDescription.slice(-MAX_AGENT_TEXT_WINDOW_CHARS).trim() : '', mainScope ? explanation.trim() : '']
+        .filter(Boolean).join('\n');
+      const context = {
+        ...(lastReplyToUser.trim() ? { lastReplyToUser: tailOf(lastReplyToUser) } : {}),
+        ...(purpose ? { statedPurpose: tailOf(purpose) } : {}),
+      };
+      return Object.keys(context).length ? context : undefined;
+    },
+  };
+}
+
+export function sameAutoReviewAuthority(
+  previous: AutoReviewRequest['authorizationContext'] | null | undefined,
+  next: AutoReviewRequest['authorizationContext'] | null | undefined,
+): boolean {
+  const prevRole = previous?.requesterAuthority ?? 'owner';
+  const nextRole = next?.requesterAuthority ?? 'owner';
+  if (prevRole === 'owner' && nextRole === 'owner') return true;
+  return JSON.stringify(previous ?? null) === JSON.stringify(next ?? null);
+}
+
+export function createAutoReviewActionContext() {
+  let blocked: ReviewableAction[] = [];
+  let preceding: readonly ReviewableAction[] = [];
+  return {
+    advance(sameAuthority: boolean): void {
+      preceding = sameAuthority ? blocked : [];
+      blocked = [];
+    },
+    record(action: ReviewableAction, decision: AutoReviewDecision): void {
+      if (decision.verdict !== 'block' || getAutoReviewActionTextLength(action) > MAX_AUTO_REVIEW_STATIC_TEXT_CHARS) return;
+      const snapshot = JSON.parse(JSON.stringify(action)) as ReviewableAction;
+      const key = JSON.stringify(snapshot);
+      blocked = [...blocked.filter((item) => JSON.stringify(item) !== key), snapshot].slice(-3);
+      while (blocked.length && JSON.stringify(blocked).length > MAX_AUTO_REVIEW_STATIC_TEXT_CHARS) blocked.shift();
+    },
+    get precedingBlockedActions(): readonly ReviewableAction[] { return preceding; },
+  };
+}
+
+export function composeAutoReviewIntentWithApprovedPlan(
+  currentUserIntent: AutoReviewUserIntent,
+  approvedPlan: string,
+): AutoReviewUserIntent {
+  const plan = approvedPlan.trim();
+  if (!plan) return normalizeAutoReviewUserIntent(currentUserIntent);
+  return appendAutoReviewUserIntent(currentUserIntent, `Approved plan:\n${plan}`);
+}
+
+export function composeAutoReviewIntentWithClarification(
+  currentUserIntent: AutoReviewUserIntent,
+  clarifications: readonly { question?: string; answer?: string }[],
+): AutoReviewUserIntent {
+  const lines = clarifications
+    .map(({ question, answer }) => {
+      const q = (question ?? '').trim();
+      const a = (answer ?? '').trim();
+      if (!a) return '';
+      return q ? `- ${q} → ${a}` : `- ${a}`;
+    })
+    .filter(Boolean);
+  if (lines.length === 0) return normalizeAutoReviewUserIntent(currentUserIntent);
+  return appendAutoReviewUserIntent(currentUserIntent, `Clarifications:\n${lines.join('\n')}`);
+}

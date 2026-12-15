@@ -1,0 +1,380 @@
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import * as AlertDialog from '@radix-ui/react-alert-dialog';
+import { useTranslation } from 'react-i18next';
+import { X } from 'lucide-react';
+
+import { flashScrollbar } from '@/lib/scrollbarAutoHide';
+import { cn } from '@/lib/utils';
+import { WINDOW_DRAG_STYLE, WINDOW_NO_DRAG_STYLE } from '@/components/layout/windowDrag';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Tooltip } from '@/components/ui/tooltip';
+import { Z_INDEX_LAYERS } from '@/styles/generated/token-mappings';
+import { useHeldWhileBlockingPrompt } from '@/components/ui/blocking-prompt-hold';
+
+const CONFIRM_ACTION_CLASS =
+  'h-auto min-h-9 min-w-[96px] max-w-full whitespace-normal [overflow-wrap:anywhere] py-1.5';
+
+export interface ConfirmDialogCheckboxItem {
+  id: string;
+  label: string;
+  defaultChecked?: boolean;
+}
+
+export interface ConfirmDialogOverrides {
+  description: string;
+  confirmText: string;
+  confirmVariant?: 'destructive';
+}
+
+export interface ConfirmDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  description?: string;
+  textClassName?: string;
+  descriptionClassName?: string;
+  content?: ReactNode;
+  maxWidth?: number;
+  confirmText?: string;
+  cancelText?: string;
+  showCancel?: boolean;
+  showCloseButton?: boolean;
+  tertiaryText?: string;
+  dontShowAgainLabel?: string;
+  checkboxDefaultChecked?: boolean;
+  autoFocusConfirm?: boolean;
+  restoreFocusTarget?: () => HTMLElement | null;
+  confirmDisabled?: boolean;
+  requireTypedConfirmation?: {
+    expected: string;
+    label: ReactNode;
+    placeholder?: string;
+  };
+  contentSelectable?: boolean;
+  zIndex?: number;
+  confirmVariant?: 'default' | 'destructive';
+  checkedOverrides?: ConfirmDialogOverrides;
+  checkboxes?: readonly ConfirmDialogCheckboxItem[];
+  resolveCheckedOverrides?: (checkedIds: ReadonlySet<string>) => ConfirmDialogOverrides | undefined;
+  confirmIcon?: ReactNode;
+  describeContent?: boolean;
+  loading?: boolean;
+  onConfirm?: (opts?: { dontShowAgain?: boolean; checkedIds?: string[] }) => void;
+  onCancel?: () => void;
+  onTertiary?: () => void;
+}
+
+export function ConfirmDialog({
+  open: requestedOpen,
+  onOpenChange,
+  title,
+  description: defaultDescription,
+  textClassName,
+  descriptionClassName,
+  content,
+  maxWidth,
+  confirmText,
+  cancelText,
+  showCancel = true,
+  showCloseButton = false,
+  tertiaryText,
+  dontShowAgainLabel,
+  checkboxDefaultChecked = false,
+  autoFocusConfirm,
+  restoreFocusTarget,
+  confirmDisabled = false,
+  requireTypedConfirmation,
+  contentSelectable = false,
+  confirmVariant: defaultConfirmVariant = 'default',
+  checkedOverrides,
+  checkboxes,
+  resolveCheckedOverrides,
+  confirmIcon,
+  describeContent = false,
+  loading = false,
+  onConfirm,
+  onCancel,
+  onTertiary,
+  zIndex = Z_INDEX_LAYERS.modal,
+}: ConfirmDialogProps) {
+  const { t } = useTranslation();
+  const open = useHeldWhileBlockingPrompt(requestedOpen);
+  const bodyId = useId();
+  const resolvedCancelText = cancelText ?? t('commonUi.confirmDialog.cancel');
+  const [dontShowAgain, setDontShowAgain] = useState(checkboxDefaultChecked);
+  const checkboxResetKey =
+    checkboxes?.map((item) => `${item.id}:${item.defaultChecked ? '1' : '0'}`).join('|') ?? '';
+  const initialCheckedIds = () =>
+    new Set(checkboxes?.filter((item) => item.defaultChecked).map((item) => item.id) ?? []);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(initialCheckedIds);
+  const hasMultipleCheckboxes = Boolean(checkboxes && checkboxes.length > 0);
+  const overrides = hasMultipleCheckboxes
+    ? resolveCheckedOverrides?.(checkedIds)
+    : dontShowAgain
+      ? checkedOverrides
+      : undefined;
+  const description = overrides?.description ?? defaultDescription;
+  const confirmVariant = overrides?.confirmVariant ?? defaultConfirmVariant;
+  const resolvedConfirmText = overrides?.confirmText ?? confirmText ?? t('commonUi.confirmDialog.confirm');
+  const buildConfirmOpts = () =>
+    hasMultipleCheckboxes ? { dontShowAgain, checkedIds: [...checkedIds] } : { dontShowAgain };
+  useEffect(() => {
+    if (open) setDontShowAgain(checkboxDefaultChecked);
+  }, [open, checkboxDefaultChecked]);
+  useEffect(() => {
+    if (open) setCheckedIds(initialCheckedIds());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, checkboxResetKey]);
+  const [typedConfirmation, setTypedConfirmation] = useState('');
+  useEffect(() => {
+    if (open) setTypedConfirmation('');
+  }, [open]);
+  const typedConfirmationSatisfied =
+    !requireTypedConfirmation || typedConfirmation === requireTypedConfirmation.expected;
+  const confirmBlocked = loading || confirmDisabled || !typedConfirmationSatisfied;
+  const confirmBtnRef = useRef<HTMLButtonElement>(null);
+  const typedConfirmationRef = useRef<HTMLInputElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const revealScrollbar = () => {
+    requestAnimationFrame(() => {
+      if (scrollRef.current) flashScrollbar(scrollRef.current);
+    });
+  };
+  useEffect(() => {
+    if (!open) return;
+    const raf = requestAnimationFrame(() => {
+      if (scrollRef.current) flashScrollbar(scrollRef.current);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open]);
+  return (
+    <AlertDialog.Root open={open} onOpenChange={onOpenChange}>
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay
+          className={cn(
+            'modal-scrim fixed inset-0 z-modal',
+          )}
+          style={{ ...WINDOW_DRAG_STYLE, zIndex }}
+        >
+          <AlertDialog.Content
+            className={cn(
+              'modal-panel fixed inset-0 z-modal m-auto h-fit',
+              'flex max-h-[85vh] flex-col',
+              'w-full p-4',
+              contentSelectable ? 'select-text' : 'select-none',
+            )}
+            style={{ ...WINDOW_NO_DRAG_STYLE, maxWidth: maxWidth ?? 400, zIndex }}
+            {...(describeContent && content
+              ?
+                { 'aria-describedby': bodyId }
+              : !description
+                ? { 'aria-describedby': undefined }
+                : {})}
+            onEscapeKeyDown={(e) => {
+              if (loading) e.preventDefault();
+            }}
+            onCloseAutoFocus={(event) => {
+              const target = restoreFocusTarget?.();
+              if (target?.isConnected) {
+                event.preventDefault();
+                target.focus();
+              }
+            }}
+            onOpenAutoFocus={
+              requireTypedConfirmation || autoFocusConfirm
+                ? (e) => {
+                    e.preventDefault();
+                    if (requireTypedConfirmation) {
+                      typedConfirmationRef.current?.focus();
+                      return;
+                    }
+                    confirmBtnRef.current?.focus();
+                  }
+                : undefined
+            }
+          >
+            {showCloseButton && (
+              <Tooltip.Provider>
+                <Tooltip.Root>
+                  <Tooltip.Trigger asChild>
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      className="absolute right-3 top-3 w-8 border-transparent bg-transparent px-0 text-[var(--confirm-desc)]"
+                      disabled={loading}
+                      aria-label={t('common.dismiss')}
+                      onClick={() => onOpenChange(false)}
+                    >
+                      <X size={16} aria-hidden />
+                    </Button>
+                  </Tooltip.Trigger>
+                  <Tooltip.Content style={{ zIndex: zIndex + 1 }}>
+                    {t('common.dismiss')}
+                  </Tooltip.Content>
+                </Tooltip.Root>
+              </Tooltip.Provider>
+            )}
+            <AlertDialog.Title
+              className={cn(
+                'shrink-0 text-lg font-medium text-[var(--confirm-title)]',
+                showCloseButton && 'pr-9',
+                textClassName,
+              )}
+            >
+              {title}
+            </AlertDialog.Title>
+            {(description || content) && (
+              <div
+                ref={scrollRef}
+                id={describeContent && content ? bodyId : undefined}
+                onClickCapture={revealScrollbar}
+                className={cn(
+                  'min-h-0 flex-1 overflow-y-auto overscroll-contain',
+                  contentSelectable && 'select-text',
+                  description ? 'mt-2' : 'mt-3',
+                )}
+              >
+                {description && (
+                  <AlertDialog.Description
+                    aria-live={checkedOverrides || resolveCheckedOverrides ? 'polite' : undefined}
+                    className={cn('text-base text-[var(--confirm-desc)]', textClassName, descriptionClassName)}
+                  >
+                    {description}
+                  </AlertDialog.Description>
+                )}
+                {content && <div className={cn(description && 'mt-3')}>{content}</div>}
+              </div>
+            )}
+            {checkboxes && checkboxes.length > 0 ? (
+              <div className="mt-4 flex shrink-0 flex-col gap-2.5">
+                {checkboxes.map((item) => (
+                  <label
+                    key={item.id}
+                    className={cn(
+                      'flex cursor-pointer select-none items-center gap-2 text-13',
+                      'text-[var(--confirm-desc)]',
+                    )}
+                  >
+                    <Checkbox
+                      checked={checkedIds.has(item.id)}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setCheckedIds((prev) => {
+                          const next = new Set(prev);
+                          if (checked) next.add(item.id);
+                          else next.delete(item.id);
+                          return next;
+                        });
+                      }}
+                    />
+                    {item.label}
+                  </label>
+                ))}
+              </div>
+            ) : dontShowAgainLabel ? (
+              <label
+                className={cn(
+                  'mt-4 flex shrink-0 cursor-pointer select-none items-center gap-2 text-13',
+                  'text-[var(--confirm-desc)]',
+                )}
+              >
+                <Checkbox
+                  checked={dontShowAgain}
+                  onChange={(e) => setDontShowAgain(e.target.checked)}
+                />
+                {dontShowAgainLabel}
+              </label>
+            ) : null}
+            {requireTypedConfirmation && (
+              <div className="mt-4 shrink-0">
+                <label
+                  htmlFor={`${bodyId}-typed`}
+                  className="block text-13 leading-[1.5] text-[var(--confirm-desc)]"
+                >
+                  {requireTypedConfirmation.label}
+                </label>
+                <input
+                  ref={typedConfirmationRef}
+                  id={`${bodyId}-typed`}
+                  type="text"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  value={typedConfirmation}
+                  disabled={loading}
+                  onChange={(e) => setTypedConfirmation(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !confirmBlocked) {
+                      e.preventDefault();
+                      onConfirm?.(buildConfirmOpts());
+                    }
+                  }}
+                  placeholder={
+                    requireTypedConfirmation.placeholder ?? requireTypedConfirmation.expected
+                  }
+                  className={cn(
+                    'mt-1.5 h-9 w-full rounded-lg border px-3 text-13',
+                    'border-[var(--settings-input-border)] bg-[var(--settings-input-bg)]',
+                    'text-[var(--settings-input-text)] placeholder:text-[var(--text-placeholder)]',
+                    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring-soft)]',
+                  )}
+                />
+              </div>
+            )}
+            <div className="mt-6 flex shrink-0 flex-wrap justify-end gap-2.5">
+              {showCancel && (
+                <AlertDialog.Cancel asChild>
+                  <Button
+                    size="lg"
+                    variant="secondary"
+                    disabled={loading}
+                    onClick={() => onCancel?.()}
+                    palette="confirmation"
+                    className={CONFIRM_ACTION_CLASS}
+                  >
+                    {resolvedCancelText}
+                  </Button>
+                </AlertDialog.Cancel>
+              )}
+              {tertiaryText && (
+                <Button
+                  size="lg"
+                  variant="secondary"
+                  disabled={loading}
+                  onClick={() => onTertiary?.()}
+                  palette="confirmation"
+                  className={CONFIRM_ACTION_CLASS}
+                >
+                  {tertiaryText}
+                </Button>
+              )}
+              <AlertDialog.Action asChild>
+                <Button
+                  ref={confirmBtnRef}
+                  size="lg"
+                  variant="primary"
+                  disabled={confirmBlocked}
+                  loading={loading}
+                  aria-label={resolvedConfirmText}
+                  onClick={() => onConfirm?.(buildConfirmOpts())}
+                  palette="confirmation"
+                  tone={confirmVariant === 'destructive' ? 'danger-solid' : 'default'}
+                  className={CONFIRM_ACTION_CLASS}
+                >
+                  {confirmIcon && (
+                    <span aria-hidden="true" className="inline-flex shrink-0">
+                      {confirmIcon}
+                    </span>
+                  )}
+                  {resolvedConfirmText}
+                </Button>
+              </AlertDialog.Action>
+            </div>
+          </AlertDialog.Content>
+        </AlertDialog.Overlay>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+  );
+}

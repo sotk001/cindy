@@ -1,0 +1,355 @@
+import type { FilePeerVideoCompat } from '@cindy/device-link';
+import { i18n } from '@/i18n';
+import {
+  isResolvedRemoteMediaFresh,
+  type MobileResolvedRemoteMedia,
+} from '@/session/remoteMedia';
+
+export interface RemoteMediaRequest {
+  kind: 'image' | 'video' | 'audio' | 'file';
+  url: string;
+  thumbnail?: boolean;
+  videoCompat?: FilePeerVideoCompat;
+}
+
+function requestKeyOf(media: RemoteMediaRequest): string {
+  const prefix = `${media.thumbnail ? 'thumb\u0000' : ''}${media.videoCompat ? `compat=${media.videoCompat}\u0000` : ''}`;
+  return prefix + media.url;
+}
+
+export interface RemoteMediaResolveHooks {
+  onLocalCopy(media: MobileResolvedRemoteMedia): void;
+}
+
+export interface RemoteMediaResolveQueueDeps {
+  resolve(
+    media: RemoteMediaRequest,
+    opts?: { skipCache?: boolean },
+    hooks?: RemoteMediaResolveHooks,
+  ): Promise<MobileResolvedRemoteMedia>;
+  isFresh?(media: MobileResolvedRemoteMedia, now: number): boolean;
+  now?(): number;
+  onOrphanResolved?(media: MobileResolvedRemoteMedia): void;
+}
+
+export interface RemoteMediaResolveQueueOptions {
+  maxConcurrent?: number;
+  errorTtlMs?: number;
+  maxCacheBytes?: number;
+}
+
+export interface RemoteMediaRequestOptions {
+  front?: boolean;
+  signal?: AbortSignal;
+  forceRefresh?: boolean;
+  cachedOnly?: boolean;
+}
+
+export interface RemoteMediaResolveQueue {
+  request(media: RemoteMediaRequest, opts?: RemoteMediaRequestOptions): Promise<MobileResolvedRemoteMedia>;
+  peekFresh(url: string): MobileResolvedRemoteMedia | null;
+  evict(url: string): MobileResolvedRemoteMedia | null;
+  releaseAll(): MobileResolvedRemoteMedia[];
+  stats(): { inFlight: number; queued: number };
+}
+
+const DEFAULT_MAX_CONCURRENT = 2;
+const DEFAULT_ERROR_TTL_MS = 20 * 1000;
+const DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024;
+
+interface QueueEntry {
+  media: RemoteMediaRequest;
+  waiters: Array<{
+    resolve: (media: MobileResolvedRemoteMedia) => void;
+    reject: (err: unknown) => void;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+  }>;
+  inFlight: boolean;
+  skipCache: boolean;
+  forcedFollowUp?: QueueEntry['waiters'];
+}
+
+export function createRemoteMediaResolveQueue(
+  deps: RemoteMediaResolveQueueDeps,
+  options: RemoteMediaResolveQueueOptions = {},
+): RemoteMediaResolveQueue {
+  const maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
+  const errorTtlMs = options.errorTtlMs ?? DEFAULT_ERROR_TTL_MS;
+  const maxCacheBytes = Math.max(0, options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES);
+  const isFresh = deps.isFresh ?? ((media, now) => isResolvedRemoteMediaFresh(media, now));
+  const now = deps.now ?? (() => Date.now());
+
+  const cache = new Map<string, MobileResolvedRemoteMedia>();
+  const retired = new Map<string, MobileResolvedRemoteMedia>();
+  let cacheBytes = 0;
+  const errorCache = new Map<string, { message: string; until: number }>();
+  const entries = new Map<string, QueueEntry>();
+  const pendingOrder: string[] = [];
+  let inFlightCount = 0;
+  let released = false;
+
+  function estimateCacheBytes(media: MobileResolvedRemoteMedia): number {
+    const inlineBytes = media.inlineBase64 ? media.inlineBase64.length * 2 : 0;
+    const metadataBytes = 256 + media.url.length * 2 + media.ossKey.length * 2;
+    const declaredBytes = Number.isFinite(media.size) && media.size > 0
+      ? Math.min(media.size, 8 * 1024 * 1024)
+      : 0;
+    return Math.max(metadataBytes + inlineBytes, declaredBytes);
+  }
+
+  function deleteCacheEntry(key: string): MobileResolvedRemoteMedia | null {
+    const current = cache.get(key);
+    if (!current) return null;
+    cache.delete(key);
+    cacheBytes = Math.max(0, cacheBytes - estimateCacheBytes(current));
+    return current;
+  }
+
+  function retire(media: MobileResolvedRemoteMedia | null | undefined): void {
+    if (!media?.ossKey) return;
+    retired.set(media.ossKey, {
+      url: '',
+      ossKey: media.ossKey,
+      mimeType: '',
+      size: 0,
+      expiresAt: '',
+      previewable: false,
+    });
+  }
+
+  function setCacheEntry(key: string, media: MobileResolvedRemoteMedia): void {
+    deleteCacheEntry(key);
+    cache.set(key, media);
+    cacheBytes += estimateCacheBytes(media);
+    while (cacheBytes > maxCacheBytes && cache.size > 1) {
+      const oldest = cache.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      const removed = deleteCacheEntry(oldest);
+      retire(removed);
+    }
+  }
+
+  function touchCacheEntry(key: string, media: MobileResolvedRemoteMedia): void {
+    cache.delete(key);
+    cache.set(key, media);
+  }
+
+  function detachWaiter(entry: QueueEntry, waiter: QueueEntry['waiters'][number]): void {
+    if (waiter.signal && waiter.onAbort) {
+      waiter.signal.removeEventListener('abort', waiter.onAbort);
+    }
+  }
+
+  function settleEntry(key: string, entry: QueueEntry, result: MobileResolvedRemoteMedia | null, err?: unknown): void {
+    entries.delete(key);
+    for (const waiter of entry.waiters) {
+      detachWaiter(entry, waiter);
+      if (result) waiter.resolve(result);
+      else waiter.reject(err);
+    }
+    entry.waiters.length = 0;
+  }
+
+  function upgradeToLocalCopy(key: string, local: MobileResolvedRemoteMedia): void {
+    if (released) return;
+    const current = cache.get(key);
+    if (!current) return;
+    if (current.ossKey !== local.ossKey) return;
+    setCacheEntry(key, local);
+  }
+
+  function pump(): void {
+    while (inFlightCount < maxConcurrent && pendingOrder.length > 0) {
+      const key = pendingOrder.shift();
+      if (!key) break;
+      const entry = entries.get(key);
+      if (!entry || entry.inFlight || entry.waiters.length === 0) continue;
+      entry.inFlight = true;
+      inFlightCount += 1;
+      void deps.resolve(
+        entry.media,
+        entry.skipCache ? { skipCache: true } : undefined,
+        { onLocalCopy: (local) => upgradeToLocalCopy(key, local) },
+      )
+        .then((resolved) => {
+          if (released) {
+            if (entry.forcedFollowUp?.length) {
+              entry.waiters.push(...entry.forcedFollowUp);
+              entry.forcedFollowUp = undefined;
+            }
+            deps.onOrphanResolved?.(resolved);
+            settleEntry(key, entry, resolved);
+            return;
+          }
+          const prev = cache.get(key);
+          if (prev && prev.ossKey && prev.ossKey !== resolved.ossKey) {
+            retire(prev);
+          }
+          setCacheEntry(key, resolved);
+          errorCache.delete(key);
+          const followUp = entry.forcedFollowUp;
+          entry.forcedFollowUp = undefined;
+          settleEntry(key, entry, resolved);
+          if (followUp?.length) {
+            const follow: QueueEntry = { media: entry.media, waiters: followUp, inFlight: false, skipCache: true };
+            entries.set(key, follow);
+            pendingOrder.unshift(key);
+          }
+        })
+        .catch((err) => {
+          if (entry.forcedFollowUp?.length) {
+            entry.waiters.push(...entry.forcedFollowUp);
+            entry.forcedFollowUp = undefined;
+          }
+          if (!released) {
+            errorCache.set(key, {
+              message: err instanceof Error ? err.message : String(err),
+              until: now() + errorTtlMs,
+            });
+            if (entry.skipCache) {
+              const prev = cache.get(key);
+              if (prev) {
+                deleteCacheEntry(key);
+                retire(prev);
+              }
+            }
+          }
+          settleEntry(key, entry, null, err);
+        })
+        .finally(() => {
+          inFlightCount -= 1;
+          pump();
+        });
+    }
+  }
+
+  function promoteQueued(key: string): void {
+    const entry = entries.get(key);
+    if (!entry || entry.inFlight) return;
+    const index = pendingOrder.indexOf(key);
+    if (index > 0) {
+      pendingOrder.splice(index, 1);
+      pendingOrder.unshift(key);
+    }
+  }
+
+  function request(
+    media: RemoteMediaRequest,
+    opts: RemoteMediaRequestOptions = {},
+  ): Promise<MobileResolvedRemoteMedia> {
+    const key = requestKeyOf(media);
+    const cached = cache.get(key);
+    if (cached && !opts.forceRefresh && isFresh(cached, now())) {
+      touchCacheEntry(key, cached);
+      return Promise.resolve(cached);
+    }
+    if (opts.cachedOnly) {
+      if (opts.front) promoteQueued(key);
+      return Promise.reject(new Error(i18n.t('composer.attachments.mediaCacheMiss')));
+    }
+
+    const negative = errorCache.get(key);
+    if (negative && (opts.forceRefresh || negative.until <= now())) {
+      errorCache.delete(key);
+    } else if (negative) {
+      return Promise.reject(new Error(negative.message));
+    }
+
+    if (opts.signal?.aborted) {
+      return Promise.reject(abortError());
+    }
+
+    return new Promise<MobileResolvedRemoteMedia>((resolve, reject) => {
+      let entry = entries.get(key);
+      if (!entry) {
+        entry = { media, waiters: [], inFlight: false, skipCache: !!opts.forceRefresh };
+        entries.set(key, entry);
+        if (opts.front) pendingOrder.unshift(key);
+        else pendingOrder.push(key);
+      } else if (opts.forceRefresh && !entry.inFlight) {
+        entry.skipCache = true;
+      }
+      if (opts.front) promoteQueued(key);
+
+      const waiter: QueueEntry['waiters'][number] = { resolve, reject, signal: opts.signal };
+      if (opts.signal) {
+        waiter.onAbort = () => {
+          const current = entries.get(key);
+          if (!current) return;
+          if (current.inFlight) {
+            const followIdx = current.forcedFollowUp?.indexOf(waiter) ?? -1;
+            if (followIdx >= 0) {
+              current.forcedFollowUp?.splice(followIdx, 1);
+              waiter.reject(abortError());
+              return;
+            }
+            if (media.kind !== 'image' || !media.thumbnail) return;
+          }
+          const idx = current.waiters.indexOf(waiter);
+          if (idx >= 0) current.waiters.splice(idx, 1);
+          waiter.reject(abortError());
+          if (!current.inFlight && current.waiters.length === 0) {
+            entries.delete(key);
+            const orderIdx = pendingOrder.indexOf(key);
+            if (orderIdx >= 0) pendingOrder.splice(orderIdx, 1);
+          }
+        };
+        opts.signal.addEventListener('abort', waiter.onAbort, { once: true });
+      }
+      if (opts.forceRefresh && entry.inFlight && !entry.skipCache) {
+        (entry.forcedFollowUp ??= []).push(waiter);
+      } else {
+        entry.waiters.push(waiter);
+      }
+      pump();
+    });
+  }
+
+  return {
+    request,
+    peekFresh(url) {
+      const cached = cache.get(url);
+      if (!cached || !isFresh(cached, now())) return null;
+      touchCacheEntry(url, cached);
+      return cached;
+    },
+    evict(url) {
+      const cached = deleteCacheEntry(url);
+      retire(cached);
+      errorCache.delete(url);
+      return cached;
+    },
+    releaseAll() {
+      released = true;
+      for (const key of pendingOrder.splice(0)) {
+        const entry = entries.get(key);
+        if (!entry || entry.inFlight) continue;
+        settleEntry(key, entry, null, abortError());
+      }
+      const allByOssKey = new Map(retired);
+      for (const media of cache.values()) {
+        if (!media.ossKey) continue;
+        if (media.inlineBase64 === undefined) {
+          allByOssKey.set(media.ossKey, media);
+        } else {
+          const { inlineBase64: _inlineBase64, ...smallRecord } = media;
+          allByOssKey.set(media.ossKey, smallRecord);
+        }
+      }
+      const all = [...allByOssKey.values()];
+      cache.clear();
+      retired.clear();
+      cacheBytes = 0;
+      errorCache.clear();
+      return all;
+    },
+    stats() {
+      return { inFlight: inFlightCount, queued: pendingOrder.length };
+    },
+  };
+}
+
+function abortError(): Error {
+  return new Error(i18n.t('composer.attachments.mediaFetchCancelled'));
+}

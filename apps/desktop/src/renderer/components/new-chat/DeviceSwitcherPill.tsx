@@ -1,0 +1,208 @@
+import { useMemo } from 'react';
+import { Check, ChevronDown, Laptop } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+
+import { cn } from '@/lib/utils';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { sortDevicesByOnlineAndRecency } from '@/features/device-link/deviceSort';
+import type { SelectableDevice } from '@/hooks/useControllableDevices';
+
+export type DeviceSwitcherValue = string | null;
+
+interface Props {
+  devices: readonly SelectableDevice[];
+  lastUsedAtByDeviceId?: Readonly<Record<string, number>>;
+  value: DeviceSwitcherValue;
+  onChange: (deviceId: DeviceSwitcherValue, deviceName: string | null) => void;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  compact?: boolean;
+  disabled?: boolean;
+}
+
+export function resolveDeviceLabel(
+  devices: readonly SelectableDevice[],
+  value: DeviceSwitcherValue,
+  localLabel: string,
+): string {
+  if (value == null) return localLabel;
+  return devices.find((d) => d.deviceId === value)?.name ?? value;
+}
+
+export function DeviceSwitcherPill({
+  devices,
+  lastUsedAtByDeviceId,
+  value,
+  onChange,
+  open,
+  onOpenChange,
+  compact = false,
+  disabled = false,
+}: Props) {
+  const { t } = useTranslation();
+  const sortedDevices = useMemo(
+    () => sortDevicesByOnlineAndRecency(devices, lastUsedAtByDeviceId),
+    [devices, lastUsedAtByDeviceId],
+  );
+
+  if (devices.length === 0) return null;
+
+  const localLabel = t('ccAgent.sidebar.machineSwitcher.localMachine');
+  const label = resolveDeviceLabel(devices, value, localLabel);
+  const current = value == null ? null : devices.find((d) => d.deviceId === value);
+  const showDot = current != null;
+  const triggerLabel = `${t('newChat.deviceSwitcher.label')}: ${label}`;
+
+  const select = (deviceId: DeviceSwitcherValue, deviceName: string | null) => {
+    onChange(deviceId, deviceName);
+    onOpenChange(false);
+  };
+
+  return (
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          data-testid="create-agent-device-pill"
+          disabled={disabled}
+          title={compact ? label : undefined}
+          aria-label={triggerLabel}
+          className={cn(
+            'inline-flex h-[30px] items-center justify-center gap-1.5 rounded-full',
+            'border border-[var(--create-agent-control-border)] bg-[var(--create-agent-control-bg)]',
+            'text-12 font-medium leading-[1.167] text-[var(--create-agent-control-text)]',
+            'transition-colors hover:bg-[var(--create-agent-control-bg-hover)]',
+            'active:bg-[var(--create-agent-control-bg-pressed)]',
+            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--create-agent-focus-ring)]',
+            'disabled:cursor-not-allowed disabled:opacity-60',
+            compact ? 'px-2.5' : 'min-w-20 max-w-[200px] px-3',
+          )}
+        >
+          <Laptop
+            size={12}
+            strokeWidth={2}
+            className="shrink-0 text-[var(--create-agent-control-icon)]"
+          />
+          {showDot && (
+            <span
+              aria-hidden
+              className={cn(
+                'size-1.5 shrink-0 rounded-full',
+                current?.online ? 'bg-[var(--remote-status-ready)]' : 'bg-[var(--text-tertiary)]',
+              )}
+            />
+          )}
+          {!compact && <span className="min-w-0 truncate">{label}</span>}
+          <ChevronDown
+            size={12}
+            strokeWidth={2}
+            className="shrink-0 text-[var(--create-agent-control-icon)]"
+          />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="bottom"
+        align="end"
+        sideOffset={6}
+        collisionPadding={8}
+        className={cn(
+          'flex max-h-[var(--radix-popover-content-available-height)] flex-col overflow-y-auto overscroll-contain',
+          'w-auto min-w-[200px] max-w-[320px] rounded-xl p-2',
+          'bg-[var(--folder-picker-bg)]',
+          'border border-[var(--folder-picker-border)]',
+        )}
+      >
+        <div className="px-3 py-2">
+          <span className="text-xs font-normal text-[var(--folder-label)]">
+            {t('newChat.deviceSwitcher.label')}
+          </span>
+        </div>
+
+        <DeviceRow
+          icon={<Laptop size={20} strokeWidth={2} className="shrink-0 text-[var(--folder-item-icon)]" />}
+          name={localLabel}
+          hint={t('newChat.deviceSwitcher.localHint')}
+          selected={value == null}
+          onSelect={() => select(null, null)}
+        />
+
+        <div className="mx-2 my-1 h-px shrink-0 bg-[var(--folder-picker-border)]" />
+
+        <div
+          className={cn(
+            'pending-queue-scroll -mr-2 max-h-[216px] overflow-x-hidden overflow-y-auto overscroll-contain pr-2',
+            sortedDevices.length > 1 && 'min-h-[66px]',
+          )}
+        >
+          {sortedDevices.map((device) => (
+            <DeviceRow
+              key={device.deviceId}
+              icon={
+                <Laptop size={20} strokeWidth={2} className="shrink-0 text-[var(--folder-item-icon)]" />
+              }
+              name={device.name}
+              hint={
+                device.online
+                  ? t('newChat.deviceSwitcher.onlineHint')
+                  : t('newChat.deviceSwitcher.offlineHint')
+              }
+              online={device.online}
+              disabled={!device.online}
+              selected={value === device.deviceId}
+              onSelect={() => select(device.deviceId, device.name)}
+            />
+          ))}
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+interface RowProps {
+  icon: React.ReactNode;
+  name: string;
+  hint: string;
+  online?: boolean;
+  disabled?: boolean;
+  selected: boolean;
+  onSelect: () => void;
+}
+
+function DeviceRow({ icon, name, hint, online, disabled, selected, onSelect }: RowProps) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      data-testid="create-agent-device-option"
+      onClick={onSelect}
+      className={cn(
+        'flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left',
+        'transition-colors outline-none',
+        'focus-visible:ring-2 focus-visible:ring-[var(--create-agent-focus-ring)]',
+        disabled ? 'cursor-not-allowed opacity-50' : 'hover:bg-[var(--folder-item-hover)]',
+      )}
+    >
+      {icon}
+      <div className="flex min-w-0 flex-1 flex-col items-start">
+        <span className="flex w-full items-center gap-1.5">
+          {online !== undefined && (
+            <span
+              aria-hidden
+              className={cn(
+                'size-1.5 shrink-0 rounded-full',
+                online ? 'bg-[var(--remote-status-ready)]' : 'bg-[var(--text-tertiary)]',
+              )}
+            />
+          )}
+          <span className="min-w-0 truncate text-sm font-medium text-[var(--folder-item-name)]">
+            {name}
+          </span>
+        </span>
+        <span className="w-full truncate text-xs text-[var(--folder-item-path)]">{hint}</span>
+      </div>
+      {selected && (
+        <Check size={16} strokeWidth={2.2} className="shrink-0 text-[var(--folder-item-name)]" />
+      )}
+    </button>
+  );
+}

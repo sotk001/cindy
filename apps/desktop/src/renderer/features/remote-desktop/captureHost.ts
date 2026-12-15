@@ -1,0 +1,1120 @@
+import {
+  isDesktopInput,
+  isLinkLocalHostIceCandidate,
+  isRemoteDesktopChannelId,
+  parseDesktopIceCandidates,
+  parseRemoteDesktopChannelRequest,
+  REMOTE_DESKTOP_CHANNEL_MAX_BYTES,
+  REMOTE_DESKTOP_ICE_SERVERS,
+  REMOTE_DESKTOP_NETWORK,
+  type RemoteDesktopIceCandidate,
+  type DesktopInput,
+  type RemoteDesktopCursor,
+  type RemoteDesktopChannelReply,
+  type RemoteDesktopChannelRequestMessage,
+} from '@cindy/device-link';
+
+function channelRequestId(message: unknown): string | null {
+  if (!message || typeof message !== 'object') return null;
+  const value = message as { type?: unknown; id?: unknown };
+  return value.type === 'request' && isRemoteDesktopChannelId(value.id) ? value.id : null;
+}
+import { DESKTOP_AUDIO_RETRY_MS, type DesktopCaptureApi } from '../../../shared/remoteDesktop';
+import {
+  DESKTOP_ROUTE_CANDIDATE_TYPES,
+  DESKTOP_ROUTE_NETWORK_TYPES,
+  DESKTOP_ROUTE_PROTOCOLS,
+  type DesktopHostCandidateCounts,
+  type DesktopHostConnectionState,
+  type DesktopHostDiagnostic,
+  type DesktopHostIceConnectionState,
+  type DesktopHostIceGatheringState,
+  type DesktopRouteCandidateType,
+  type DesktopRouteNetworkType,
+  type DesktopRouteProtocol,
+} from '../../../shared/remoteDesktopDiagnostics';
+
+const ROUTE_CANDIDATE_TYPE_SET = new Set<string>(DESKTOP_ROUTE_CANDIDATE_TYPES);
+const ROUTE_NETWORK_TYPE_SET = new Set<string>(DESKTOP_ROUTE_NETWORK_TYPES);
+const ROUTE_PROTOCOL_SET = new Set<string>(DESKTOP_ROUTE_PROTOCOLS);
+const HOST_ICE_CONNECTION_STATES = new Set<string>([
+  'new',
+  'checking',
+  'connected',
+  'completed',
+  'disconnected',
+  'failed',
+  'closed',
+]);
+const HOST_ICE_GATHERING_STATES = new Set<string>(['new', 'gathering', 'complete']);
+
+function pickAllowed<T extends string>(value: unknown, allowed: ReadonlySet<string>): T | null {
+  return typeof value === 'string' && allowed.has(value) ? (value as T) : null;
+}
+
+function emptyCandidateCounts(): DesktopHostCandidateCounts {
+  return {
+    localHost: 0,
+    localSrflx: 0,
+    localPrflx: 0,
+    localRelay: 0,
+    localLinkLocalSkipped: 0,
+    localCapped: 0,
+    remoteHost: 0,
+    remoteSrflx: 0,
+    remotePrflx: 0,
+    remoteRelay: 0,
+  };
+}
+
+function candidateKind(sdp: string): DesktopRouteCandidateType | null {
+  const parts = sdp.trim().split(/\s+/);
+  const index = parts.indexOf('typ');
+  const kind = index >= 0 ? parts[index + 1] : undefined;
+  return pickAllowed<DesktopRouteCandidateType>(kind, ROUTE_CANDIDATE_TYPE_SET);
+}
+
+function recordCandidateKind(
+  counts: DesktopHostCandidateCounts,
+  side: 'local' | 'remote',
+  sdp: string,
+): void {
+  const kind = candidateKind(sdp);
+  if (side === 'local') {
+    if (kind === 'host') counts.localHost++;
+    else if (kind === 'srflx') counts.localSrflx++;
+    else if (kind === 'prflx') counts.localPrflx++;
+    else if (kind === 'relay') counts.localRelay++;
+  } else {
+    if (kind === 'host') counts.remoteHost++;
+    else if (kind === 'srflx') counts.remoteSrflx++;
+    else if (kind === 'prflx') counts.remotePrflx++;
+    else if (kind === 'relay') counts.remoteRelay++;
+  }
+}
+
+function recordRemoteCandidate(
+  counts: DesktopHostCandidateCounts,
+  counted: Set<string>,
+  candidate: string,
+): void {
+  const fields = candidate.trim().split(/\s+/, 8);
+  if (fields.length !== 8 || !fields[0].startsWith('candidate:') || fields[6] !== 'typ') return;
+  fields[2] = fields[2].toLowerCase();
+  const key = fields.join(' ');
+  if (counted.has(key)) return;
+  counted.add(key);
+  recordCandidateKind(counts, 'remote', key);
+}
+import {
+  desktopEncoderLimits,
+  desktopVideoFramerate,
+  desktopVideoProfile,
+  withDesktopBitrateHints,
+} from '../../../shared/remoteDesktopQuality';
+import { nativeCaptureStream } from './nativeCaptureStream';
+import { PortalCaptureStream } from './portalCaptureStream';
+import { nativeAudioStream } from './nativeAudioStream';
+import { liveScreenStream } from './liveScreenStream';
+
+async function preferHardwareH264(
+  rtc: RTCPeerConnection,
+  track: MediaStreamTrack,
+  framerate: number,
+  bitrate: number,
+) {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (
+      !/Mac/.test(navigator.platform || navigator.userAgent) ||
+      !navigator.mediaCapabilities?.encodingInfo
+    )
+      return;
+    const transceiver = rtc.getTransceivers().find((item) => item.sender.track === track);
+    if (!transceiver?.setCodecPreferences) return;
+    const codecs = RTCRtpSender.getCapabilities('video')?.codecs ?? [];
+    const { width = 1920, height = 1080 } = track.getSettings();
+    const probes = codecs
+      .filter((codec) => codec.mimeType.toLowerCase() === 'video/h264')
+      .map(async (codec) => {
+        const contentType = [codec.mimeType, codec.sdpFmtpLine].filter(Boolean).join(';');
+        const info = await navigator.mediaCapabilities
+          .encodingInfo({
+            type: 'webrtc',
+            video: { contentType, width, height, framerate, bitrate },
+          })
+          .catch(() => null);
+        return info?.supported && info.powerEfficient ? codec : null;
+      });
+    const results = await Promise.race([
+      Promise.all(probes),
+      new Promise<null>((resolve) => {
+        timeout = setTimeout(() => resolve(null), 500);
+      }),
+    ]);
+    const preferred = results?.filter((codec): codec is RTCRtpCodec => codec !== null);
+    if (preferred?.length && rtc.signalingState === 'have-remote-offer') {
+      transceiver.setCodecPreferences([
+        ...preferred,
+        ...codecs.filter((codec) => !preferred.includes(codec)),
+      ]);
+      return preferred;
+    }
+  } catch {
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export function startDesktopCaptureHost(api: DesktopCaptureApi): () => void {
+  const portal = new PortalCaptureStream(() => {
+    stop();
+    void api.stop().catch(() => {});
+  });
+  let peer: RTCPeerConnection | null = null;
+  let stream: MediaStream | null = null;
+  let generation = 0;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let latestCursor: RemoteDesktopCursor | null | undefined;
+  let cursorTimer: ReturnType<typeof setInterval> | null = null;
+  let inputChannel: RTCDataChannel | null = null;
+  let native: Awaited<ReturnType<typeof nativeCaptureStream>> | null = null;
+  let live: Awaited<ReturnType<typeof liveScreenStream>> | null = null;
+  let audio: Awaited<ReturnType<typeof nativeAudioStream>> | null = null;
+  let recoverCapture: (() => void) | null = null;
+  let captureResetPending = false;
+  let resetAudio: ((resume: boolean) => void) | null = null;
+  let activeLease: string | null = null;
+  let attemptId: string | undefined;
+  let localCandidates: RemoteDesktopIceCandidate[] = [];
+  let remoteCandidates = new Set<string>();
+  let countedRemoteCandidates = new Set<string>();
+  let candidateCounts = emptyCandidateCounts();
+  let disconnectedTimer: ReturnType<typeof setTimeout> | undefined;
+  let gatheringTimer: ReturnType<typeof setTimeout> | undefined;
+  let finishGathering: (() => void) | undefined;
+  let exchanging = false;
+  let audioRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let viewerHidden = false;
+  let background = false;
+  let applyEncoder: (() => Promise<boolean>) | null = null;
+  let senderUpdates = Promise.resolve();
+  const updateVideoSenders = (
+    update: (parameters: RTCRtpSendParameters) => boolean,
+  ): Promise<boolean> => {
+    const rtc = peer,
+      current = generation;
+    const run = senderUpdates.then(async () => {
+      for (const sender of rtc?.getSenders() ?? []) {
+        if (current !== generation || sender.track?.kind !== 'video') continue;
+        const parameters = sender.getParameters();
+        if (parameters.encodings?.length && update(parameters))
+          await sender.setParameters(parameters);
+      }
+    });
+    senderUpdates = run.catch(() => {});
+    return run.then(
+      () => true,
+      () => false,
+    );
+  };
+  const applyViewerHidden = () =>
+    updateVideoSenders((parameters) => {
+      if (parameters.encodings.every((encoding) => encoding.active === !viewerHidden)) return false;
+      for (const encoding of parameters.encodings) encoding.active = !viewerHidden;
+      return true;
+    });
+  const stop = () => {
+    generation++;
+    viewerHidden = false;
+    background = false;
+    applyEncoder = null;
+    exchanging = false;
+    clearTimeout(disconnectedTimer);
+    clearTimeout(gatheringTimer);
+    clearTimeout(audioRetryTimer);
+    audioRetryTimer = undefined;
+    finishGathering?.();
+    finishGathering = undefined;
+    disconnectedTimer = gatheringTimer = undefined;
+    attemptId = undefined;
+    localCandidates = [];
+    remoteCandidates = new Set();
+    countedRemoteCandidates = new Set();
+    candidateCounts = emptyCandidateCounts();
+    latestCursor = undefined;
+    if (cursorTimer) clearInterval(cursorTimer);
+    cursorTimer = null;
+    inputChannel = null;
+    native?.stop();
+    native = null;
+    live?.stop();
+    live = null;
+    audio?.stop();
+    audio = null;
+    recoverCapture = null;
+    captureResetPending = false;
+    resetAudio = null;
+    activeLease = null;
+    if (heartbeat) clearInterval(heartbeat);
+    heartbeat = null;
+    peer?.close();
+    peer = null;
+    stream?.getTracks().forEach((track) => track.stop());
+    stream = null;
+  };
+  const unsubscribe = api.onCommand((command) => {
+    if (command.op === 'prepare') {
+      if (command.portalCapture && command.lease) portal.prepare(command.lease);
+      return;
+    }
+    if (command.op === 'frame') {
+      try {
+        void api
+          .reply(command.id, command.lease ? portal.frame(command.lease) : null)
+          .catch(() => {});
+      } catch {
+        void api.reply(command.id, { error: 'DESKTOP_VIDEO_UNAVAILABLE' }).catch(() => {});
+      }
+      return;
+    }
+    if (command.op === 'ice') {
+      if (command.retire) {
+        if (!command.attemptId || (activeLease !== null &&
+            (command.lease !== activeLease || command.attemptId !== attemptId))) {
+          void api.reply(command.id, { error: 'DESKTOP_VIDEO_STOPPED' }).catch(() => {});
+          return;
+        }
+        stop();
+        void api.reply(command.id, { attemptId: command.attemptId, candidates: [], next: 0, complete: true }).catch(() => {});
+        return;
+      }
+      const rtc = peer,
+        current = generation;
+      if (exchanging) {
+        void api.reply(command.id, { error: 'DESKTOP_VIDEO_STOPPED' }).catch(() => {});
+        return;
+      }
+      exchanging = true;
+      const seen = remoteCandidates;
+      const counted = countedRemoteCandidates;
+      const counts = candidateCounts;
+      void (async () => {
+        if (
+          !rtc ||
+          command.lease !== activeLease ||
+          !attemptId ||
+          command.attemptId !== attemptId ||
+          !Number.isSafeInteger(command.after) ||
+          command.after! < 0 ||
+          command.after! > localCandidates.length
+        )
+          throw new Error('DESKTOP_VIDEO_STOPPED');
+        for (const candidate of parseDesktopIceCandidates(command.candidates)) {
+          if (current !== generation) throw new Error('DESKTOP_VIDEO_STOPPED');
+          const key = JSON.stringify(candidate);
+          if (seen.has(key)) continue;
+          if (seen.size >= REMOTE_DESKTOP_NETWORK.maxCandidates)
+            throw new Error('DESKTOP_VIDEO_UNAVAILABLE');
+          await rtc.addIceCandidate(candidate);
+          seen.add(key);
+          recordRemoteCandidate(counts, counted, candidate.candidate);
+        }
+        if (current !== generation) throw new Error('DESKTOP_VIDEO_STOPPED');
+        const candidates = localCandidates.slice(
+          command.after,
+          command.after! + REMOTE_DESKTOP_NETWORK.batchSize,
+        );
+        await api.reply(command.id, {
+          attemptId,
+          candidates,
+          next: command.after! + candidates.length,
+          complete:
+            rtc.iceGatheringState === 'complete' &&
+            command.after! + candidates.length === localCandidates.length,
+        });
+      })()
+        .catch(() => api.reply(command.id, { error: 'DESKTOP_VIDEO_STOPPED' }).catch(() => {}))
+        .finally(() => {
+          if (current === generation) exchanging = false;
+        });
+      return;
+    }
+    if (command.op === 'capture-reset') {
+      if (command.lease === activeLease) {
+        if (native) native.clear();
+        else if (recoverCapture) recoverCapture();
+        else captureResetPending = true;
+        resetAudio?.(command.nativeAudio === true);
+      }
+      return;
+    }
+    if (command.op === 'window-display') {
+      if (command.lease === activeLease && command.windowDisplay &&
+          inputChannel?.readyState === 'open' && inputChannel.bufferedAmount < 65536) {
+        try {
+          inputChannel.send(JSON.stringify({ type: 'windowDisplay', ...command.windowDisplay }));
+        } catch {}
+      }
+      return;
+    }
+    if (command.op === 'display-hold') {
+      if (command.lease === activeLease) native?.hold();
+      return;
+    }
+    if (command.op === 'display-swap') {
+      const kept = command.lease === activeLease && native?.resume() === true;
+      void api.reply(command.id, kept).catch(() => {});
+      return;
+    }
+    if (command.op === 'viewer-hidden') {
+      if (command.lease !== activeLease || typeof command.hidden !== 'boolean') {
+        void api.reply(command.id, false).catch(() => {});
+        return;
+      }
+      viewerHidden = command.hidden;
+      native?.setPaused(viewerHidden);
+      void applyViewerHidden().then((applied) => api.reply(command.id, applied).catch(() => {}));
+      return;
+    }
+    if (command.op === 'background-viewing') {
+      if (command.lease !== activeLease) return;
+      background = command.background === true;
+      void applyEncoder?.();
+      return;
+    }
+    stop();
+    if (
+      command.op !== 'offer' ||
+      !command.lease ||
+      !command.sdp ||
+      (!command.sourceId && !command.nativeCapture && !command.portalCapture && !command.liveScreen)
+    )
+      return;
+    if (!command.portalCapture) portal.stop();
+    const current = generation;
+    const lease = command.lease;
+    activeLease = lease;
+    background = command.background === true;
+    attemptId = command.attemptId;
+    void (async () => {
+      try {
+        let captureSettled: Promise<void> = Promise.resolve();
+        const profile = desktopVideoProfile(command.settings);
+        const fps = desktopVideoFramerate(command.settings);
+        let moving = true;
+        const tune = () =>
+          updateVideoSenders((parameters) => {
+            const limits = desktopEncoderLimits(command.settings!, background);
+            const degradation =
+              moving || !limits.sharpWhenStill ? limits.degradation : 'maintain-resolution';
+            let changed = parameters.degradationPreference !== degradation;
+            parameters.degradationPreference = degradation;
+            for (const encoding of parameters.encodings) {
+              changed ||=
+                encoding.maxBitrate !== limits.maxBitrate ||
+                encoding.maxFramerate !== limits.maxFramerate;
+              encoding.maxBitrate = limits.maxBitrate;
+              encoding.maxFramerate = limits.maxFramerate;
+            }
+            return changed;
+          });
+        const onMotion = (next: boolean) => {
+          moving = next;
+          if (current === generation) void applyEncoder?.();
+        };
+        const capture = () =>
+          navigator.mediaDevices.getDisplayMedia({
+            audio: command.settings?.audio === true && !command.nativeAudio,
+            video: {
+              frameRate: { ideal: fps, max: fps },
+            },
+          });
+        const boundedCapture = async () => {
+          if (!command.sourceId) throw new Error('DESKTOP_VIDEO_UNAVAILABLE');
+          let abandoned = false;
+          let timeout: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const request = capture().then((value) => {
+              if (abandoned || current !== generation) {
+                value.getTracks().forEach((track) => track.stop());
+                throw new Error('DESKTOP_VIDEO_STOPPED');
+              }
+              return value;
+            });
+            captureSettled = request.then(
+              () => {},
+              () => {},
+            );
+            return await Promise.race([
+              request,
+              new Promise<never>((_, reject) => {
+                timeout = setTimeout(
+                  () => {
+                    abandoned = true;
+                    reject(new Error('DESKTOP_VIDEO_TIMEOUT'));
+                  },
+                  command.nativeCapture ? 2000 : 10000,
+                );
+              }),
+            ]);
+          } finally {
+            if (timeout) clearTimeout(timeout);
+          }
+        };
+        const nativeStream = async () => {
+          captureResetPending = false;
+          const result = await nativeCaptureStream(
+            (keyframe) => api.nativeFrame(lease, keyframe),
+            () => current === generation,
+            () => stop(),
+            (value) => {
+              if (current === generation) latestCursor = value;
+            },
+            command.cursorOverlay ||
+              command.continuousNativeCapture ||
+              command.preferNativeVideo ||
+              command.settings !== undefined
+              ? fps
+              : 15,
+            command.settings ? onMotion : undefined,
+          );
+          if (current !== generation) {
+            result.stop();
+            throw new Error('DESKTOP_VIDEO_STOPPED');
+          }
+          native = result;
+          if (captureResetPending) {
+            captureResetPending = false;
+            result.clear();
+          }
+          if (viewerHidden) result.setPaused(true);
+          return result.stream;
+        };
+        let captured: MediaStream;
+        if (command.liveScreen) {
+          if (!api.liveScreenFrames) throw new Error('DESKTOP_VIDEO_UNAVAILABLE');
+          const result = await liveScreenStream(
+            (keyframe) => api.liveScreenFrames!(lease, keyframe),
+            () => current === generation,
+            () => stop(),
+          );
+          if (current !== generation) {
+            result.stop();
+            throw new Error('DESKTOP_VIDEO_STOPPED');
+          }
+          live = result;
+          captured = result.stream;
+        } else if (command.portalCapture) captured = await portal.capture(lease);
+        else if (command.cursorOverlay || command.preferNativeVideo) {
+          let audioSource: MediaStream | null = null;
+          try {
+            if (command.settings?.audio && command.sourceId && !command.nativeAudio) {
+              try {
+                audioSource = await boundedCapture();
+              } catch (error) {
+                if (current !== generation) throw error;
+              }
+            }
+            captured = await nativeStream();
+            if (current !== generation) throw new Error('DESKTOP_VIDEO_STOPPED');
+            for (const track of audioSource?.getAudioTracks() ?? []) captured.addTrack(track);
+            audioSource?.getVideoTracks().forEach((track) => track.stop());
+          } catch (error) {
+            audioSource?.getTracks().forEach((track) => track.stop());
+            throw error;
+          }
+        } else {
+          try {
+            captured = await boundedCapture();
+          } catch (error) {
+            if (!command.nativeCapture || current !== generation) throw error;
+            captureResetPending = false;
+            captured = await nativeStream();
+          }
+          if (captureResetPending && !native && command.nativeCapture && current === generation) {
+            captureResetPending = false;
+            const audioTracks = captured.getAudioTracks();
+            captured.getVideoTracks().forEach((track) => track.stop());
+            try {
+              captured = await nativeStream();
+              if (current !== generation) {
+                captured.getTracks().forEach((track) => track.stop());
+                throw new Error('DESKTOP_VIDEO_STOPPED');
+              }
+              for (const track of audioTracks) captured.addTrack(track);
+            } catch (error) {
+              audioTracks.forEach((track) => track.stop());
+              throw error;
+            }
+          }
+        }
+        if (current !== generation) {
+          captured.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        stream = captured;
+        if (command.nativeAudio && command.settings?.audio && api.nativeAudio) {
+          try {
+            const value = await nativeAudioStream(
+              () => api.nativeAudio!(lease),
+              () => current === generation,
+            );
+            if (current !== generation) {
+              value.stop();
+              return;
+            }
+            audio = value;
+            captured.addTrack(value.track);
+          } catch {
+            if (current !== generation) return;
+          }
+        }
+        stream = captured;
+        const rtc = new RTCPeerConnection({
+          iceServers: command.iceServers ?? REMOTE_DESKTOP_ICE_SERVERS,
+          ...(command.iceTransportPolicy
+            ? { iceTransportPolicy: command.iceTransportPolicy }
+            : {}),
+          bundlePolicy: 'max-bundle',
+        });
+        peer = rtc;
+        const counts = candidateCounts;
+        const counted = countedRemoteCandidates;
+        const reportDiagnostic = (entry: DesktopHostDiagnostic) => {
+          if (current !== generation || !api.diagnostic) return;
+          void api.diagnostic(lease, entry).catch(() => {});
+        };
+        const seenIceErrors = new Set<string>();
+        rtc.onicecandidateerror = (event) => {
+          if (current !== generation || seenIceErrors.size >= 16) return;
+          const url = typeof event.url === 'string' ? event.url : '';
+          const serverKind = url.startsWith('turns:')
+            ? 'turns'
+            : url.startsWith('turn:')
+              ? 'turn'
+              : 'stun';
+          const transportKind = url.startsWith('turns:')
+            ? 'tls'
+            : url.includes('transport=tcp')
+              ? 'tcp'
+              : 'udp';
+          const errorCode =
+            typeof event.errorCode === 'number' &&
+            Number.isSafeInteger(event.errorCode) &&
+            event.errorCode >= 0 &&
+            event.errorCode <= 999
+              ? event.errorCode
+              : 0;
+          const key = `${errorCode}:${serverKind}:${transportKind}`;
+          if (seenIceErrors.has(key)) return;
+          seenIceErrors.add(key);
+          reportDiagnostic({
+            event: 'ice-error',
+            ...(command.attemptId ? { attemptId: command.attemptId } : {}),
+            errorCode,
+            serverKind,
+            transportKind,
+          });
+        };
+        rtc.onicecandidate = ({ candidate }) => {
+          if (current !== generation || !candidate?.candidate) return;
+          if (isLinkLocalHostIceCandidate(candidate.candidate)) {
+            counts.localLinkLocalSkipped++;
+            return;
+          }
+          recordCandidateKind(counts, 'local', candidate.candidate);
+          if (!command.attemptId) return;
+          if (localCandidates.length >= REMOTE_DESKTOP_NETWORK.maxCandidates) {
+            counts.localCapped++;
+            return;
+          }
+          localCandidates.push({
+            candidate: candidate.candidate,
+            sdpMid: candidate.sdpMid,
+            sdpMLineIndex: candidate.sdpMLineIndex,
+            ...(candidate.usernameFragment ? { usernameFragment: candidate.usernameFragment } : {}),
+          });
+        };
+        let readingRoute = false;
+        let lastRouteSignature = '';
+        const sampleHostRoute = async () => {
+          if (
+            readingRoute ||
+            current !== generation ||
+            rtc.connectionState !== 'connected' ||
+            typeof rtc.getStats !== 'function'
+          )
+            return;
+          readingRoute = true;
+          try {
+            const stats = await rtc.getStats();
+            if (current !== generation || rtc.connectionState !== 'connected') return;
+            const rows = [...stats.values()] as Array<Record<string, unknown>>;
+            const video = rows.find(
+              (row) =>
+                row.type === 'outbound-rtp' &&
+                (row.kind === 'video' || row.mediaType === 'video'),
+            );
+            const transportStat =
+              typeof video?.transportId === 'string'
+                ? (stats.get(video.transportId) as Record<string, unknown> | undefined)
+                : rows.find(
+                    (row) =>
+                      row.type === 'transport' && typeof row.selectedCandidatePairId === 'string',
+                  );
+            const selectedPairId =
+              typeof transportStat?.selectedCandidatePairId === 'string'
+                ? transportStat.selectedCandidatePairId
+                : undefined;
+            const pair =
+              selectedPairId !== undefined
+                ? (stats.get(selectedPairId) as Record<string, unknown> | undefined)
+                : rows.find(
+                    (row) =>
+                      row.type === 'candidate-pair' &&
+                      row.state === 'succeeded' &&
+                      row.nominated === true,
+                  );
+            const local =
+              typeof pair?.localCandidateId === 'string'
+                ? (stats.get(pair.localCandidateId) as Record<string, unknown> | undefined)
+                : undefined;
+            const remote =
+              typeof pair?.remoteCandidateId === 'string'
+                ? (stats.get(pair.remoteCandidateId) as Record<string, unknown> | undefined)
+                : undefined;
+            const localType = pickAllowed<DesktopRouteCandidateType>(
+              local?.candidateType,
+              ROUTE_CANDIDATE_TYPE_SET,
+            );
+            const remoteType = pickAllowed<DesktopRouteCandidateType>(
+              remote?.candidateType,
+              ROUTE_CANDIDATE_TYPE_SET,
+            );
+            const localNetwork = pickAllowed<DesktopRouteNetworkType>(
+              local?.networkType,
+              ROUTE_NETWORK_TYPE_SET,
+            );
+            const protocol = pickAllowed<DesktopRouteProtocol>(local?.protocol, ROUTE_PROTOCOL_SET);
+            const relayProtocol = pickAllowed<DesktopRouteProtocol>(
+              local?.relayProtocol,
+              ROUTE_PROTOCOL_SET,
+            );
+            const transport: 'direct' | 'relay' | 'video' =
+              localType === 'relay' || remoteType === 'relay'
+                ? 'relay'
+                : localType !== null && remoteType !== null
+                  ? 'direct'
+                  : 'video';
+            if (transport === 'video' && !localType && !remoteType) return;
+            const signature = [
+              selectedPairId ?? (typeof pair?.id === 'string' ? pair.id : ''),
+              transport,
+              localType ?? '',
+              remoteType ?? '',
+              localNetwork ?? '',
+              protocol ?? '',
+              relayProtocol ?? '',
+            ].join(':');
+            if (signature === lastRouteSignature) return;
+            lastRouteSignature = signature;
+            const rtt = pair?.currentRoundTripTime;
+            const latencyMs =
+              typeof rtt === 'number' && Number.isFinite(rtt) && rtt >= 0
+                ? Math.round(rtt * 1000)
+                : null;
+            reportDiagnostic({
+              event: 'route',
+              ...(command.attemptId ? { attemptId: command.attemptId } : {}),
+              transport,
+              localType,
+              remoteType,
+              localNetwork,
+              protocol,
+              relayProtocol,
+              latencyMs,
+              candidates: { ...counts },
+            });
+          } catch {
+          } finally {
+            readingRoute = false;
+          }
+        };
+        let lastConnectionState: DesktopHostConnectionState | null = null;
+        const reportConnectionState = (state: DesktopHostConnectionState) => {
+          if (state === lastConnectionState) return;
+          lastConnectionState = state;
+          reportDiagnostic({
+            event: 'state',
+            ...(command.attemptId ? { attemptId: command.attemptId } : {}),
+            connectionState: state,
+            iceConnectionState: pickAllowed<DesktopHostIceConnectionState>(
+              rtc.iceConnectionState,
+              HOST_ICE_CONNECTION_STATES,
+            ),
+            iceGatheringState: pickAllowed<DesktopHostIceGatheringState>(
+              rtc.iceGatheringState,
+              HOST_ICE_GATHERING_STATES,
+            ),
+            candidates: { ...counts },
+          });
+        };
+        let recovering = false;
+        recoverCapture = () => {
+          if (!command.nativeCapture || native || recovering || current !== generation) return;
+          captureResetPending = false;
+          recovering = true;
+          void (async () => {
+            const replacement = await nativeStream();
+            const sender = rtc.getSenders().find((item) => item.track?.kind === 'video');
+            if (!sender || current !== generation) throw new Error('DESKTOP_VIDEO_STOPPED');
+            const video = replacement.getVideoTracks()[0];
+            if (video) video.contentHint = profile.contentHint;
+            await sender.replaceTrack(video);
+            captured.getVideoTracks().forEach((track) => {
+              track.onended = null;
+              track.onmute = null;
+              track.stop();
+            });
+          })().catch(() => {
+            if (current === generation) stop();
+          });
+        };
+        captured.getVideoTracks().forEach((track) => {
+          track.onended = () => recoverCapture?.();
+          track.onmute = () => recoverCapture?.();
+        });
+        rtc.onconnectionstatechange = () => {
+          if (current !== generation) return;
+          if (rtc.connectionState === 'failed' || rtc.connectionState === 'closed') {
+            reportConnectionState(rtc.connectionState);
+            stop();
+            return;
+          }
+          if (rtc.connectionState === 'connected') {
+            reportConnectionState('connected');
+            native?.refresh();
+            void sampleHostRoute();
+          }
+          if (rtc.connectionState === 'disconnected') {
+            lastRouteSignature = '';
+            reportConnectionState('disconnected');
+            if (!disconnectedTimer)
+              disconnectedTimer = setTimeout(() => {
+                if (current === generation && rtc.connectionState === 'disconnected') stop();
+              }, REMOTE_DESKTOP_NETWORK.disconnectedMs);
+          } else {
+            clearTimeout(disconnectedTimer);
+            disconnectedTimer = undefined;
+          }
+        };
+        let lastKeyframeRequests = 0;
+        let readingFeedback = false;
+        const refreshForReceiver = async () => {
+          const owner = native;
+          if (!owner || viewerHidden || readingFeedback || rtc.connectionState !== 'connected')
+            return;
+          const sender = rtc.getSenders().find((item) => item.track?.kind === 'video');
+          if (!sender?.getStats) return;
+          readingFeedback = true;
+          try {
+            const stats = await sender.getStats();
+            if (current !== generation || native !== owner || viewerHidden) return;
+            for (const stat of stats.values()) {
+              if (stat.type !== 'outbound-rtp' || stat.kind !== 'video') continue;
+              const requests = (stat.pliCount ?? 0) + (stat.firCount ?? 0);
+              if (!stat.framesEncoded || requests > lastKeyframeRequests) owner.refresh();
+              lastKeyframeRequests = requests;
+            }
+          } catch {
+          } finally {
+            readingFeedback = false;
+          }
+        };
+        rtc.ondatachannel = ({ channel }) => {
+          if (channel.label !== 'input-v1') {
+            channel.close();
+            return;
+          }
+          inputChannel = channel;
+          if (command.cursorOverlay) {
+            let lastCursor = '';
+            cursorTimer = setInterval(() => {
+              if (
+                latestCursor === undefined ||
+                channel.readyState !== 'open' ||
+                current !== generation ||
+                channel.bufferedAmount > 65536
+              )
+                return;
+              const data = JSON.stringify({ type: 'cursor', cursor: latestCursor });
+              if (data !== lastCursor) {
+                channel.send(data);
+                lastCursor = data;
+              }
+            }, 50);
+          }
+          let pending = 0;
+          let releasing = false;
+          let requests = 0;
+          let challenge = '';
+          heartbeat = setInterval(() => {
+            if (current === generation) {
+              void applyEncoder?.();
+              void refreshForReceiver();
+              void sampleHostRoute();
+            }
+            if (channel.readyState !== 'open' || current !== generation || challenge) return;
+            challenge = crypto.randomUUID();
+            channel.send(JSON.stringify({ type: 'viewPing', challenge }));
+          }, 2000);
+          channel.onmessage = ({ data }) => {
+            if (current !== generation || channel.readyState !== 'open') return;
+            if (typeof data === 'string' && challenge && data === challenge) {
+              challenge = '';
+              void api.viewHeartbeat(lease).catch(() => {});
+              return;
+            }
+            if (typeof data !== 'string' || data.length > 32_768) {
+              stop();
+              void api.stop().catch(() => {});
+              return;
+            }
+            try {
+              const message = JSON.parse(data) as { sequence: number; events: DesktopInput[] };
+              const id = channelRequestId(message);
+              if (id) {
+                const send = (reply: RemoteDesktopChannelReply) => {
+                  if (current !== generation || channel.readyState !== 'open') return;
+                  let data = JSON.stringify(reply);
+                  if (data.length > REMOTE_DESKTOP_CHANNEL_MAX_BYTES)
+                    data = JSON.stringify({
+                      type: 'reply',
+                      id,
+                      ok: false,
+                      error: 'DESKTOP_REPLY_TOO_LARGE',
+                    } satisfies RemoteDesktopChannelReply);
+                  channel.send(data);
+                };
+                let request: RemoteDesktopChannelRequestMessage | null = null;
+                try {
+                  request = parseRemoteDesktopChannelRequest(message);
+                } catch {}
+                if (!request || !api.request) {
+                  send({ type: 'reply', id, ok: false, error: 'DESKTOP_CHANNEL_UNSUPPORTED' });
+                  return;
+                }
+                if (requests >= 8) {
+                  send({ type: 'reply', id, ok: false, error: 'DESKTOP_CHANNEL_BUSY' });
+                  return;
+                }
+                requests++;
+                void api
+                  .request(lease, request.request)
+                  .then(
+                    (result): RemoteDesktopChannelReply =>
+                      result.ok
+                        ? { type: 'reply', id: request.id, ok: true, result: result.result }
+                        : { type: 'reply', id: request.id, ok: false, error: result.error },
+                    (): RemoteDesktopChannelReply => ({
+                      type: 'reply',
+                      id: request.id,
+                      ok: false,
+                      error: 'DESKTOP_REQUEST_FAILED',
+                    }),
+                  )
+                  .then(send)
+                  .finally(() => {
+                    requests--;
+                  });
+                return;
+              }
+              if (
+                !Number.isSafeInteger(message.sequence) ||
+                !Array.isArray(message.events) ||
+                message.events.length > 64 ||
+                !message.events.every(isDesktopInput)
+              ) {
+                stop();
+                void api.stop().catch(() => {});
+                return;
+              }
+              if (releasing) return;
+              if (pending >= 8) {
+                releasing = true;
+                void api
+                  .input(lease, message.sequence, [{ kind: 'release' }])
+                  .catch(() => channel.close())
+                  .finally(() => {
+                    releasing = false;
+                  });
+                return;
+              }
+              pending++;
+              void api
+                .input(lease, message.sequence, message.events)
+                .catch(() => channel.close())
+                .finally(() => {
+                  pending--;
+                });
+            } catch {
+              stop();
+              void api.stop().catch(() => {});
+            }
+          };
+        };
+        stream.getTracks().forEach((track) => {
+          if (track.kind === 'video') track.contentHint = profile.contentHint;
+          rtc.addTrack(track, captured);
+        });
+        if (captureResetPending && !native && current === generation) recoverCapture?.();
+        await rtc.setRemoteDescription({
+          type: 'offer',
+          sdp:
+            command.settings && command.sdp
+              ? withDesktopBitrateHints(command.sdp, profile)
+              : command.sdp,
+        });
+        for (const line of command.sdp?.split(/\r?\n/) ?? []) {
+          if (line.startsWith('a=candidate:')) recordRemoteCandidate(counts, counted, line.slice(2));
+        }
+        const preferred = command.settings
+          ? await preferHardwareH264(
+              rtc,
+              captured.getVideoTracks()[0],
+              fps,
+              desktopEncoderLimits(command.settings, background).maxBitrate,
+            )
+          : undefined;
+        if (current !== generation) throw new Error('DESKTOP_VIDEO_STOPPED');
+        const audioTransceiver =
+          command.settings?.audio && !captured.getAudioTracks().length
+            ? rtc.getTransceivers().find((item) => item.receiver.track.kind === 'audio')
+            : undefined;
+        const audioSender =
+          audioTransceiver?.sender ??
+          rtc.getSenders().find((sender) => sender.track?.kind === 'audio');
+        if (audioTransceiver && audioSender) {
+          audioTransceiver.direction = 'sendonly';
+          audioSender.setStreams(captured);
+        }
+        if (command.nativeAudio && command.settings?.audio && api.nativeAudio && audioSender) {
+          let reset = 0;
+          resetAudio = (resume) => {
+            const revision = ++reset;
+            audio?.stop();
+            audio = null;
+            const valid = () => current === generation && revision === reset;
+            if (!resume) return;
+            void (async () => {
+              let replacement: Awaited<ReturnType<typeof nativeAudioStream>> | undefined;
+              try {
+                replacement = await nativeAudioStream(() => api.nativeAudio!(lease), valid);
+                if (!valid()) return;
+                await audioSender.replaceTrack(replacement.track);
+                if (!valid()) return;
+                captured.getAudioTracks().forEach((track) => captured.removeTrack(track));
+                captured.addTrack(replacement.track);
+                audio = replacement;
+                replacement = undefined;
+              } catch {
+              } finally {
+                replacement?.stop();
+              }
+            })();
+          };
+        }
+        await rtc.setLocalDescription(await rtc.createAnswer());
+        if (current !== generation) throw new Error('DESKTOP_VIDEO_STOPPED');
+        if (preferred) {
+          await updateVideoSenders((parameters) => {
+            const codec = parameters.codecs.find((candidate) => {
+              const fmtp = candidate.sdpFmtpLine?.split(';') ?? [];
+              return preferred.some(
+                (p) =>
+                  candidate.mimeType === p.mimeType &&
+                  (p.sdpFmtpLine?.split(';') ?? []).every((part) => fmtp.includes(part)),
+              );
+            });
+            if (!codec) return false;
+            for (const encoding of parameters.encodings) Object.assign(encoding, { codec });
+            return true;
+          });
+        }
+        if (command.settings) {
+          applyEncoder = tune;
+          if (!(await tune())) throw new Error('DESKTOP_VIDEO_UNAVAILABLE');
+        }
+        if (viewerHidden) void applyViewerHidden();
+        if (!command.attemptId)
+          await new Promise<void>((resolve) => {
+            finishGathering = resolve;
+            if (rtc.iceGatheringState === 'complete') {
+              resolve();
+              return;
+            }
+            gatheringTimer = setTimeout(resolve, REMOTE_DESKTOP_NETWORK.legacyGatherMs);
+            rtc.onicegatheringstatechange = () => {
+              if (rtc.iceGatheringState === 'complete') {
+                clearTimeout(gatheringTimer);
+                resolve();
+              }
+            };
+          });
+        if (current === generation) await api.reply(command.id, rtc.localDescription?.sdp ?? null);
+        const retryAudio = async (retry: number): Promise<void> => {
+          await captureSettled;
+          if (!audioSender || current !== generation || retry >= DESKTOP_AUDIO_RETRY_MS.length)
+            return;
+          audioRetryTimer = setTimeout(() => {
+            audioRetryTimer = undefined;
+            void (async () => {
+              let replacement: MediaStream | undefined;
+              let retained: MediaStreamTrack | undefined;
+              try {
+                if (current !== generation) return;
+                replacement = await boundedCapture();
+                const track = replacement.getAudioTracks()[0];
+                if (!track || current !== generation) return;
+                await audioSender.replaceTrack(track);
+                if (current !== generation) return;
+                captured.addTrack(track);
+                retained = track;
+              } catch {
+              } finally {
+                replacement?.getTracks().forEach((track) => {
+                  if (track !== retained) track.stop();
+                });
+                if (!retained) void retryAudio(retry + 1);
+              }
+            })();
+          }, DESKTOP_AUDIO_RETRY_MS[retry]);
+        };
+        if (audioTransceiver && !command.nativeAudio) void retryAudio(0);
+      } catch (error) {
+        if (current === generation) {
+          stop();
+          const code = error instanceof Error ? error.message : '';
+          await api
+            .reply(command.id, {
+              error:
+                code === 'DESKTOP_AUDIO_UNAVAILABLE'
+                  ? code
+                  : code === 'DESKTOP_VIDEO_TIMEOUT'
+                    ? code
+                    : 'DESKTOP_VIDEO_UNAVAILABLE',
+            })
+            .catch(() => {});
+        }
+      }
+    })();
+  });
+  void api.registerHost().catch(() => stop());
+
+  return () => {
+    unsubscribe();
+    stop();
+    portal.stop();
+  };
+}

@@ -1,0 +1,54 @@
+import { app } from 'electron';
+import type { BotModelRoute } from '../../shared/botModelChain.js';
+import { desktopMakerLogger } from './logger-adapter.js';
+import { getMakerIfReady } from './index.js';
+import { getDesktopProviderService } from './createDesktopProviderService.js';
+import { getModelVisibilityOverride, waitForModelVisibilityMirror } from './model-visibility-mirror.js';
+import { readModelGroupsConfig, readModelGroupsConfigForSelected } from '../model-groups/store.js';
+import { modelGroupsConfigForRemote, type ModelGroupsConfig } from '../../shared/modelGroups.js';
+import { createBotModelChainStore } from './bot-model-chain-settingsCore.js';
+
+export { inspectBotModelChainSettings, readExplicitBotModelChain, type BotModelChainSettings } from './bot-model-chain-settingsCore.js';
+
+const store = createBotModelChainStore({
+  legacyUserDataDir: () => app.getPath('userData'),
+  readProviders: () => getDesktopProviderService().listProviders({ allowSideEffects: false }),
+  availableAgents: () => new Set((getMakerIfReady()?.listAvailableAgents() ?? [])
+    .map(agent => agent === 'claude-code' ? 'cc' : agent)),
+  waitForModelVisibility: () => waitForModelVisibilityMirror(),
+  modelVisibilityOverride: (...args) => getModelVisibilityOverride(...args),
+  log: desktopMakerLogger.child('bot-model-chain-settings-store'),
+});
+
+export const {
+  readBotModelChainSettings,
+  readBotModelChainSettingsState,
+  writeBotModelChainSettings,
+  resetBotModelChainSettings,
+  readEffectiveBotModelSelection,
+  readEffectiveBotModelChain,
+  readEffectiveBotPrimaryRoute,
+} = store;
+
+let previewModelGroup: Parameters<typeof store.setBotModelGroupPreview>[0] = null;
+export function setBotModelGroupPreview(next: typeof previewModelGroup): void {
+  previewModelGroup = next;
+  store.setBotModelGroupPreview(next);
+}
+
+export function listBotModelGroupsForRemote(): ModelGroupsConfig {
+  return modelGroupsConfigForRemote(readModelGroupsConfig());
+}
+
+export async function fillBotModelGroupRoutes(chain: readonly BotModelRoute[]): Promise<BotModelRoute[]> {
+  const config = readModelGroupsConfigForSelected();
+  return Promise.all(chain.map(async (route) => {
+    if (!route.modelGroup) return route;
+    if (!config.routes.some((group) => group.id === route.modelGroup)) {
+      const { modelGroup: _missing, ...plain } = route;
+      return plain;
+    }
+    const picked = previewModelGroup ? await previewModelGroup(route.modelGroup).catch(() => null) : null;
+    return picked ? { ...picked, modelGroup: route.modelGroup } : route;
+  }));
+}

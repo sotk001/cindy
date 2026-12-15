@@ -1,0 +1,1656 @@
+import { usePreviewFocusReturn } from './PreviewChrome';
+
+import { saveImageAs } from './DownloadImageMenuItem';
+import { useImageClipboard } from './useImageClipboard';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { FocusScope } from '@radix-ui/react-focus-scope';
+import {
+  Minus,
+  Plus,
+  Maximize,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  Globe,
+  MessageSquarePlus,
+  Pen,
+  Redo2,
+  Undo2,
+  X,
+} from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { toast } from '@/lib/toast';
+import { createLogger } from '@/lib/logger';
+import { getDataOwnerGeneration, isDataOwnerGenerationCurrent } from '@/contexts/dataOwnerGeneration';
+import { isEditableKeyboardTarget } from '@/lib/editableKeyboardTarget';
+import { isLightboxCovered, useLightboxLayerPresence } from '@/lib/lightboxLayer';
+import { extractIpcError } from '@/utils/ipcError';
+import { getMimeType, extractExt, type AttachedFile } from '@/lib/fileTypes';
+import {
+  blobToDataUrl,
+  burnInAnnotations,
+  isImageBytesReachable,
+  loadImageSourceBase64,
+} from '@/lib/annotationBurnIn';
+import {
+  isRemoteMediaUrl,
+  nextRemoteMediaManualRetryToken,
+  parseRemoteMediaUrl,
+  toRemoteMediaManualRetryUrl,
+} from '../../../shared/remoteMediaUrl';
+import { toWorkdirRel } from '../../../shared/workdirPath';
+import { openFileInSidebarFileBrowser } from '@/features/right-sidebar/lib/openInSidebarFileBrowser';
+import { useSidebarTargetSessionId } from '@/features/cc-agent/embeddedSessionNavigation';
+import {
+  extendDraftSvgPath,
+  normalizePoint,
+  shouldAppendPoint,
+  type AnnotationStroke,
+  type DraftSvgPathCache,
+} from './lightboxAnnotations';
+import {
+  INTERRUPTED_STROKE_DISCARD_SCREEN_PX,
+  annotationStrokeScreenLength,
+} from '@cindy/maker-shared/image-annotation';
+import { AnnotationStrokesSvg, type AnnotationDraftPathRefs } from './AnnotationStrokesSvg';
+import { useOptionalConfirmDialog } from '@/components/ui/confirm-dialog-provider';
+import { getDraft, saveDraft } from '@/lib/composerDraftStore';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { useChatSessionFile } from './ChatSessionFileContext';
+import {
+  LIGHTBOX_MAX_SCALE,
+  LIGHTBOX_WHEEL_IDLE_MS,
+  LIGHTBOX_ZOOM_STEP,
+  clampScale,
+  createWheelSourceTracker,
+  imageLightboxWheelIntent,
+  type LightboxViewport,
+  normalizeWheelDelta,
+  wheelZoomFactor,
+  zoomAtPoint,
+} from './lightboxGestures';
+import {
+  galleryOpeningByTarget,
+  galleryOpeningIndex,
+  ImageGalleryContext,
+  ImageGalleryScopeContext,
+  type GalleryImage,
+  type GalleryOccurrence,
+} from './ImageGalleryContext';
+import { containImageSize } from './imageDisplaySize';
+import { useWorkspaceMediaPath } from './useWorkspaceMediaPath';
+import {
+  ActivePreviewCollection,
+  AttachmentCollectionPreview,
+  useOpeningCollection,
+} from './AttachmentCollection';
+import {
+  PREVIEW_PANEL_CLASS,
+  PREVIEW_PANEL_STYLE,
+  PreviewHeader,
+  PreviewFooter,
+  PreviewButton as LightboxToolbarButton,
+  PreviewScrim,
+  previewPanelSize,
+} from './PreviewChrome';
+import { previewAdjacentIndex, previewSourceName } from '@cindy/maker-shared/attachment-preview';
+import { Z_INDEX_LAYERS } from '@/styles/generated/token-mappings';
+
+const IMAGE_MIN_SCALE = 1;
+const IMAGE_DOUBLE_CLICK_SCALE = 2;
+const DRAG_CLICK_SUPPRESS_PX = 4;
+const FIT_VIEWPORT: LightboxViewport = { scale: 1, tx: 0, ty: 0 };
+
+const log = createLogger('ImageLightbox');
+
+const ANNOTATION_OVERLAY_STYLE: React.CSSProperties = {
+  position: 'absolute',
+  inset: 0,
+  width: '100%',
+  height: '100%',
+  pointerEvents: 'none',
+};
+
+const EMPTY_STROKES: readonly AnnotationStroke[] = [];
+
+function editableItemStrokes(
+  item: GalleryImage | undefined,
+  failedSources: ReadonlySet<string>,
+): readonly AnnotationStroke[] {
+  if (!item?.annotationSourceUrl || !item.annotationStrokes?.length) return EMPTY_STROKES;
+  return failedSources.has(item.annotationSourceUrl) ? EMPTY_STROKES : item.annotationStrokes;
+}
+
+function isSpacePanExemptTarget(target: EventTarget | null): boolean {
+  if (isEditableKeyboardTarget(target)) return true;
+  return (
+    target instanceof Element &&
+    target.closest('button, a[href], [role="button"], [role="menuitem"], [role="checkbox"]') !==
+      null
+  );
+}
+
+function isMacPlatform(): boolean {
+  return typeof window !== 'undefined' && window.electronAPI?.platform === 'darwin';
+}
+
+interface ImageLightboxProps {
+  trackPresence?: boolean;
+  src: string;
+  resolveOpeningSource?: () => Promise<string>;
+  filename?: string;
+  onClose: () => void;
+  galleryId?: string;
+  galleryTarget?: string;
+  galleryOccurrence?: GalleryOccurrence;
+  enableGallery?: boolean;
+  sessionId?: string;
+  annotationEdit?: {
+    initialStrokes?: readonly AnnotationStroke[];
+    onSave: (result: { strokes: AnnotationStroke[] }) => void | Promise<void>;
+  };
+  initialStrokes?: readonly AnnotationStroke[];
+  annotationFallbackSrc?: string;
+  autoAnnotate?: boolean;
+}
+
+function xdtFileUrlToPath(url: string): string | null {
+  if (!url.startsWith('xdt-file://')) return null;
+  try {
+    return new URL(url).searchParams.get('path');
+  } catch {
+    return null;
+  }
+}
+
+function legacyMediaIpcParams(src: string): { url?: string; filePath?: string } {
+  const filePath = xdtFileUrlToPath(src);
+  return filePath ? { filePath } : { url: src };
+}
+
+const DIRECT_CACHEABLE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+const DIRECT_CACHEABLE_DATA_RE = /^data:image\/(png|jpeg|gif|webp);base64,/i;
+
+function mediaActionCapabilities(src: string, hasSession: boolean) {
+  const isImageCache = src.startsWith('xdt-image://') || src.startsWith('cindy-media://');
+  const localFilePath = xdtFileUrlToPath(src);
+  const isLocalMedia = isImageCache || localFilePath !== null;
+  const isHttp = /^https?:\/\//.test(src);
+  const isRemoteMedia = src.startsWith('cindy-remote-media://');
+  const bytesReachable = isImageBytesReachable(src);
+  return {
+    canCopy: bytesReachable,
+    canReveal: isLocalMedia,
+    canOpenWith: isLocalMedia || isRemoteMedia,
+    canSaveAs: bytesReachable,
+    canSendToChat: hasSession && bytesReachable,
+    canOpenInBrowser: isHttp,
+  };
+}
+
+function isDirectCacheable(src: string): boolean {
+  if (
+    src.startsWith('xdt-image://') ||
+    src.startsWith('cindy-media://') ||
+    src.startsWith('cindy-remote-media://')
+  )
+    return true;
+  if (/^https?:\/\//.test(src)) return true;
+  if (DIRECT_CACHEABLE_DATA_RE.test(src)) return true;
+  const localFilePath = xdtFileUrlToPath(src);
+  return (
+    localFilePath !== null && DIRECT_CACHEABLE_EXTS.has(extractExt(localFilePath).toLowerCase())
+  );
+}
+
+function useGalleryImageSrc(item: GalleryImage): { src: string; revision: number } {
+  const workspace = item.workspace;
+  const resolved = useWorkspaceMediaPath(workspace?.path, workspace?.workingDir ?? '', Boolean(workspace));
+  const { revision } = resolved;
+  if (!workspace || resolved.pending) return { src: item.src, revision };
+  return { src: workspace.address(resolved.src) ?? item.src, revision };
+}
+
+export function ImageLightbox(props: ImageLightboxProps) {
+  const items = useOpeningCollection(props.annotationFallbackSrc ?? props.src);
+  const sessionImages = useContext(ImageGalleryContext);
+  const scope = useContext(ImageGalleryScopeContext);
+  const [browsesSession] = useState(
+    () =>
+      props.enableGallery === true &&
+      galleryOpeningIndex(sessionImages, {
+        src: props.annotationFallbackSrc ?? props.src,
+        galleryId: props.galleryId,
+        target: props.galleryTarget,
+        occurrence: props.galleryOccurrence,
+        scope,
+      }) >= 0,
+  );
+  return items && !browsesSession ? (
+    <AttachmentCollectionPreview
+      items={items}
+      source={props.annotationFallbackSrc ?? props.src}
+      onClose={props.onClose}
+      initial={<ImageLightboxContent {...props} enableGallery={false} trackPresence={false} />}
+    />
+  ) : (
+    <ImageLightboxContent {...props} />
+  );
+}
+
+function ImageLightboxContent({
+  src,
+  resolveOpeningSource,
+  filename,
+  onClose,
+  enableGallery = false,
+  galleryId,
+  galleryTarget,
+  galleryOccurrence,
+  sessionId: sessionIdProp,
+  annotationEdit,
+  initialStrokes,
+  annotationFallbackSrc,
+  autoAnnotate = false,
+  trackPresence,
+}: ImageLightboxProps) {
+  const { t } = useTranslation();
+  const restorePreviewFocus = usePreviewFocusReturn();
+  const sessionImages = useContext(ImageGalleryContext);
+  const galleryScope = useContext(ImageGalleryScopeContext);
+  const { sessionId: contextSessionId, workingDir } = useChatSessionFile();
+  const chatSessionId = sessionIdProp ?? contextSessionId;
+  const sidebarTargetSessionId = useSidebarTargetSessionId(chatSessionId);
+  const [isVisible, setIsVisible] = useState(false);
+  const [loadFailed, setLoadFailed] = useState<string | null>(null);
+  const [retryVersion, setRetryVersion] = useState(0);
+  const [manualRetry, setManualRetry] = useState<{ load: string; token: string } | null>(null);
+  const [gallery] = useState<{ items: readonly GalleryImage[]; start: number }>(() => {
+    const single: GalleryImage =
+      annotationFallbackSrc && !annotationEdit && initialStrokes?.length
+        ? { src: annotationFallbackSrc, annotationSourceUrl: src, annotationStrokes: initialStrokes }
+        : { src };
+    if (!enableGallery) return { items: [single], start: 0 };
+    const opening = {
+      src: single.src,
+      galleryId,
+      target: galleryTarget,
+      occurrence: galleryOccurrence,
+      scope: galleryScope,
+    };
+    const start = galleryOpeningIndex(sessionImages, opening);
+    if (!sessionImages || start < 0) return { items: [single], start: 0 };
+    const matched = sessionImages[start]!;
+    if (single.annotationSourceUrl && !matched.annotationSourceUrl) {
+      const items = [...sessionImages];
+      items[start] = { ...matched, ...single };
+      return { items, start };
+    }
+    if (matched.src === src || !galleryOpeningByTarget(matched, opening))
+      return { items: sessionImages, start };
+    const items = [...sessionImages];
+    items[start] = { ...matched, src, workspace: undefined };
+    return { items, start };
+  });
+  const galleryItems = gallery.items;
+  const [index, setIndex] = useState<number>(gallery.start);
+  const hasMultiple = galleryItems.length > 1;
+  const currentItem = galleryItems[index] ?? { src };
+  const [failedAnnotationSources, setFailedAnnotationSources] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const failedAnnotationSourcesRef = useRef(failedAnnotationSources);
+  failedAnnotationSourcesRef.current = failedAnnotationSources;
+  const itemImage = useGalleryImageSrc(currentItem);
+  const baseSrc =
+    currentItem.annotationSourceUrl &&
+    currentItem.annotationStrokes?.length &&
+    !failedAnnotationSources.has(currentItem.annotationSourceUrl)
+      ? currentItem.annotationSourceUrl
+      : itemImage.src;
+  const baseLoad = itemImage.revision + ':' + baseSrc;
+  const [recoveredImage, setRecoveredImage] = useState<{
+    index: number; baseLoad: string; src: string;
+  } | null>(null);
+  const currentSrc =
+    recoveredImage?.index === index && recoveredImage.baseLoad === baseLoad
+      ? recoveredImage.src
+      : baseSrc;
+  const currentLoad = `${itemImage.revision}:${currentSrc}`;
+  const previewImgSrc =
+    manualRetry?.load === currentLoad && isRemoteMediaUrl(currentSrc)
+      ? toRemoteMediaManualRetryUrl(currentSrc, manualRetry.token)
+      : currentSrc;
+  const previewRetryRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => () => { previewRetryRef.current = null; }, [index, baseLoad]);
+  const isClosingRef = useRef(false);
+  const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const lastMenuCloseAt = useRef(0);
+
+  const [scale, setScale] = useState(1);
+  const [translate, setTranslate] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const [isWheeling, setIsWheeling] = useState(false);
+  const overlayRef = useRef<HTMLDivElement>(null);
+  useLightboxLayerPresence(trackPresence);
+  const viewportRef = useRef<LightboxViewport>(FIT_VIEWPORT);
+  const dragStartRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
+  const dragMovedRef = useRef(false);
+  const isWheelingRef = useRef(false);
+  const wheelIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [isAnnotating, setIsAnnotating] = useState(autoAnnotate);
+  const baselineStrokesRef = useRef<readonly AnnotationStroke[]>(
+    annotationEdit?.initialStrokes ??
+      initialStrokes ??
+      gallery.items[gallery.start]?.annotationStrokes ??
+      [],
+  );
+  const [strokes, setStrokes] = useState<AnnotationStroke[]>(() => [...baselineStrokesRef.current]);
+  const redoStackRef = useRef<AnnotationStroke[]>([]);
+  const [canRedo, setCanRedo] = useState(false);
+  const setRedoStack = useCallback((next: AnnotationStroke[]) => {
+    redoStackRef.current = next;
+    setCanRedo(next.length > 0);
+  }, []);
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const spaceHeldRef = useRef(false);
+  const confirmPendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const [naturalSize, setNaturalSize] = useState<{ src: string; w: number; h: number } | null>(
+    null,
+  );
+  const [viewportSize, setViewportSize] = useState(() =>
+    previewPanelSize({ width: window.innerWidth, height: window.innerHeight }),
+  );
+  const imgRef = useRef<HTMLImageElement>(null);
+  const isAnnotatingRef = useRef(false);
+  const strokesRef = useRef<AnnotationStroke[]>([]);
+  isAnnotatingRef.current = isAnnotating;
+  strokesRef.current = strokes;
+
+  useEffect(() => {
+    if (isAnnotating || !spaceHeldRef.current) return;
+    spaceHeldRef.current = false;
+    setSpaceHeld(false);
+  }, [isAnnotating]);
+
+  useEffect(() => {
+    const updateViewportSize = () => {
+      setViewportSize(previewPanelSize({ width: window.innerWidth, height: window.innerHeight }));
+    };
+    window.addEventListener('resize', updateViewportSize);
+    return () => window.removeEventListener('resize', updateViewportSize);
+  }, []);
+
+  const currentNaturalSize = naturalSize?.src === currentSrc ? naturalSize : null;
+  const fittedImageSize = currentNaturalSize
+    ? containImageSize(
+        { width: currentNaturalSize.w, height: currentNaturalSize.h },
+        viewportSize.width - 80,
+        viewportSize.height - 160,
+      )
+    : null;
+
+  const replaceStrokes = useCallback((next: AnnotationStroke[]) => {
+    strokesRef.current = next;
+    setStrokes(next);
+  }, []);
+
+  const undoLastStroke = useCallback(() => {
+    const current = strokesRef.current;
+    if (current.length === 0) return;
+    setRedoStack([...redoStackRef.current, current[current.length - 1]]);
+    replaceStrokes(current.slice(0, -1));
+  }, [replaceStrokes, setRedoStack]);
+
+  const redoStroke = useCallback(() => {
+    const redo = redoStackRef.current;
+    if (redo.length === 0) return;
+    setRedoStack(redo.slice(0, -1));
+    replaceStrokes([...strokesRef.current, redo[redo.length - 1]]);
+  }, [replaceStrokes, setRedoStack]);
+
+  const performDiscardAnnotation = () => {
+    if (autoAnnotate) {
+      handleClose();
+      return;
+    }
+    resetDraftStroke();
+    setRedoStack([]);
+    replaceStrokes([...baselineStrokesRef.current]);
+    setIsAnnotating(false);
+  };
+
+  const hasUnsavedStrokeChanges = (): boolean => {
+    if (draftStrokeRef.current) return true;
+    const current = strokesRef.current;
+    const baseline = baselineStrokesRef.current;
+    return current.length !== baseline.length || current.some((s, i) => s !== baseline[i]);
+  };
+
+  const confirmDialog = useOptionalConfirmDialog();
+  const discardAnnotation = async (): Promise<void> => {
+    if (confirmPendingRef.current) return;
+    if (!confirmDialog || !hasUnsavedStrokeChanges()) {
+      performDiscardAnnotation();
+      return;
+    }
+    confirmPendingRef.current = true;
+    let confirmed = false;
+    try {
+      confirmed = await confirmDialog.confirm({
+        title: t('chat.media.annotateDiscardConfirmTitle'),
+        description: t('chat.media.annotateDiscardConfirmDescription'),
+        confirmText: t('chat.media.annotateDiscardConfirmAction'),
+        cancelText: t('chat.media.annotateDiscardConfirmCancel'),
+        confirmVariant: 'destructive',
+      });
+    } finally {
+      setTimeout(() => {
+        confirmPendingRef.current = false;
+      }, 0);
+    }
+    if (confirmed && mountedRef.current) performDiscardAnnotation();
+  };
+  const activeCollection = useContext(ActivePreviewCollection);
+  const requestClose = async (leave = handleClose) => {
+    if (confirmPendingRef.current) return;
+    if (!hasUnsavedStrokeChanges()) {
+      leave();
+      return;
+    }
+    if (!confirmDialog) return;
+    confirmPendingRef.current = true;
+    try {
+      const canSave = Boolean(annotationEdit || chatSessionId);
+      const choice = canSave
+        ? await confirmDialog.confirmThree({
+            title: t('chat.media.annotateDiscardConfirmTitle'),
+            description: t('chat.media.annotateDiscardConfirmDescription'),
+            confirmText: t('chat.media.annotateSave'),
+            cancelText: t('chat.media.annotateDiscardConfirmCancel'),
+            tertiaryText: t('chat.media.annotateDiscardConfirmAction'),
+          })
+        : (await confirmDialog.confirm({
+              title: t('chat.media.annotateDiscardConfirmTitle'),
+              confirmText: t('chat.media.annotateDiscardConfirmAction'),
+              cancelText: t('chat.media.annotateDiscardConfirmCancel'),
+            }))
+          ? 'tertiary'
+          : 'cancel';
+      if (!mountedRef.current) return;
+      if (choice === 'tertiary') leave();
+      if (choice === 'confirm') {
+        if (annotationEdit) await handleAnnotationSave(leave);
+        else await handleSendToChat(leave);
+      }
+    } finally {
+      setTimeout(() => {
+        confirmPendingRef.current = false;
+      }, 0);
+    }
+  };
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
+  useEffect(() => {
+    if (!activeCollection) return;
+    activeCollection.beforeLeave.current = (leave) => {
+      void requestCloseRef.current(leave);
+    };
+    return () => {
+      activeCollection.beforeLeave.current = null;
+    };
+  }, [activeCollection?.beforeLeave]);
+
+  const applyViewport = useCallback((next: LightboxViewport) => {
+    viewportRef.current = next;
+    setScale(next.scale);
+    setTranslate({ x: next.tx, y: next.ty });
+  }, []);
+
+  const markWheeling = useCallback(() => {
+    if (!isWheelingRef.current) {
+      isWheelingRef.current = true;
+      setIsWheeling(true);
+    }
+    if (wheelIdleTimerRef.current) clearTimeout(wheelIdleTimerRef.current);
+    wheelIdleTimerRef.current = setTimeout(() => {
+      isWheelingRef.current = false;
+      setIsWheeling(false);
+      wheelIdleTimerRef.current = null;
+    }, LIGHTBOX_WHEEL_IDLE_MS);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (wheelIdleTimerRef.current) clearTimeout(wheelIdleTimerRef.current);
+    };
+  }, []);
+
+  const resetViewport = useCallback(() => {
+    applyViewport(FIT_VIEWPORT);
+  }, [applyViewport]);
+
+  const zoomBy = useCallback(
+    (factor: number) => {
+      const current = viewportRef.current;
+      const nextScale = clampScale(current.scale * factor, IMAGE_MIN_SCALE, LIGHTBOX_MAX_SCALE);
+      if (nextScale === current.scale) return;
+      if (nextScale === 1) {
+        applyViewport(FIT_VIEWPORT);
+        return;
+      }
+      applyViewport({ ...current, scale: nextScale });
+    },
+    [applyViewport],
+  );
+
+  const indexEffectRanRef = useRef(false);
+  useEffect(() => {
+    if (!indexEffectRanRef.current) {
+      indexEffectRanRef.current = true;
+      return;
+    }
+    resetViewport();
+    setIsAnnotating(false);
+    baselineStrokesRef.current = editableItemStrokes(
+      galleryItems[index],
+      failedAnnotationSourcesRef.current,
+    );
+    resetDraftStroke();
+    setRedoStack([]);
+    replaceStrokes([...baselineStrokesRef.current]);
+    setNaturalSize(null);
+  }, [index, resetViewport]);
+
+  useEffect(() => {
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+    const trackWheelSource = createWheelSourceTracker();
+    const onWheel = (e: globalThis.WheelEvent) => {
+      e.preventDefault();
+      const current = viewportRef.current;
+      const source =
+        e.ctrlKey || e.metaKey
+          ? 'mouse'
+          : trackWheelSource(
+              {
+                deltaMode: e.deltaMode,
+                deltaX: e.deltaX,
+                deltaY: e.deltaY,
+                shiftKey: e.shiftKey,
+                wheelDeltaY: (e as globalThis.WheelEvent & { wheelDeltaY?: number }).wheelDeltaY,
+              },
+              e.timeStamp,
+            );
+      const intent = imageLightboxWheelIntent(e, source, current.scale);
+      if (intent === 'none') return;
+      if (intent === 'pan') {
+        markWheeling();
+        applyViewport({
+          ...current,
+          tx: current.tx - normalizeWheelDelta(e.deltaX, e.deltaMode),
+          ty: current.ty - normalizeWheelDelta(e.deltaY, e.deltaMode),
+        });
+        return;
+      }
+      const rect = overlay.getBoundingClientRect();
+      const point = {
+        cx: e.clientX - rect.left - rect.width / 2,
+        cy: e.clientY - rect.top - rect.height / 2,
+      };
+      const next = zoomAtPoint(
+        current,
+        point,
+        wheelZoomFactor(e.deltaY, e.deltaMode),
+        IMAGE_MIN_SCALE,
+        LIGHTBOX_MAX_SCALE,
+      );
+      if (next === current) return;
+      markWheeling();
+      applyViewport(next.scale === 1 ? FIT_VIEWPORT : next);
+    };
+    overlay.addEventListener('wheel', onWheel, { passive: false });
+    return () => overlay.removeEventListener('wheel', onWheel);
+  }, [applyViewport, markWheeling]);
+
+  function startPan(clientX: number, clientY: number) {
+    if (viewportRef.current.scale <= 1) return;
+    dragMovedRef.current = false;
+    setIsDragging(true);
+    const current = viewportRef.current;
+    dragStartRef.current = { x: clientX, y: clientY, tx: current.tx, ty: current.ty };
+  }
+
+  function handleImageMouseDown(e: React.MouseEvent) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    startPan(e.clientX, e.clientY);
+  }
+
+  useEffect(() => {
+    if (!isDragging) return;
+    const onMove = (e: globalThis.MouseEvent) => {
+      const start = dragStartRef.current;
+      if (!start) return;
+      const dx = e.clientX - start.x;
+      const dy = e.clientY - start.y;
+      if (Math.abs(dx) > DRAG_CLICK_SUPPRESS_PX || Math.abs(dy) > DRAG_CLICK_SUPPRESS_PX) {
+        dragMovedRef.current = true;
+      }
+      applyViewport({
+        scale: viewportRef.current.scale,
+        tx: start.tx + dx,
+        ty: start.ty + dy,
+      });
+    };
+    const onUp = () => {
+      setIsDragging(false);
+      dragStartRef.current = null;
+      setTimeout(() => {
+        dragMovedRef.current = false;
+      }, 0);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [applyViewport, isDragging]);
+
+  function handleImageDoubleClick(e: React.MouseEvent) {
+    const current = viewportRef.current;
+    if (current.scale !== 1) {
+      resetViewport();
+      return;
+    }
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+    const rect = overlay.getBoundingClientRect();
+    const point = {
+      cx: e.clientX - rect.left - rect.width / 2,
+      cy: e.clientY - rect.top - rect.height / 2,
+    };
+    applyViewport(
+      zoomAtPoint(current, point, IMAGE_DOUBLE_CLICK_SCALE, IMAGE_MIN_SCALE, LIGHTBOX_MAX_SCALE),
+    );
+  }
+
+  const draftStrokeRef = useRef<AnnotationStroke | null>(null);
+  const drawingPointerIdRef = useRef<number | null>(null);
+  const draftPathCacheRef = useRef<DraftSvgPathCache | null>(null);
+  const draftRafRef = useRef<number | null>(null);
+  const draftOutlinePathRef = useRef<SVGPathElement>(null);
+  const draftStrokePathRef = useRef<SVGPathElement>(null);
+  const draftPathRefs = useRef<AnnotationDraftPathRefs>({
+    outline: draftOutlinePathRef,
+    stroke: draftStrokePathRef,
+  }).current;
+  const naturalSizeRef = useRef<{ w: number; h: number } | null>(null);
+  naturalSizeRef.current = currentNaturalSize;
+
+  function writeDraftPath(d: string) {
+    draftOutlinePathRef.current?.setAttribute('d', d);
+    draftStrokePathRef.current?.setAttribute('d', d);
+  }
+
+  function paintDraftStroke() {
+    draftRafRef.current = null;
+    const draft = draftStrokeRef.current;
+    const size = naturalSizeRef.current;
+    if (!draft || !size) return;
+    draftPathCacheRef.current = extendDraftSvgPath(
+      draft.points,
+      size.w,
+      size.h,
+      draftPathCacheRef.current,
+    );
+    writeDraftPath(draftPathCacheRef.current.d);
+  }
+
+  function scheduleDraftPaint() {
+    if (draftRafRef.current !== null) return;
+    draftRafRef.current = requestAnimationFrame(paintDraftStroke);
+  }
+
+  function resetDraftStroke() {
+    if (draftRafRef.current !== null) {
+      cancelAnimationFrame(draftRafRef.current);
+      draftRafRef.current = null;
+    }
+    draftStrokeRef.current = null;
+    drawingPointerIdRef.current = null;
+    draftPathCacheRef.current = null;
+    writeDraftPath('');
+  }
+
+  useEffect(
+    () => () => {
+      if (draftRafRef.current !== null) cancelAnimationFrame(draftRafRef.current);
+    },
+    [],
+  );
+
+  useLayoutEffect(() => {
+    if (drawingPointerIdRef.current === null && draftStrokeRef.current === null) {
+      draftPathCacheRef.current = null;
+      writeDraftPath('');
+    }
+  }, [strokes]);
+
+  function pointFromClient(clientX: number, clientY: number) {
+    const rect = imgRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    return normalizePoint(clientX, clientY, rect);
+  }
+
+  function handleAnnotateMouseDown(e: React.MouseEvent) {
+    if (e.button === 1 || (e.button === 0 && spaceHeldRef.current)) {
+      e.preventDefault();
+      startPan(e.clientX, e.clientY);
+      return;
+    }
+    if (e.button === 0) e.preventDefault();
+  }
+
+  function handleAnnotatePointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0 || spaceHeldRef.current) return;
+    if (drawingPointerIdRef.current !== null) return;
+    const point = pointFromClient(e.clientX, e.clientY);
+    if (!point) return;
+    draftStrokeRef.current = { points: [point] };
+    draftPathCacheRef.current = null;
+    drawingPointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+    }
+    scheduleDraftPaint();
+  }
+
+  function handleAnnotatePointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerId !== drawingPointerIdRef.current) return;
+    const draft = draftStrokeRef.current;
+    if (!draft) return;
+    const point = pointFromClient(e.clientX, e.clientY);
+    if (!point || !shouldAppendPoint(draft, point)) return;
+    draft.points.push(point);
+    scheduleDraftPaint();
+  }
+
+  function finishAnnotateStroke(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerId !== drawingPointerIdRef.current) return;
+    const draft = draftStrokeRef.current;
+    drawingPointerIdRef.current = null;
+    draftStrokeRef.current = null;
+    if (draftRafRef.current !== null) {
+      cancelAnimationFrame(draftRafRef.current);
+      draftRafRef.current = null;
+    }
+    if (draft && draft.points.length > 0) {
+      setRedoStack([]);
+      replaceStrokes([...strokesRef.current, draft]);
+    } else {
+      draftPathCacheRef.current = null;
+      writeDraftPath('');
+    }
+  }
+
+  function cancelAnnotateStroke(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerId !== drawingPointerIdRef.current) return;
+    const draft = draftStrokeRef.current;
+    const rect = imgRef.current?.getBoundingClientRect();
+    if (
+      draft &&
+      rect &&
+      annotationStrokeScreenLength(draft.points, rect.width, rect.height) <
+        INTERRUPTED_STROKE_DISCARD_SCREEN_PX
+    ) {
+      resetDraftStroke();
+      return;
+    }
+    finishAnnotateStroke(e);
+  }
+
+  async function materializeAnnotatedImage(sourceUrl: string): Promise<{ blob: Blob; mimeType: string }> {
+    const source = await loadImageSourceBase64(sourceUrl);
+    return burnInAnnotations(source, strokesRef.current);
+  }
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => setIsVisible(true));
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (confirmPendingRef.current || e.defaultPrevented) return;
+      if (e.key === 'Escape') {
+        if (e.repeat || e.isComposing || e.keyCode === 229) return;
+        const overlay = overlayRef.current;
+        if (overlay && isLightboxCovered(overlay)) return;
+        if (performance.now() - lastMenuCloseAt.current < 150) return;
+        if (
+          e.target instanceof Element &&
+          !overlay?.contains(e.target) &&
+          e.target.closest(
+            '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]',
+          )
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (isAnnotatingRef.current) {
+          if (!hasUnsavedStrokeChanges()) performDiscardAnnotation();
+          else void requestCloseRef.current();
+          return;
+        }
+        handleClose();
+        return;
+      }
+      if (isEditableKeyboardTarget(e.target)) return;
+      if (e.code === 'Space' || e.key === ' ') {
+        if (isAnnotatingRef.current && !isSpacePanExemptTarget(e.target)) {
+          e.preventDefault();
+          if (!spaceHeldRef.current) {
+            spaceHeldRef.current = true;
+            setSpaceHeld(true);
+          }
+        }
+        return;
+      }
+      if (isAnnotatingRef.current && (e.metaKey || e.ctrlKey) && (e.key === 'z' || e.key === 'Z')) {
+        e.preventDefault();
+        if (e.shiftKey) redoStroke();
+        else undoLastStroke();
+        return;
+      }
+      if (
+        isAnnotatingRef.current &&
+        !isMacPlatform() &&
+        e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key === 'y' || e.key === 'Y')
+      ) {
+        e.preventDefault();
+        redoStroke();
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        zoomBy(LIGHTBOX_ZOOM_STEP);
+        return;
+      }
+      if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        zoomBy(1 / LIGHTBOX_ZOOM_STEP);
+        return;
+      }
+      if (e.key === '0') {
+        e.preventDefault();
+        resetViewport();
+        return;
+      }
+      if (isAnnotatingRef.current) return;
+      if (galleryItems.length <= 1) return;
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setIndex((i) => previewAdjacentIndex(i, 1, galleryItems.length));
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setIndex((i) => previewAdjacentIndex(i, -1, galleryItems.length));
+      }
+    };
+    const keyUpHandler = (e: KeyboardEvent) => {
+      if ((e.code === 'Space' || e.key === ' ') && spaceHeldRef.current) {
+        e.preventDefault();
+        spaceHeldRef.current = false;
+        setSpaceHeld(false);
+      }
+    };
+    const blurHandler = () => {
+      if (!spaceHeldRef.current) return;
+      spaceHeldRef.current = false;
+      setSpaceHeld(false);
+    };
+    document.addEventListener('keydown', handler);
+    document.addEventListener('keyup', keyUpHandler);
+    window.addEventListener('blur', blurHandler);
+    return () => {
+      document.removeEventListener('keydown', handler);
+      document.removeEventListener('keyup', keyUpHandler);
+      window.removeEventListener('blur', blurHandler);
+    };
+  }, []);
+
+  useEffect(() => {
+    const container = document.querySelector('[data-scroll-container]') as HTMLElement | null;
+    if (container) container.style.overflowY = 'hidden';
+    return () => {
+      if (container) container.style.overflowY = '';
+    };
+  }, []);
+
+  function handleClose() {
+    if (isClosingRef.current) return;
+    isClosingRef.current = true;
+    setIsVisible(false);
+    setTimeout(() => onClose(), 200);
+  }
+
+  const actionCancelled = () => !mountedRef.current || isClosingRef.current;
+  const resolveSource = currentItem.resolveActionSource
+    ?? (index === gallery.start && baseSrc === src ? resolveOpeningSource : undefined);
+  const resolveActionSrc = resolveSource
+    ? async () => {
+        if (actionCancelled()) return undefined;
+        try {
+          const resolved = await resolveSource(currentSrc);
+          return actionCancelled() ? undefined : resolved;
+        } catch (error) {
+          if (!actionCancelled()) throw error;
+          return undefined;
+        }
+      }
+    : undefined;
+  async function retryPreviewImage() {
+    if (actionCancelled() || previewRetryRef.current !== null) return;
+    let targetSrc = currentSrc;
+    if (resolveActionSrc) {
+      const attempt = Symbol();
+      const owner = getDataOwnerGeneration();
+      previewRetryRef.current = attempt;
+      try {
+        const recoveredSrc = await resolveActionSrc();
+        if (
+          !recoveredSrc || previewRetryRef.current !== attempt || actionCancelled() ||
+          !isDataOwnerGenerationCurrent(owner)
+        ) return;
+        if (recoveredSrc !== currentSrc) {
+          setRecoveredImage({ index, baseLoad, src: recoveredSrc });
+          targetSrc = recoveredSrc;
+        }
+      } catch {
+        return;
+      } finally {
+        if (previewRetryRef.current === attempt) previewRetryRef.current = null;
+      }
+    }
+    const targetLoad = `${itemImage.revision}:${targetSrc}`;
+    setManualRetry(
+      isRemoteMediaUrl(targetSrc)
+        ? { load: targetLoad, token: nextRemoteMediaManualRetryToken() }
+        : null,
+    );
+    setLoadFailed(null);
+    setRetryVersion((value) => value + 1);
+  }
+
+  const { copyImage } = useImageClipboard(currentSrc, resolveActionSrc);
+
+  const { canCopy, canReveal, canOpenWith, canSaveAs, canSendToChat, canOpenInBrowser } =
+    mediaActionCapabilities(currentSrc, Boolean(chatSessionId));
+  const remoteWorkdirRelPath = (() => {
+    if (!currentSrc.startsWith('cindy-remote-media://') || !workingDir) return null;
+    const parsed = parseRemoteMediaUrl(currentSrc);
+    const origPath = parsed ? xdtFileUrlToPath(parsed.origUrl) : null;
+    return origPath ? toWorkdirRel(workingDir, origPath) : null;
+  })();
+  const canRevealRemote = Boolean(chatSessionId && remoteWorkdirRelPath);
+  const hasAnyAction =
+    canCopy ||
+    canReveal ||
+    canRevealRemote ||
+    canOpenWith ||
+    canSaveAs ||
+    canSendToChat ||
+    canOpenInBrowser;
+
+  const canAnnotate =
+    (annotationEdit ? true : canSendToChat) &&
+    naturalSize !== null &&
+    isImageBytesReachable(currentSrc);
+
+  async function handleRevealInFolder(): Promise<void> {
+    setMenuPos(null);
+    try {
+      const actionSrc = resolveActionSrc ? await resolveActionSrc() : currentSrc;
+      if (actionSrc === undefined) return;
+      const res = await window.electronAPI.showItemInFolder(legacyMediaIpcParams(actionSrc));
+      if (!res.success) toast.error(res.error ?? t('chat.media.openFolderFailed'));
+    } catch (error) {
+      toast.error(extractIpcError(error)?.message ?? t('chat.media.openFolderFailed'));
+    }
+  }
+
+  async function handleRevealRemote(): Promise<void> {
+    setMenuPos(null);
+    if (!sidebarTargetSessionId || !remoteWorkdirRelPath) return;
+    try {
+      await openFileInSidebarFileBrowser(sidebarTargetSessionId, remoteWorkdirRelPath);
+    } catch {
+      toast.error(t('chat.media.openFolderFailed'));
+    }
+  }
+
+  async function handleOpenInBrowser(): Promise<void> {
+    setMenuPos(null);
+    try {
+      await window.electronAPI.openExternal(currentSrc);
+    } catch {
+      toast.error(t('chat.media.openWithAppFailed'));
+    }
+  }
+
+  async function handleCopyImage(): Promise<void> {
+    setMenuPos(null);
+    await copyImage(strokesRef.current);
+  }
+
+  async function handleOpenWithApp(): Promise<void> {
+    setMenuPos(null);
+    try {
+      const actionSrc = resolveActionSrc ? await resolveActionSrc() : currentSrc;
+      if (actionSrc === undefined) return;
+      await window.electronAPI.openMediaWithDefaultApp({ url: actionSrc });
+    } catch (err) {
+      toast.error(extractIpcError(err)?.message ?? t('chat.media.openWithAppFailed'));
+    }
+  }
+
+  async function handleSaveAs(): Promise<void> {
+    setMenuPos(null);
+    try {
+      let saveUrl = resolveActionSrc ? await resolveActionSrc() : currentSrc;
+      if (saveUrl === undefined) return;
+      if (strokesRef.current.length > 0) {
+        const { blob } = await materializeAnnotatedImage(saveUrl);
+        saveUrl = await blobToDataUrl(blob);
+      }
+      const res = await saveImageAs(saveUrl);
+      if (!res.canceled) toast.success(t('chat.media.imageSaved'));
+    } catch (err) {
+      toast.error(extractIpcError(err)?.message ?? t('chat.media.saveFailed'));
+    }
+  }
+
+  async function handleSendToChat(afterSave = handleClose): Promise<void> {
+    if (!chatSessionId) return;
+    setMenuPos(null);
+    try {
+      const actionSrc = resolveActionSrc ? await resolveActionSrc() : currentSrc;
+      if (actionSrc === undefined) return;
+      const strokes = strokesRef.current;
+      let attached: AttachedFile;
+      if (
+        strokes.length > 0 &&
+        (actionSrc.startsWith('xdt-image://') || actionSrc.startsWith('cindy-media://'))
+      ) {
+        const ext = extractExt(actionSrc) || '.png';
+        const name = `annotated-${Date.now()}${ext}`;
+        attached = {
+          id: crypto.randomUUID(),
+          name,
+          path: `clipboard://lightbox-annotated-${Date.now()}`,
+          ext,
+          size: 0,
+          category: 'image',
+          mimeType: getMimeType(ext, 'image'),
+          url: actionSrc,
+          originalName: name,
+          cacheUrlShared: true,
+          annotationStrokes: strokes.map((stroke) => ({ points: [...stroke.points] })),
+        };
+      } else {
+        const rasterizeToAttachment = async (): Promise<AttachedFile> => {
+          const source = await loadImageSourceBase64(actionSrc);
+          const { blob, mimeType } = await burnInAnnotations(source, [], 'image/png');
+          const name = `image-${Date.now()}.png`;
+          const cached = await window.electronAPI.cacheImageFromBuffer({
+            sessionId: chatSessionId,
+            buffer: new Uint8Array(await blob.arrayBuffer()),
+            mimeType,
+            suggestedName: name,
+          });
+          return {
+            id: crypto.randomUUID(),
+            name,
+            path: `clipboard://lightbox-send-${Date.now()}`,
+            ext: '.png',
+            size: blob.size,
+            category: 'image',
+            mimeType,
+            url: cached.url,
+            originalName: name,
+            ...(strokes.length > 0
+              ? {
+                  annotationStrokes: strokes.map((stroke) => ({
+                    points: [...stroke.points],
+                  })),
+                }
+              : {}),
+          };
+        };
+        if (!isDirectCacheable(actionSrc)) {
+          attached = await rasterizeToAttachment();
+        } else {
+          try {
+            const meta = await window.electronAPI.cacheMediaForSession({
+              url: actionSrc,
+              sessionId: chatSessionId,
+            });
+            attached = {
+              id: crypto.randomUUID(),
+              name: meta.name,
+              path: `clipboard://lightbox-send-${Date.now()}`,
+              ext: meta.ext,
+              size: meta.size,
+              category: 'image',
+              mimeType: meta.mimeType,
+              url: meta.url,
+              originalName: meta.name,
+              ...(strokes.length > 0
+                ? {
+                    annotationStrokes: strokes.map((stroke) => ({
+                      points: [...stroke.points],
+                    })),
+                  }
+                : {}),
+            };
+          } catch (err) {
+            if (extractIpcError(err)?.code !== 'INVALID_PARAMS') throw err;
+            attached = await rasterizeToAttachment();
+          }
+        }
+      }
+      if (
+        currentItem.annotationSourceUrl &&
+        currentItem.annotationStrokes?.length &&
+        failedAnnotationSources.has(currentItem.annotationSourceUrl)
+      ) {
+        attached = { ...attached, baseAnnotated: true };
+      }
+      const existing = getDraft(chatSessionId);
+      saveDraft(
+        chatSessionId,
+        {
+          text: existing?.text ?? null,
+          attachments: [...(existing?.attachments ?? []), attached],
+          quotes: existing?.quotes ?? [],
+          browserComments: existing?.browserComments ?? [],
+        },
+        { preserveRemoteOptimisticRecovery: true },
+      );
+      toast.success(t('chat.media.sentToChat'));
+      afterSave();
+    } catch (err) {
+      toast.error(extractIpcError(err)?.message ?? t('chat.media.sendToChatFailed'));
+    }
+  }
+
+  async function handleAnnotationSave(afterSave = handleClose): Promise<void> {
+    if (!annotationEdit) return;
+    try {
+      await annotationEdit.onSave({
+        strokes: strokesRef.current.map((stroke) => ({ points: [...stroke.points] })),
+      });
+      afterSave();
+    } catch (err) {
+      toast.error(extractIpcError(err)?.message ?? t('chat.media.annotateSaveFailed'));
+    }
+  }
+
+  const closeFromBackdrop = () => {
+    if (performance.now() - lastMenuCloseAt.current < 150) return;
+    if (isAnnotating) return;
+    if (dragMovedRef.current) {
+      dragMovedRef.current = false;
+      return;
+    }
+    handleClose();
+  };
+
+  const overlay = (
+    <>
+    <PreviewScrim onClose={closeFromBackdrop} />
+    <FocusScope
+      onUnmountAutoFocus={restorePreviewFocus}
+      asChild
+      trapped
+      loop
+      onMountAutoFocus={(event) => {
+        event.preventDefault();
+        overlayRef.current?.focus();
+      }}
+    >
+    <div
+      ref={overlayRef}
+      data-lightbox-layer
+      className={PREVIEW_PANEL_CLASS}
+      style={{
+        ...PREVIEW_PANEL_STYLE,
+        zIndex: Z_INDEX_LAYERS.fullscreen,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        transition: 'opacity 200ms ease',
+        opacity: isVisible ? 1 : 0,
+        cursor: 'default',
+      }}
+      onClick={(e) => {
+        if (e.target !== e.currentTarget) return;
+        closeFromBackdrop();
+      }}
+    >
+        <PreviewHeader
+          name={
+            (index === gallery.start ? filename : undefined) ||
+            currentItem.name ||
+            previewSourceName(currentSrc, t('attachmentPreview.image'))
+          }
+          detail={
+            currentNaturalSize ? `${currentNaturalSize.w} × ${currentNaturalSize.h}` : undefined
+          }
+          onClose={() => {
+            void requestClose();
+          }}
+          onSave={canSaveAs ? handleSaveAs : undefined}
+          onMenuClose={() => {
+            lastMenuCloseAt.current = performance.now();
+          }}
+          menu={
+            <>
+              {canCopy ? (
+                <DropdownMenuItem onClick={handleCopyImage}>
+                  <Copy className="mr-2 h-4 w-4" />
+                  {t('chat.media.copyImage')}
+                </DropdownMenuItem>
+              ) : null}
+              {canOpenWith ? (
+                <DropdownMenuItem onClick={handleOpenWithApp}>
+                  <ExternalLink className="mr-2 h-4 w-4" />
+                  {t('chat.media.openWithApp')}
+                </DropdownMenuItem>
+              ) : null}
+              {canOpenInBrowser ? (
+                <DropdownMenuItem onClick={handleOpenInBrowser}>
+                  <Globe className="mr-2 h-4 w-4" />
+                  {t('chat.media.openInBrowser')}
+                </DropdownMenuItem>
+              ) : null}
+              {canSendToChat ? (
+                <DropdownMenuItem onClick={() => void handleSendToChat()}>
+                  <MessageSquarePlus className="mr-2 h-4 w-4" />
+                  {t('chat.media.sendToChat')}
+                </DropdownMenuItem>
+              ) : null}
+            </>
+          }
+        />
+        {loadFailed === currentLoad ? (
+          <div
+            className="absolute z-[2] flex flex-col items-center gap-3 rounded-xl bg-[var(--surface)] p-6 text-[var(--text-secondary)]"
+            role="status"
+          >
+            <p>{t('chat.media.imageMissing')}</p>
+            <button
+              type="button"
+              className="rounded-full border border-[var(--border-default)] px-4 py-2 text-sm"
+              onClick={() => void retryPreviewImage()}
+            >
+              {t('attachmentPreview.retry')}
+            </button>
+          </div>
+        ) : null}
+      <div
+        style={{
+          position: 'relative',
+          transform: `translate(${translate.x}px, ${translate.y}px) scale(${scale})`,
+          transformOrigin: 'center center',
+          transition: isDragging || isWheeling ? 'none' : 'transform 80ms ease-out',
+          cursor: isAnnotating
+            ? isDragging
+              ? 'grabbing'
+              : spaceHeld
+                ? scale > 1
+                  ? 'grab'
+                  : 'default'
+                : 'crosshair'
+            : scale > 1
+              ? isDragging
+                ? 'grabbing'
+                : 'grab'
+              : 'default',
+          touchAction: isAnnotating ? 'none' : undefined,
+        }}
+        onMouseDown={isAnnotating ? handleAnnotateMouseDown : handleImageMouseDown}
+        onPointerDown={isAnnotating ? handleAnnotatePointerDown : undefined}
+        onPointerMove={isAnnotating ? handleAnnotatePointerMove : undefined}
+        onPointerUp={isAnnotating ? finishAnnotateStroke : undefined}
+        onPointerCancel={isAnnotating ? cancelAnnotateStroke : undefined}
+        onLostPointerCapture={isAnnotating ? finishAnnotateStroke : undefined}
+        onDoubleClick={isAnnotating ? undefined : handleImageDoubleClick}
+      >
+        <img
+            key={`${retryVersion}:${itemImage.revision}`}
+            ref={imgRef}
+          src={previewImgSrc}
+          alt=""
+          draggable={false}
+          style={{
+            display: 'block',
+            width: fittedImageSize?.width,
+            height: fittedImageSize?.height,
+            maxWidth: 'calc(var(--preview-width) - 80px)',
+            maxHeight: 'calc(var(--preview-height) - 160px)',
+            objectFit: 'contain',
+            userSelect: 'none',
+          }}
+          onLoad={(e) => {
+              setLoadFailed(null);
+              setNaturalSize({
+              src: currentSrc,
+              w: e.currentTarget.naturalWidth,
+              h: e.currentTarget.naturalHeight,
+            });
+          }}
+          onContextMenu={(e) => {
+            if (!hasAnyAction || isAnnotating) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setMenuPos({ x: e.clientX, y: e.clientY });
+          }}
+          onError={() => {
+            const sourceUrl = currentItem.annotationSourceUrl;
+            if (sourceUrl && currentSrc === sourceUrl && currentItem.src !== sourceUrl) {
+              log.info('annotation source missing, falling back to burned image');
+              setFailedAnnotationSources((prev) => new Set(prev).add(sourceUrl));
+              baselineStrokesRef.current = EMPTY_STROKES;
+              resetDraftStroke();
+              setRedoStack([]);
+              replaceStrokes([]);
+              return;
+            }
+              setLoadFailed(currentLoad);
+          }}
+        />
+        {currentNaturalSize && (strokes.length > 0 || isAnnotating) ? (
+          <AnnotationStrokesSvg
+            strokes={strokes}
+            naturalWidth={currentNaturalSize.w}
+            naturalHeight={currentNaturalSize.h}
+            style={ANNOTATION_OVERLAY_STYLE}
+            draftRefs={draftPathRefs}
+          />
+        ) : null}
+      </div>
+      {hasAnyAction ? (
+        <DropdownMenu
+          open={menuPos !== null}
+          onOpenChange={(open) => {
+            if (!open) {
+              setMenuPos(null);
+              lastMenuCloseAt.current = performance.now();
+            }
+          }}
+        >
+          <DropdownMenuTrigger asChild>
+            <span
+              aria-hidden
+              style={{
+                position: 'fixed',
+                left: menuPos?.x ?? 0,
+                top: menuPos?.y ?? 0,
+                width: 0,
+                height: 0,
+                pointerEvents: 'none',
+              }}
+            />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            align="start"
+            sideOffset={2}
+          >
+            {canAnnotate && !isAnnotating ? (
+              <DropdownMenuItem
+                onClick={() => {
+                  setIsAnnotating(true);
+                  setMenuPos(null);
+                }}
+              >
+                <Pen className="mr-2 h-4 w-4" />
+                {t('chat.media.annotate')}
+              </DropdownMenuItem>
+            ) : null}
+            {canCopy ? (
+              <DropdownMenuItem onClick={handleCopyImage}>
+                <Copy className="mr-2 h-4 w-4" />
+                {t('chat.media.copyImage')}
+              </DropdownMenuItem>
+            ) : null}
+            {canReveal ? (
+              <DropdownMenuItem onClick={handleRevealInFolder}>
+                <FolderOpen className="mr-2 h-4 w-4" />
+                {t('chat.media.revealImage')}
+              </DropdownMenuItem>
+            ) : null}
+            {canRevealRemote ? (
+              <DropdownMenuItem onClick={handleRevealRemote}>
+                <FolderOpen className="mr-2 h-4 w-4" />
+                {t('chat.media.revealImageSidebar')}
+              </DropdownMenuItem>
+            ) : null}
+            {canOpenInBrowser ? (
+              <DropdownMenuItem onClick={handleOpenInBrowser}>
+                <Globe className="mr-2 h-4 w-4" />
+                {t('chat.media.openInBrowser')}
+              </DropdownMenuItem>
+            ) : null}
+            {canOpenWith ? (
+              <DropdownMenuItem onClick={handleOpenWithApp}>
+                <ExternalLink className="mr-2 h-4 w-4" />
+                {t('chat.media.openWithApp')}
+              </DropdownMenuItem>
+            ) : null}
+            {canSaveAs ? (
+              <DropdownMenuItem onClick={handleSaveAs}>
+                <Download className="mr-2 h-4 w-4" />
+                {t('chat.media.saveAs')}
+              </DropdownMenuItem>
+            ) : null}
+            {canSendToChat ? (
+              <DropdownMenuItem onClick={() => void handleSendToChat()}>
+                <MessageSquarePlus className="mr-2 h-4 w-4" />
+                {t('chat.media.sendToChat')}
+              </DropdownMenuItem>
+            ) : null}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : null}
+        <PreviewFooter>
+          <LightboxToolbarButton
+            label={t('chat.mermaidLightbox.zoomOut')}
+            disabled={scale <= IMAGE_MIN_SCALE}
+            onClick={() => zoomBy(1 / LIGHTBOX_ZOOM_STEP)}
+          >
+            <Minus className="h-4 w-4" />
+          </LightboxToolbarButton>
+          <DropdownMenu
+            onOpenChange={(open) => {
+              if (!open) lastMenuCloseAt.current = performance.now();
+            }}
+          >
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                className="min-w-16 rounded-full px-3 py-2 text-xs tabular-nums hover:bg-[var(--surface-hover)]"
+              >
+                {Math.round(
+                  scale *
+                    (fittedImageSize && currentNaturalSize
+                      ? fittedImageSize.width / currentNaturalSize.w
+                      : 1) *
+                    100,
+                )}
+                %
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent>
+              <DropdownMenuItem onClick={resetViewport}>
+                {t('attachmentPreview.fit')}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() => {
+                  if (fittedImageSize && currentNaturalSize)
+                    applyViewport({
+                      scale: Math.max(1, currentNaturalSize.w / fittedImageSize.width),
+                      tx: 0,
+                      ty: 0,
+                    });
+                }}
+              >
+                {t('attachmentPreview.actualSize')}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <LightboxToolbarButton
+            label={t('chat.mermaidLightbox.zoomIn')}
+            disabled={scale >= LIGHTBOX_MAX_SCALE}
+            onClick={() => zoomBy(LIGHTBOX_ZOOM_STEP)}
+          >
+            <Plus className="h-4 w-4" />
+          </LightboxToolbarButton>
+          <LightboxToolbarButton label={t('attachmentPreview.fit')}
+          onClick={resetViewport}>
+            <Maximize className="h-4 w-4" />
+          </LightboxToolbarButton>
+          <div className="mx-2 h-5 w-px bg-[var(--border-default)]" />
+          {isAnnotating ? (
+            <>
+          <LightboxToolbarButton
+            onClick={() => void discardAnnotation()}
+            label={t('chat.media.annotateDiscard')}
+            keepPointerFocus
+          >
+            <X className="h-4 w-4" />
+          </LightboxToolbarButton>
+          <LightboxToolbarButton
+            onClick={undoLastStroke}
+            label={t('chat.media.annotateUndo')}
+            disabled={strokes.length === 0}
+            keepPointerFocus
+          >
+            <Undo2 className="h-4 w-4" />
+          </LightboxToolbarButton>
+          <LightboxToolbarButton
+            onClick={redoStroke}
+            label={t('chat.media.annotateRedo')}
+            disabled={!canRedo}
+            keepPointerFocus
+          >
+            <Redo2 className="h-4 w-4" />
+          </LightboxToolbarButton>
+          <LightboxToolbarButton
+              onClick={() => void (annotationEdit ? handleAnnotationSave() : handleSendToChat())}
+              label={t(annotationEdit ? 'chat.media.annotateSave' : 'chat.media.sendToChat')}
+              keepPointerFocus
+            >
+              <Check className="h-4 w-4" />
+            </LightboxToolbarButton>
+            </>
+          ) : (
+            <>
+              {canAnnotate ? (
+                <LightboxToolbarButton
+                  onClick={() => setIsAnnotating(true)}
+                  label={t('chat.media.annotate')}
+                >
+                  <Pen className="h-4 w-4" />
+                </LightboxToolbarButton>
+              ) : null}
+              {canSendToChat ? (
+                <LightboxToolbarButton
+                  onClick={() => void handleSendToChat()}
+                  label={t('chat.media.sendToChat')}
+                >
+                  <MessageSquarePlus className="h-4 w-4" />
+                </LightboxToolbarButton>
+              ) : null}
+            </>
+          )}
+      {hasMultiple && !isAnnotating ? (
+        <>
+          <div className="mx-2 h-5 w-px bg-[var(--border-default)]" />
+              <LightboxToolbarButton
+                label={t('chat.media.prevImage')}
+                disabled={index === 0}
+                onClick={() =>
+                  setIndex((value) => previewAdjacentIndex(value, -1, galleryItems.length))}
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </LightboxToolbarButton>
+              <DropdownMenu
+                onOpenChange={(open) => {
+                  if (!open) lastMenuCloseAt.current = performance.now();
+                }}
+              >
+                <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+                    className="rounded-full px-3 py-2 text-xs tabular-nums hover:bg-[var(--surface-hover)]"
+                  >
+            {index + 1} / {galleryItems.length}
+          </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent className="max-h-72 overflow-auto">
+                  {galleryItems.map((item, itemIndex) => (
+                    <DropdownMenuItem
+                      key={item.galleryId ?? `${itemIndex}:${item.src}`}
+                      onClick={() => setIndex(itemIndex)}
+                    >
+                      {itemIndex + 1}.{' '}
+                      {item.name || previewSourceName(item.src, t('attachmentPreview.image'))}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+              <LightboxToolbarButton
+                label={t('chat.media.nextImage')}
+                disabled={index === galleryItems.length - 1}
+                onClick={() =>
+                  setIndex((value) => previewAdjacentIndex(value, 1, galleryItems.length))
+                }
+              >
+                <ChevronRight className="h-4 w-4" />
+              </LightboxToolbarButton>
+        </>
+      ) : null}
+        </PreviewFooter>
+      </div>
+    </FocusScope>
+    </>
+  );
+
+  return createPortal(overlay, document.body);
+}

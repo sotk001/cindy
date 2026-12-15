@@ -1,0 +1,1 @@
+export const SESSION_READ_BATCH_LIMIT = 32;

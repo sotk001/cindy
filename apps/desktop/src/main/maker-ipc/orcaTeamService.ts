@@ -1,0 +1,2625 @@
+import type { WorkerLifecycleWriter } from '../localDb/orcaTeamStore.js';
+import type { DataOwnerBroadcastScope } from '../device-link/broadcastTapCore.js';
+import { publishMemberChange } from '../device-link/invoke-context.js';
+import type { AgentKind, EngineKind } from '@cindy/maker-core';
+import { normalizeOrcaWorkerLabel, normalizeOrcaWorkerRole } from '@cindy/maker-shared/orca-team';
+import { ORCA_AUTO_BRIDGE_FAILURE_MARKER } from '@cindy/maker-shared/message-sender';
+
+import type { AgentInputQueuedMessage } from '../../shared/agentInputQueue.js';
+import { createHostSendFailure } from '../maker-host/send-outcome.js';
+import type {
+  CollabDispatchFailureOutcome,
+  CollabDispatchQueuedOutcome,
+  CollabDispatchSuccessOutcome,
+} from './collabSendOutcome.js';
+import { AcceptedCallbackDispatchCancelled } from './acceptedCallbackRunner.js';
+import {
+  dropLeadDispatchFact,
+  forgetLeadDispatchLedger,
+  noteLeadDispatchFact,
+  sessionInstanceToken,
+} from './orcaDispatchClaims.js';
+import { rebuildQueuedOrcaLeadMessage } from './orcaInterAgentDispatcher.js';
+import { isOrcaCollaborationMessage } from './orcaQueueNote.js';
+import {
+  createSessionQueueControlService,
+  type UnsupportedQueueSnapshot,
+  type QueuedSteerFallbackReason,
+  type QueuedSteerOutcome,
+  type SessionQueueHoldGate,
+} from './sessionQueueControl.js';
+import type { OrcaSteerFallbackReason } from './orcaInterAgentDispatcher.js';
+import type { RemoteWorkerReportContext } from './orcaRemoteWorkerRuntime.js';
+
+export type OrcaWorkerStatus = 'idle' | 'running' | 'done' | 'error';
+export type OrcaWorkerEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
+
+export interface OrcaWorkerRecordSnapshot {
+  id: string;
+  teamId: string;
+  leadSessionId: string;
+  sessionId: string;
+  status: OrcaWorkerStatus;
+  label: string | null;
+  role: string;
+  focused: boolean;
+  idleSince: string | null;
+  session: {
+    title: string;
+    agentKind: EngineKind;
+    model: string;
+    effort: string | null;
+    permissionMode: string;
+    fastMode: boolean | 'ultrafast';
+  };
+}
+
+export interface OrcaWorkerLinkSnapshot {
+  workerId: string;
+  teamId: string;
+  workerSessionId: string;
+  leadSessionId: string;
+}
+
+export type SendToWorkerFailureCode =
+  'NOT_FOUND' | 'ARCHIVED' | 'DELETED' | 'BUSY' | 'AGENT_NOT_READY' | 'INVALID_ARGS' | 'INTERNAL' | 'DELIVERY_UNKNOWN';
+
+export type SendToWorkerResult =
+  | {
+      ok: true;
+      workerId: string;
+      workerSessionId: string;
+      workerLabel?: string;
+      workerRole?: string;
+      agentKind: EngineKind;
+      wakeKind: 'resumed' | 'already-active' | 'queued' | 'steered';
+      targetTitle: string | null;
+      targetLastUserSendAt: string | null;
+      queuedMessageId?: string;
+      steerFallbackReason?: OrcaSteerFallbackReason;
+      queueHeld?: boolean;
+      supersededFailureNotices?: WithdrawnFailureNotice[];
+    }
+  | {
+      ok: false;
+      errorCode: SendToWorkerFailureCode;
+      message: string;
+    };
+
+export type WorkerInterruptStopOutcome =
+  'requested' | 'waiting-for-safe-point' | 'no-active-turn' | 'unconfirmed' | 'unsupported';
+
+export type InterruptWorkerResult =
+  | {
+      ok: true;
+      workerId: string;
+      workerSessionId: string;
+      workerLabel?: string;
+      workerRole?: string;
+      agentKind: EngineKind;
+      queuedMessageId: string;
+      stopOutcome: WorkerInterruptStopOutcome;
+      queuePaused: boolean;
+      supersededFailureNotices?: WithdrawnFailureNotice[];
+    }
+  | { ok: false; errorCode: SendToWorkerFailureCode; message: string };
+
+export type DispatchWorkerMessageResult =
+  | {
+      ok: true;
+      mode: 'dispatched' | 'queued' | 'steered';
+      agentKind?: EngineKind;
+      clientId: string;
+      dispatchOutcome: CollabDispatchSuccessOutcome | CollabDispatchQueuedOutcome;
+      targetTitle: string | null;
+      targetLastUserSendAt: string | null;
+      steerFallbackReason?: OrcaSteerFallbackReason;
+    }
+  | {
+      ok: false;
+      dispatchOutcome: CollabDispatchFailureOutcome;
+    };
+
+export interface DispatchWorkerTaskParams {
+  initialTaskClientId?: string;
+  targetSessionId: string;
+  message: string;
+  imagePaths?: string[];
+  hostContinuation?: (item: AgentInputQueuedMessage) => boolean;
+  dispatchMeta: {
+    source: string;
+    context: string;
+  };
+}
+
+export type DispatchWorkerTaskResult =
+  | {
+      dispatched: true;
+      queued?: false;
+      dispatchOutcome: CollabDispatchSuccessOutcome;
+      agentKind: EngineKind;
+      wakeKind: 'resumed' | 'already-active' | 'steered';
+      targetTitle: string | null;
+      targetLastUserSendAt: string | null;
+    }
+  | {
+      dispatched: false;
+      queued: true;
+      dispatchOutcome: CollabDispatchQueuedOutcome;
+      agentKind: EngineKind;
+      wakeKind: 'queued';
+      targetTitle: string | null;
+      targetLastUserSendAt: string | null;
+      queuedMessageId: string;
+      steerFallbackReason?: OrcaSteerFallbackReason;
+      queueHeld?: boolean;
+    }
+  | {
+      dispatched: false;
+      queued?: false;
+      dispatchOutcome: CollabDispatchFailureOutcome;
+    };
+
+export type OrcaOkResult =
+  | { ok: true; workerId?: string; withdrawnFailureNotices?: number; remoteRuntimeRetained?: true }
+  | { ok: false; errorCode: string; message: string };
+
+export const ORCA_AUTO_BRIDGE_FAILURE_HEADER = ORCA_AUTO_BRIDGE_FAILURE_MARKER;
+
+const MAX_WITHDRAWN_FAILURE_NOTICE_TEXT = 1200;
+
+export interface WithdrawnFailureNotice {
+  queuedMessageId: string;
+  text: string;
+}
+
+export function buildWorkerFailureRecoveryNote(workerSessionId: string): string {
+  return (
+    '(Host note: this Worker is kept as it is: its conversation, working directory and uncommitted changes ' +
+    `are intact, and its status is now error. To retry or continue, send_to_worker to the same worker (session_id: ${workerSessionId}). ` +
+    'For a usage limit, keep the selected model and let its provider group try another account. Once those accounts are exhausted, continue this Worker using its configured model fallback order. Report the limit if no configured candidate can continue. ' +
+    'For a requested route change use set_worker_runtime (models and sources from list_available_models; local Workers only), ' +
+    'then send_to_worker: the new route starts with this conversation. ' +
+    'Archiving it and creating a replacement starts over without this context.)'
+  );
+}
+
+const SUBSCRIPTION_ROUTE_FAILURE = /\[(SUBSCRIPTION_ACCOUNT_(?:LIMITED|UNAVAILABLE|LOGIN_REQUIRED|SIGNING_IN))\]/;
+
+export function workerRouteFailureHint(message: string): string | null {
+  const code = SUBSCRIPTION_ROUTE_FAILURE.exec(message)?.[1];
+  if (!code) return null;
+  const resetAtMs = Number(/resetAtMs=(\d+)/.exec(message)?.[1]);
+  const reason = code === 'SUBSCRIPTION_ACCOUNT_LIMITED'
+    ? `its subscription account is at its usage limit${Number.isFinite(resetAtMs) && resetAtMs > 0 ? ` until ${new Date(resetAtMs).toISOString()}` : ''}`
+    : code === 'SUBSCRIPTION_ACCOUNT_LOGIN_REQUIRED' || code === 'SUBSCRIPTION_ACCOUNT_SIGNING_IN'
+      ? 'its subscription account needs the user to sign in again'
+      : 'its subscription account is unavailable';
+  return (
+    `The message was not delivered: the Worker's current route cannot start because ${reason}. ` +
+    'Its conversation, working directory and changes are kept. Keep the selected model when changing accounts. After those accounts are exhausted, follow the configured model fallback order. To choose another source use ' +
+    'set_worker_runtime (list_available_models lists models and sources; the same subscription source can move ' +
+    'it to another of its accounts that has quota), then send_to_worker again; or wait and send then.'
+  );
+}
+
+export type UpdateWorkerResult =
+  | { ok: true; workerId: string; role: string; label: string | null }
+  | {
+      ok: false;
+      errorCode:
+        | 'WORKER_NOT_FOUND'
+        | 'INVALID_PARAMS'
+        | 'DUPLICATE_LABEL'
+        | 'WORKER_STATE_CHANGED'
+        | 'INTERNAL';
+      message: string;
+    };
+
+export type WorkerQueuedMessageFailureCode =
+  | 'UNSUPPORTED_CAPABILITY'
+  | 'WORKER_NOT_FOUND'
+  | 'QUEUED_MESSAGE_NOT_FOUND'
+  | 'NOT_LEAD_MESSAGE'
+  | 'NOT_ORCA_MESSAGE'
+  | 'MESSAGE_CONSUMING'
+  | 'MESSAGE_HELD'
+  | 'QUEUE_HELD_BOUNDARY'
+  | 'QUEUE_HAS_HELD'
+  | 'QUEUE_CHANGED'
+  | 'INVALID_ARGS'
+  | 'INTERNAL';
+
+export interface WorkerQueuedMessageSnapshot {
+  queuedMessageId: string;
+  position: number;
+  source: 'lead' | 'worker' | 'user' | 'scheduler';
+  content: string;
+  consuming: boolean;
+  held: boolean;
+}
+
+export type WorkerQueuedMessageControlResult =
+  | { ok: true; workerId: string; queuedMessageId: string }
+  | { ok: false; errorCode: WorkerQueuedMessageFailureCode; message: string };
+
+type WorkerQueuedMessageFailure = { ok: false; errorCode: WorkerQueuedMessageFailureCode; message: string };
+
+export type SteerWorkerQueuedMessageResult =
+  | {
+      ok: true;
+      workerId: string | null;
+      queuedMessageId: string;
+      delivery: 'steered' | 'queued';
+      reason?: QueuedSteerFallbackReason;
+    }
+  | WorkerQueuedMessageFailure;
+
+export type MoveWorkerQueuedMessageResult =
+  | { ok: true; workerId: string | null; queuedMessageId: string; position: number }
+  | WorkerQueuedMessageFailure;
+
+export type HoldWorkerQueuedMessageResult =
+  | { ok: true; workerId: string | null; queuedMessageId: string }
+  | WorkerQueuedMessageFailure;
+
+export type ListWorkerQueuedMessagesResult =
+  | UnsupportedQueueSnapshot
+  | {
+      ok: true;
+      workerId: string | null;
+      workerSessionId: string;
+      status: OrcaWorkerStatus | 'lead';
+      isWorking: boolean;
+      willQueue: boolean;
+      queuePaused: boolean;
+      queueHeld: boolean;
+      messages: WorkerQueuedMessageSnapshot[];
+    }
+  | { ok: false; errorCode: 'WORKER_NOT_FOUND' | 'INTERNAL'; message: string };
+
+export type MergeWorkerQueuedMessagesResult =
+  | {
+      ok: true;
+      workerId: string;
+      queuedMessageId: string;
+      messages: WorkerQueuedMessageSnapshot[];
+    }
+  | {
+      ok: false;
+      errorCode: WorkerQueuedMessageFailureCode;
+      message: string;
+      messages?: WorkerQueuedMessageSnapshot[];
+    };
+
+export interface WorkerReportReceipt {
+  delivered: boolean;
+  queuedMessageId?: string;
+}
+
+export type WorkerReportWithdrawalStanding = 'covered' | 'last' | 'other-assignment' | 'untracked';
+
+export interface WorkerTerminalTurnParams {
+  sessionId: string;
+  status: 'done' | 'error';
+  finalText: string;
+  diagnostic?: string;
+  capture?: WorkerTerminalTurnCapture;
+  sourceMessageClientId?: string;
+  remoteReport?: RemoteWorkerReportContext;
+}
+
+export interface OrcaManualInterruptSnapshot {
+  markedAt: number;
+  reason: string;
+}
+
+export interface WorkerTerminalTurnCapture {
+  sessionId: string;
+  manualInterrupt: OrcaManualInterruptSnapshot | null;
+  autoBridgeIdentity: object | null;
+  runtime?: { getTurnGeneration?(): number } | null;
+  turnGeneration?: number;
+  sourceMessageClientId?: string;
+}
+
+export function rebaseRestoredWorkerTerminal(
+  capture: WorkerTerminalTurnCapture | undefined,
+  runtime: WorkerTerminalTurnCapture['runtime'],
+): WorkerTerminalTurnCapture | undefined {
+  return capture ? { ...capture, runtime: runtime ?? null, turnGeneration: runtime?.getTurnGeneration?.() } : undefined;
+}
+
+export interface OrcaDeliveryPermissionBaseline {
+  mode: string;
+  planEnabled: boolean;
+}
+
+export interface OrcaDeliverySessionRowSnapshot {
+  status: string;
+  sideChatClosePending?: boolean;
+  clearedAt: number | null;
+  permissionMode: string;
+  planModeEnabled: boolean;
+}
+
+export interface OrcaDeliveryLiveSnapshot {
+  stablePermissionModeState: { mode: string | null } | null;
+  stablePlanModeState: { enabled: boolean } | null;
+}
+
+export type OrcaDeliveryVerdict = 'ok' | 'task-gone' | 'permissions-changing' | 'permissions-changed';
+
+export function captureOrcaDeliveryBaselines(input: {
+  row: OrcaDeliverySessionRowSnapshot | null;
+  live: OrcaDeliveryLiveSnapshot | null;
+}): {
+  clearedAtAtCapture: number | null;
+  persistedAtCapture: OrcaDeliveryPermissionBaseline | null;
+  liveAtCapture: OrcaDeliveryPermissionBaseline | null;
+} {
+  const livePermission = input.live?.stablePermissionModeState;
+  const livePlan = input.live?.stablePlanModeState;
+  return {
+    clearedAtAtCapture: input.row?.clearedAt ?? null,
+    persistedAtCapture: input.row
+      ? { mode: input.row.permissionMode, planEnabled: input.row.planModeEnabled }
+      : null,
+    liveAtCapture: livePermission?.mode && livePlan
+      ? { mode: livePermission.mode, planEnabled: livePlan.enabled }
+      : null,
+  };
+}
+
+export function evaluateOrcaDeliveryScope(input: {
+  clearedAtAtCapture: number | null;
+  persistedAtCapture: OrcaDeliveryPermissionBaseline | null;
+  liveAtCapture: OrcaDeliveryPermissionBaseline | null;
+  row: OrcaDeliverySessionRowSnapshot | null;
+  live: OrcaDeliveryLiveSnapshot | null;
+}): OrcaDeliveryVerdict {
+  const { row, live } = input;
+  if (!row || row.status === 'deleted' || row.sideChatClosePending
+    || row.clearedAt !== input.clearedAtAtCapture) return 'task-gone';
+  if (live) {
+    const permission = live.stablePermissionModeState;
+    const plan = live.stablePlanModeState;
+    if (!permission?.mode || !plan) return 'permissions-changing';
+    if (!input.liveAtCapture
+      || permission.mode !== input.liveAtCapture.mode
+      || plan.enabled !== input.liveAtCapture.planEnabled) return 'permissions-changed';
+    return 'ok';
+  }
+  if (!input.persistedAtCapture
+    || row.permissionMode !== input.persistedAtCapture.mode
+    || row.planModeEnabled !== input.persistedAtCapture.planEnabled) return 'permissions-changed';
+  return 'ok';
+}
+
+export interface OrcaTeamServiceDeps {
+  captureControlAuthority?(leadSessionId: string): Promise<() => Promise<void>>;
+  captureDeliveryAuthority?(leadSessionId: string): Promise<() => Promise<void>>;
+  getWorkerLinkBySessionId(workerSessionId: string): Promise<OrcaWorkerLinkSnapshot | null>;
+  getWorkerLinkByWorkerId(workerId: string): Promise<OrcaWorkerLinkSnapshot | null>;
+  listWorkersByLead(leadSessionId: string): Promise<OrcaWorkerRecordSnapshot[]>;
+  getLiveSession(sessionId: string): {
+    isTurnRunning(): boolean;
+    getTurnGeneration?(): number;
+    hasLiveBackgroundWork?(): Promise<boolean>;
+  } | null;
+  resumeWorkerSession(
+    worker: OrcaWorkerRecordSnapshot,
+    link: OrcaWorkerLinkSnapshot,
+  ): Promise<void>;
+  hasPendingAgentSwitch?(sessionId: string): boolean;
+  updateWorkerIdentity: (input: {
+    leadSessionId?: string;
+    workerId: string;
+    role: string;
+    label: string | null;
+    previousRole: string;
+    previousLabel: string | null;
+  }, assertCurrent?: () => void) => Promise<{ ok: true } | { ok: false; errorCode: 'NOT_FOUND' | 'DUPLICATE_LABEL' }>;
+  cancelWorkerResume?(sessionId: string): void;
+  updateWorkerStatus(workerId: string, status: OrcaWorkerStatus): Promise<void>;
+  markWorkerIdle(workerId: string): Promise<void>;
+  markWorkerIdleIfStatus(workerId: string, expectedStatus: 'done'): Promise<boolean>;
+  restoreWorkerDoneIfIdle(workerId: string): Promise<boolean>;
+  closeWorkerSession(sessionId: string, beforeClose?: () => Promise<void>, intent?: 'archive'): Promise<void>;
+  closeWorkerSessionIfIdle(sessionId: string, sendLockHeld?: boolean, options?: { intent: 'explicit-release' }): Promise<boolean>;
+  hasPendingWorkerInput(sessionId: string): Promise<boolean>;
+  hasSendToSessionLock(sessionId: string): boolean;
+  withSessionSendLock<T>(sessionId: string, operation: () => Promise<T>): Promise<T>;
+  isRemoteWorkerSession?(sessionId: string): Promise<boolean>;
+  archiveWorkerSession(sessionId: string, beforeMutation?: () => Promise<void>): Promise<void>;
+  getManualInterrupt(sessionId: string): OrcaManualInterruptSnapshot | null;
+  clearManualInterrupt(sessionId: string): void;
+  restoreManualInterrupt(sessionId: string, snapshot: OrcaManualInterruptSnapshot): void;
+  forgetWorkerSession?(sessionId: string): void;
+  broadcastOrcaWorkerChanged(leadSessionId: string, scope?: DataOwnerBroadcastScope): void;
+  onLeadWorkerReportsSettled?(leadSessionId: string): void;
+  dispatchWorkerMessage(params: {
+    targetSessionId: string;
+    message: string;
+    workerId: string;
+    delivery?: 'queue' | 'steer';
+    initialTask?: boolean;
+    initialTaskClientId?: string;
+    imagePaths?: string[];
+    hostContinuation?: DispatchWorkerTaskParams['hostContinuation'];
+    dispatchMeta: {
+      source: string;
+      context: string;
+    };
+    onAccepted?: () => void | Promise<void>;
+    onAcceptedRollback?: () => void | Promise<void>;
+    onAcceptedCommit?: () => void | Promise<void>;
+  }): Promise<DispatchWorkerMessageResult>;
+  reserveWorkerMessage(params: {
+    targetSessionId: string;
+    message: string;
+    workerId: string;
+    dispatchMeta: { source: string; context: string };
+    beforeReserve?: () => Promise<void>;
+    onReserved?: () => void | Promise<void>;
+    onAccepted?: () => void | Promise<void>;
+    onAcceptedRollback?: () => void | Promise<void>;
+    onAcceptedCommit?: () => void | Promise<void>;
+  }): Promise<DispatchWorkerMessageResult>;
+  requestWorkerInterrupt(sessionId: string): Promise<{
+    stopOutcome: WorkerInterruptStopOutcome;
+    queuePaused: boolean;
+  }>;
+  getWorkerQueuePaused(sessionId: string): boolean;
+  getActiveInputClientId?(sessionId: string): string | null;
+  getWorkerQueueHeld(sessionId: string): boolean;
+  holdQueuedMessage(sessionId: string, clientId: string, gate?: SessionQueueHoldGate): void | Promise<void>;
+  releaseQueueHold(sessionId: string, gate?: SessionQueueHoldGate): void | Promise<void>;
+  sendAutoBridgeToLead(
+    leadSessionId: string,
+    message: string,
+    workerId: string,
+    report?: WorkerTerminalTurnParams['remoteReport'],
+    reportClientId?: string,
+    sourceMessageClientId?: string,
+  ): Promise<{ accepted: boolean; reportRejected?: true; deliveryUnknown?: true }>;
+  getSessionQueueSnapshot(sessionId: string): Promise<{
+    pendingQueue: AgentInputQueuedMessage[];
+    steeringClientIds: string[];
+    consumingClientIds: string[];
+    inspectionMessages?: WorkerQueuedMessageSnapshot[];
+    isWorking: boolean;
+    willQueue: boolean;
+    queuePaused: boolean;
+    queueHeld?: boolean;
+  } | UnsupportedQueueSnapshot>;
+  ensureWorkerQueueRestored(sessionId: string): Promise<boolean | UnsupportedQueueSnapshot>;
+  removeQueuedMessage(sessionId: string, clientId: string, expected?: AgentInputQueuedMessage): boolean;
+  replaceQueuedMessage(sessionId: string, clientId: string, next: AgentInputQueuedMessage, expected?: AgentInputQueuedMessage): boolean;
+  steerStoredQueuedMessage(sessionId: string, clientId: string): Promise<QueuedSteerOutcome>;
+  moveQueuedMessage(sessionId: string, clientId: string, position: number): number | null | 'locked';
+  mergeQueuedMessages(
+    sessionId: string,
+    clientIds: readonly string[],
+    buildReplacement: (
+      targets: readonly AgentInputQueuedMessage[],
+    ) => AgentInputQueuedMessage | null,
+  ): boolean;
+  log: {
+    info(message: string, fields?: Record<string, unknown>): void;
+    warn(message: string, fields?: Record<string, unknown>): void;
+  };
+}
+
+type IdleWorkerOptions = { deferredRetry?: boolean; assertCurrent?: () => Promise<void>; assertDeliveryCurrent?: () => Promise<void>; writer?: WorkerLifecycleWriter };
+
+export interface OrcaTeamService {
+  dispatchWorkerTask(params: DispatchWorkerTaskParams, assertCurrent?: () => Promise<void>): Promise<DispatchWorkerTaskResult>;
+  sendToWorker(params: {
+    callerLeadSessionId: string;
+    targetSessionId: string;
+    message: string;
+    delivery?: 'queue' | 'steer';
+    imagePaths?: string[];
+  }, assertCurrent?: () => Promise<void>): Promise<SendToWorkerResult>;
+  interruptWorker(params: {
+    callerLeadSessionId: string;
+    targetSessionId: string;
+    message: string;
+  }): Promise<InterruptWorkerResult>;
+  idleWorker(params: {
+    callerLeadSessionId: string;
+    workerId: string;
+    expectedStatus?: 'done';
+  }, opts?: IdleWorkerOptions): Promise<OrcaOkResult>;
+  archiveWorker(params: { callerLeadSessionId: string; workerId: string; onlyIfIdle?: boolean; beforeArchive?: () => Promise<void>; writer?: WorkerLifecycleWriter; preserveErrorStatus?: boolean }): Promise<OrcaOkResult>;
+  updateWorker(params: {
+    callerLeadSessionId: string;
+    workerId: string;
+    role?: string;
+    label?: string;
+  }, assertCurrent?: () => void): Promise<UpdateWorkerResult>;
+  resolveWorkerSession(params: { callerLeadSessionId: string; workerId: string }): Promise<
+    | { ok: true; workerId: string; sessionId: string }
+    | { ok: false; errorCode: 'WORKER_NOT_FOUND' | 'INTERNAL'; message: string }
+  >;
+  listWorkerQueuedMessages(params: {
+    callerLeadSessionId: string;
+    workerRef?: string;
+  }): Promise<ListWorkerQueuedMessagesResult>;
+  updateWorkerQueuedMessage(params: {
+    callerLeadSessionId: string;
+    workerRef: string;
+    queuedMessageId: string;
+    message: string;
+  }): Promise<WorkerQueuedMessageControlResult>;
+  cancelWorkerQueuedMessage(params: {
+    callerLeadSessionId: string;
+    workerRef: string;
+    queuedMessageId: string;
+  }): Promise<WorkerQueuedMessageControlResult>;
+  mergeWorkerQueuedMessages(params: {
+    callerLeadSessionId: string;
+    workerRef: string;
+    queuedMessageIds: string[];
+    message: string;
+  }): Promise<MergeWorkerQueuedMessagesResult>;
+  steerWorkerQueuedMessage(params: {
+    callerLeadSessionId: string;
+    workerRef?: string;
+    queuedMessageId: string;
+  }): Promise<SteerWorkerQueuedMessageResult>;
+  moveWorkerQueuedMessage(params: {
+    callerLeadSessionId: string;
+    workerRef?: string;
+    queuedMessageId: string;
+    position: number;
+  }): Promise<MoveWorkerQueuedMessageResult>;
+  holdWorkerQueuedMessage(params: {
+    callerLeadSessionId: string;
+    workerRef?: string;
+    queuedMessageId: string;
+  }): Promise<HoldWorkerQueuedMessageResult>;
+  releaseOwnQueueHold(params: {
+    callerLeadSessionId: string;
+  }): Promise<{ ok: true; released: true } | WorkerQueuedMessageFailure>;
+  captureWorkerText(sessionId: string, text: string, opts?: { isFinal?: boolean }): void;
+  clearAutoBridgeState(sessionId: string): void;
+  forgetSessionMemoryState(sessionId: string): void;
+  captureLocalWorkerReport(
+    sessionId: string,
+  ): (accepted: boolean, receipt?: WorkerReportReceipt) => Promise<void>;
+  workerReportWithdrawalStanding(
+    sessionId: string,
+    queuedMessageId: string,
+  ): WorkerReportWithdrawalStanding;
+  forgetWorkerQueuedReports(sessionId: string, queuedMessageIds: readonly string[]): void;
+  adoptWorkerQueuedReport(sessionId: string, queuedMessageId: string): void;
+  settleReportedWorker(
+    capture: WorkerTerminalTurnCapture,
+    commit?: (markWorkerDone: boolean) => Promise<boolean>,
+  ): Promise<void>;
+  hasPendingWorkerReports(leadSessionId: string): boolean;
+  hasPendingWorkerReport(workerSessionId: string): boolean;
+  restoreWorkerPendingReport(sessionId: string, input: { workerId: string; leadSessionId: string }): void;
+  handleWorkerTurnStarted(sessionId: string): Promise<void>;
+  handleWorkerRejectedInput(params: {
+    sessionId: string;
+    clientId: string;
+    error: string | null;
+    location?: 'queue-head' | 'active-turn';
+  }): Promise<void>;
+  captureWorkerTerminalTurn(sessionId: string): WorkerTerminalTurnCapture;
+  noteWorkerProductTerminal(capture: WorkerTerminalTurnCapture | undefined): void;
+  handleWorkerTerminalTurn(params: WorkerTerminalTurnParams): Promise<void>;
+}
+
+interface AutoBridgeState {
+  pending: boolean;
+  deliveredReports: number;
+  queuedReportIds: Set<string>;
+  reportsInFlight: Set<Promise<void>>;
+  terminalObserved: boolean;
+  productTerminal?: Pick<WorkerTerminalTurnCapture, 'runtime' | 'turnGeneration'>;
+  ready: boolean;
+  inFlight: boolean;
+  workerId: string;
+  leadSessionId: string;
+  capturedText: string;
+  retryAfterRejectedDelivery: boolean;
+  deferred?: {
+    status: 'done' | 'error';
+    finalText: string;
+    diagnostic?: string;
+    sourceMessageClientId?: string;
+    remoteReport?: WorkerTerminalTurnParams['remoteReport'];
+  };
+}
+
+const MAX_CAPTURED_TEXT = 8192;
+
+export function findFocusTargetWorker<
+  T extends { id: string; sessionId: string; label: string | null },
+>(workers: readonly T[], ref: string): T | null {
+  const canonicalLabel = ref.toLowerCase();
+  return (
+    workers.find((w) => w.id === ref || w.sessionId === ref) ??
+    workers.find((w) => w.label?.toLowerCase() === canonicalLabel) ??
+    null
+  );
+}
+
+export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamService {
+  const autoBridge = new Map<string, AutoBridgeState>();
+  const queueControl = createSessionQueueControlService({
+    getSnapshot: deps.getSessionQueueSnapshot,
+    replaceQueuedMessage: deps.replaceQueuedMessage,
+    removeQueuedMessage: deps.removeQueuedMessage,
+    steerQueuedMessage: deps.steerStoredQueuedMessage,
+    moveQueuedMessage: deps.moveQueuedMessage,
+    holdQueuedMessage: deps.holdQueuedMessage,
+    releaseQueueHold: deps.releaseQueueHold,
+  });
+  const workerTransitionTails = new Map<string, Promise<void>>();
+  const workerIdentityTails = new Map<string, Promise<void>>();
+  const activeWorkerDispatches = new Map<string, number>();
+  type ProvisionalDispatchSettlement =
+    | { outcome: 'committed' }
+    | {
+        outcome: 'rolled-back';
+        manualInterrupt: OrcaManualInterruptSnapshot | null;
+      };
+  interface ProvisionalDispatchState {
+    currentPending: AutoBridgeState;
+    previousPendingIdentity: AutoBridgeState | null;
+    previousProvisional?: ProvisionalDispatchState;
+    previousManualInterrupt: OrcaManualInterruptSnapshot | null;
+    settlement: Promise<ProvisionalDispatchSettlement>;
+    resolveSettlement: (settlement: ProvisionalDispatchSettlement) => void;
+  }
+  const provisionalDispatches = new Map<string, ProvisionalDispatchState>();
+  function findProvisionalPrevious(sessionId: string, identity: object | null): ProvisionalDispatchState | undefined {
+    for (let provisional = provisionalDispatches.get(sessionId); provisional; provisional = provisional.previousProvisional) {
+      if (provisional.previousPendingIdentity === identity) return provisional;
+    }
+    return undefined;
+  }
+  const deferredDoneAcknowledgements = new Map<string, { assertDeliveryCurrent?: () => Promise<void>; writer?: WorkerLifecycleWriter }>();
+  const deferDoneAcknowledgement = (workerId: string, assertDeliveryCurrent?: () => Promise<void>, writer?: WorkerLifecycleWriter) => {
+    if (!deferredDoneAcknowledgements.has(workerId) || deferredDoneAcknowledgements.get(workerId)?.assertDeliveryCurrent) {
+      deferredDoneAcknowledgements.set(workerId, { assertDeliveryCurrent, writer });
+    }
+  };
+
+  const captureDeferredAuthority = async (
+    leadSessionId: string,
+    opts?: IdleWorkerOptions,
+  ): Promise<(() => Promise<void>) | undefined> => {
+    if (!opts?.assertCurrent && !opts?.assertDeliveryCurrent) return undefined;
+    const delivery = opts.assertDeliveryCurrent
+      ?? await deps.captureDeliveryAuthority?.(leadSessionId).catch(() => undefined)
+      ?? opts.assertCurrent;
+    if (!opts.writer) return delivery;
+    const writer = opts.writer;
+    return async () => { writer.write(); await delivery?.(); writer.write(); };
+  };
+
+  async function withWorkerTransition<T>(
+    workerId: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const previous = workerTransitionTails.get(workerId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    workerTransitionTails.set(workerId, current);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (workerTransitionTails.get(workerId) === current) {
+        workerTransitionTails.delete(workerId);
+      }
+    }
+  }
+
+  async function reserveWorkerDispatch(workerId: string): Promise<void> {
+    await withWorkerTransition(workerId, async () => {
+      activeWorkerDispatches.set(workerId, (activeWorkerDispatches.get(workerId) ?? 0) + 1);
+    });
+  }
+
+  async function releaseWorkerDispatch(workerId: string): Promise<void> {
+    await withWorkerTransition(workerId, async () => {
+      const remaining = (activeWorkerDispatches.get(workerId) ?? 1) - 1;
+      if (remaining > 0) activeWorkerDispatches.set(workerId, remaining);
+      else activeWorkerDispatches.delete(workerId);
+    });
+  }
+
+  function setPending(
+    sessionId: string,
+    input: { workerId: string; leadSessionId: string },
+  ): AutoBridgeState {
+    const state: AutoBridgeState = {
+      pending: true,
+      deliveredReports: 0,
+      queuedReportIds: new Set(),
+      reportsInFlight: new Set(),
+      terminalObserved: false,
+      ready: false,
+      inFlight: false,
+      workerId: input.workerId,
+      leadSessionId: input.leadSessionId,
+      capturedText: '',
+      retryAfterRejectedDelivery: false,
+    };
+    autoBridge.set(sessionId, state);
+    return state;
+  }
+
+  function hasPendingWorkerReports(leadSessionId: string): boolean {
+    for (const state of autoBridge.values()) {
+      if (state.pending && state.leadSessionId === leadSessionId) return true;
+    }
+    return false;
+  }
+
+  function settlePendingReport(state: AutoBridgeState): void {
+    if (!state.pending) return;
+    state.pending = false;
+    state.deferred = undefined;
+    state.retryAfterRejectedDelivery = false;
+    if (hasPendingWorkerReports(state.leadSessionId)) return;
+    try {
+      deps.onLeadWorkerReportsSettled?.(state.leadSessionId);
+    } catch (err) {
+      deps.log.warn('orca lead report settle listener failed', {
+        leadSessionId: state.leadSessionId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  function deletePendingReport(sessionId: string): void {
+    const removed = autoBridge.get(sessionId);
+    if (!removed) return;
+    autoBridge.delete(sessionId);
+    settlePendingReport(removed);
+  }
+
+  function clearRuntimeState(sessionId: string): void {
+    deletePendingReport(sessionId);
+    deps.clearManualInterrupt(sessionId);
+    const provisional = provisionalDispatches.get(sessionId);
+    if (provisional) {
+      provisionalDispatches.delete(sessionId);
+      for (let entry: ProvisionalDispatchState | undefined = provisional; entry; entry = entry.previousProvisional) {
+        entry.resolveSettlement({ outcome: 'committed' });
+      }
+    }
+  }
+
+  function rollbackPending(
+    sessionId: string,
+    current: AutoBridgeState,
+    previous: AutoBridgeState | undefined,
+  ): boolean {
+    if (autoBridge.get(sessionId) !== current) return false;
+    if (previous) {
+      autoBridge.set(sessionId, previous);
+      settlePendingReport(current);
+    } else {
+      deletePendingReport(sessionId);
+    }
+    return true;
+  }
+
+  async function markPendingReady(sessionId: string, current: AutoBridgeState): Promise<void> {
+    if (autoBridge.get(sessionId) !== current) return;
+    current.ready = true;
+    const deferred = current.deferred;
+    current.deferred = undefined;
+    if (deferred) await bridgeWorkerCompletion(sessionId, deferred, current);
+  }
+
+  async function bridgeWorkerCompletion(
+    sessionId: string,
+    turn: {
+      status: 'done' | 'error';
+      finalText: string;
+      diagnostic?: string;
+      sourceMessageClientId?: string;
+      remoteReport?: WorkerTerminalTurnParams['remoteReport'];
+    },
+    state: AutoBridgeState | undefined,
+  ): Promise<'accepted' | 'deferred' | 'rejected' | 'skipped'> {
+    if (!state) return 'skipped';
+    for (;;) {
+      while (state.reportsInFlight.size) await Promise.all([...state.reportsInFlight]);
+      const decision = await withWorkerTransition(state.workerId, async () => {
+        if (autoBridge.get(sessionId) !== state || !state.pending) return 'skipped' as const;
+        if (state.reportsInFlight.size) return 'wait' as const;
+        if (!state.ready) {
+          state.deferred = turn;
+          return 'deferred' as const;
+        }
+        if (state.inFlight) return 'skipped' as const;
+        state.inFlight = true;
+        state.retryAfterRejectedDelivery = false;
+        return 'send' as const;
+      });
+      if (decision === 'wait') continue;
+      if (decision !== 'send') return decision;
+      break;
+    }
+    const finalText = turn.finalText.trim() || state.capturedText.trim()
+      || turn.diagnostic?.trim() || '(no output captured)';
+    const report = turn.status === 'error'
+      ? `${ORCA_AUTO_BRIDGE_FAILURE_HEADER}\n\n${finalText}\n\n${buildWorkerFailureRecoveryNote(sessionId)}`
+      : `[Auto-bridged: worker 已完成，系统自动回传结果]\n\n${finalText}`;
+    let accepted = false;
+    let deliveryUnknown = false;
+    try {
+      const delivery = turn.sourceMessageClientId
+        ? await deps.sendAutoBridgeToLead(
+            state.leadSessionId,
+            report,
+            state.workerId,
+            turn.remoteReport,
+            undefined,
+            turn.sourceMessageClientId,
+          )
+        : turn.remoteReport
+          ? await deps.sendAutoBridgeToLead(state.leadSessionId, report, state.workerId, turn.remoteReport)
+          : await deps.sendAutoBridgeToLead(state.leadSessionId, report, state.workerId);
+      accepted = delivery.accepted;
+      deliveryUnknown = delivery.deliveryUnknown === true;
+    } catch (err) {
+      deps.log.warn('orca auto-bridge failed', {
+        sessionId, err: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return withWorkerTransition(state.workerId, async () => {
+      if (autoBridge.get(sessionId) !== state) return 'skipped';
+      state.inFlight = false;
+      if (accepted || deliveryUnknown || !state.pending) {
+        deletePendingReport(sessionId);
+        return accepted ? 'accepted' : 'skipped';
+      }
+      state.retryAfterRejectedDelivery = true;
+      return 'rejected';
+    });
+  }
+
+  async function listQueuedFailureNotices(
+    leadSessionId: string,
+    workerSessionId: string,
+  ): Promise<AgentInputQueuedMessage[]> {
+    const snapshot = await deps.getSessionQueueSnapshot(leadSessionId);
+    if ('errorCode' in snapshot) throw new Error(snapshot.message);
+    const busy = new Set([...snapshot.consumingClientIds, ...snapshot.steeringClientIds]);
+    return snapshot.pendingQueue.filter((item) =>
+      !busy.has(item.clientId)
+      && isOrcaCollaborationMessage(item)
+      && item.origin.senderSessionId === workerSessionId
+      && (item.origin.displayText ?? '').startsWith(ORCA_AUTO_BRIDGE_FAILURE_HEADER));
+  }
+
+  async function withdrawQueuedFailureNotices(
+    leadSessionId: string,
+    workerSessionId: string,
+    only?: readonly AgentInputQueuedMessage[],
+    assertWriter?: () => void,
+  ): Promise<WithdrawnFailureNotice[]> {
+    try {
+      const candidates = only ?? await listQueuedFailureNotices(leadSessionId, workerSessionId);
+      const withdrawn: WithdrawnFailureNotice[] = [];
+      for (const item of candidates) {
+        assertWriter?.();
+        if (!deps.removeQueuedMessage(leadSessionId, item.clientId, item)) continue;
+        withdrawn.push({
+          queuedMessageId: item.clientId,
+          text: ((item.origin?.kind === 'orca' ? item.origin.displayText : undefined) ?? item.text)
+            .slice(0, MAX_WITHDRAWN_FAILURE_NOTICE_TEXT),
+        });
+      }
+      if (withdrawn.length > 0) {
+        deps.log.info('orca withdrew superseded worker failure notices', {
+          leadSessionId, workerSessionId, count: withdrawn.length,
+        });
+      }
+      return withdrawn;
+    } catch (err) {
+      deps.log.warn('orca failed to withdraw superseded worker failure notices', {
+        leadSessionId, workerSessionId, err: err instanceof Error ? err.message : String(err),
+      });
+      return [];
+    }
+  }
+
+  function captureWorkerTerminalTurn(sessionId: string): WorkerTerminalTurnCapture {
+    const runtime = deps.getLiveSession(sessionId);
+    const activeClientId = deps.getActiveInputClientId?.(sessionId)?.trim() || undefined;
+    return {
+      sessionId,
+      manualInterrupt: deps.getManualInterrupt(sessionId),
+      autoBridgeIdentity: autoBridge.get(sessionId) ?? null,
+      ...(runtime?.getTurnGeneration ? { runtime, turnGeneration: runtime.getTurnGeneration() } : {}),
+      ...(activeClientId ? { sourceMessageClientId: activeClientId } : {}),
+    };
+  }
+
+  function noteWorkerProductTerminal(capture: WorkerTerminalTurnCapture | undefined): void {
+    if (!capture?.runtime) return;
+    const current = autoBridge.get(capture.sessionId);
+    const previous = findProvisionalPrevious(capture.sessionId, capture.autoBridgeIdentity)?.previousPendingIdentity;
+    const state = current === capture.autoBridgeIdentity ? current
+      : previous === capture.autoBridgeIdentity ? previous : undefined;
+    if (!state) return;
+    state.productTerminal ??= { runtime: capture.runtime, turnGeneration: capture.turnGeneration };
+  }
+
+  function uniqueWorkers(workers: OrcaWorkerRecordSnapshot[]): OrcaWorkerRecordSnapshot[] {
+    const byId = new Map<string, OrcaWorkerRecordSnapshot>();
+    for (const worker of workers) {
+      byId.set(worker.id, worker);
+    }
+    return [...byId.values()];
+  }
+
+  async function resolveWorkerRef(
+    callerLeadSessionId: string,
+    ref: string,
+  ): Promise<
+    | {
+        ok: true;
+        link: OrcaWorkerLinkSnapshot;
+        worker: OrcaWorkerRecordSnapshot;
+      }
+    | {
+        ok: false;
+        errorCode: 'NOT_FOUND' | 'INTERNAL';
+        message: string;
+      }
+  > {
+    const workers = await deps.listWorkersByLead(callerLeadSessionId);
+    const matches = uniqueWorkers([
+      ...workers.filter((worker) => worker.id === ref),
+      ...workers.filter((worker) => worker.sessionId === ref),
+    ]);
+    if (matches.length === 0) {
+      return { ok: false, errorCode: 'NOT_FOUND', message: `worker ${ref} not found` };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        errorCode: 'INTERNAL',
+        message: `worker reference ${ref} matched multiple workers`,
+      };
+    }
+    const worker = matches[0]!;
+    return {
+      ok: true,
+      worker,
+      link: {
+        workerId: worker.id,
+        teamId: worker.teamId,
+        workerSessionId: worker.sessionId,
+        leadSessionId: worker.leadSessionId,
+      },
+    };
+  }
+
+  function workerRefFailureForControl(
+    ref: string,
+    found: Extract<Awaited<ReturnType<typeof resolveWorkerRef>>, { ok: false }>,
+  ): Extract<OrcaOkResult, { ok: false }> {
+    if (found.errorCode === 'NOT_FOUND') {
+      return { ok: false, errorCode: 'WORKER_NOT_FOUND', message: `worker ${ref} not found` };
+    }
+    return { ok: false, errorCode: found.errorCode, message: found.message };
+  }
+
+  async function rollbackAcceptedDispatchState(params: {
+    sessionId: string;
+    worker: OrcaWorkerRecordSnapshot;
+    previousStatus: OrcaWorkerStatus;
+    currentPending: AutoBridgeState | undefined;
+    previousPending: AutoBridgeState | undefined;
+    previousManualInterrupt: OrcaManualInterruptSnapshot | null;
+  }): Promise<boolean> {
+    if (!params.currentPending) return false;
+    const didRollbackPending = rollbackPending(
+      params.sessionId,
+      params.currentPending,
+      params.previousPending,
+    );
+    if (!didRollbackPending) return false;
+
+    if (deps.getManualInterrupt(params.sessionId) === null && params.previousManualInterrupt) {
+      deps.restoreManualInterrupt(params.sessionId, params.previousManualInterrupt);
+    }
+
+    const workers = await deps.listWorkersByLead(params.worker.leadSessionId);
+    const currentWorker = workers.find((worker) => worker.id === params.worker.id);
+    if (currentWorker?.status !== 'running') return true;
+
+    await deps.updateWorkerStatus(params.worker.id, params.previousStatus);
+    deps.broadcastOrcaWorkerChanged(params.worker.leadSessionId);
+    return true;
+  }
+
+  function dispatchFailureFromThrown(
+    err: unknown,
+    meta: DispatchWorkerTaskParams['dispatchMeta'],
+  ): CollabDispatchFailureOutcome {
+    return {
+      ...createHostSendFailure('SEND_FAILED', err instanceof Error ? err.message : String(err)),
+      source: meta.source,
+      context: meta.context,
+    };
+  }
+
+  function sendToWorkerFailureFromDispatchOutcome(
+    outcome: CollabDispatchFailureOutcome,
+  ): Extract<SendToWorkerResult, { ok: false }> {
+    if (outcome.kind === 'host-send') {
+      const errorCode: SendToWorkerFailureCode = (() => {
+        switch (outcome.code) {
+          case 'DELIVERY_UNKNOWN':
+            return 'DELIVERY_UNKNOWN';
+          case 'SESSION_NOT_FOUND':
+            return 'NOT_FOUND';
+          case 'SESSION_RUNNING':
+          case 'CREDENTIAL_SWITCH_BUSY':
+            return 'BUSY';
+          case 'WORKDIR_MISSING':
+          case 'LAZY_CREATE_FAILED':
+          case 'REHYDRATE_FAILED':
+          case 'HOST_NOT_READY':
+          case 'SEND_FAILED':
+          case 'PLUGIN_TURN_SKIPPED':
+          case 'PLUGIN_TURN_BLOCKED':
+            return 'AGENT_NOT_READY';
+        }
+      })();
+      const hint = errorCode === 'AGENT_NOT_READY' ? workerRouteFailureHint(outcome.message) : null;
+      return {
+        ok: false,
+        errorCode,
+        message: hint ? `${hint}\n${outcome.message}` : outcome.message,
+      };
+    }
+    return {
+      ok: false,
+      errorCode: 'INTERNAL',
+      message: outcome.message,
+    };
+  }
+
+  async function dispatchWorkerTask(
+    params: DispatchWorkerTaskParams,
+    assertCurrent?: () => Promise<void>,
+  ): Promise<DispatchWorkerTaskResult> {
+    const link = await deps.getWorkerLinkBySessionId(params.targetSessionId);
+    if (!link) {
+      return {
+        dispatched: false,
+        dispatchOutcome: {
+          ...createHostSendFailure(
+            'SESSION_NOT_FOUND',
+            `worker session ${params.targetSessionId} not found in orca_workers`,
+          ),
+          source: params.dispatchMeta.source,
+          context: params.dispatchMeta.context,
+        },
+      };
+    }
+
+    const workers = await deps.listWorkersByLead(link.leadSessionId);
+    const target = workers.find((worker) => worker.sessionId === params.targetSessionId);
+    if (!target) {
+      return {
+        dispatched: false,
+        dispatchOutcome: {
+          ...createHostSendFailure(
+            'SESSION_NOT_FOUND',
+            `worker session ${params.targetSessionId} not found`,
+          ),
+          source: params.dispatchMeta.source,
+          context: params.dispatchMeta.context,
+        },
+      };
+    }
+
+    const execution = await dispatchResolvedWorker({
+      resolved: { worker: target, link },
+      message: params.message,
+      mode: 'normal',
+      ...(params.initialTaskClientId ? { initialTaskClientId: params.initialTaskClientId } : {}),
+      ...(params.imagePaths ? { imagePaths: params.imagePaths } : {}),
+      ...(params.hostContinuation ? { hostContinuation: params.hostContinuation } : {}),
+      dispatchMeta: params.dispatchMeta,
+      assertCurrent,
+      initialTask: true,
+      assertDeliveryCurrent: await deps.captureDeliveryAuthority?.(link.leadSessionId),
+    });
+    return mapNormalDispatchResult(target, execution);
+  }
+
+  type ResolvedWorker = Pick<
+    Extract<Awaited<ReturnType<typeof resolveWorkerRef>>, { ok: true }>,
+    'worker' | 'link'
+  >;
+
+  interface ResolvedWorkerDispatchExecution {
+    result: DispatchWorkerMessageResult;
+    wasLiveBeforeDispatch: boolean;
+    stopResult?: {
+      stopOutcome: WorkerInterruptStopOutcome;
+      queuePaused: boolean;
+    };
+  }
+
+  function mapNormalDispatchResult(
+    target: OrcaWorkerRecordSnapshot,
+    execution: ResolvedWorkerDispatchExecution,
+  ): DispatchWorkerTaskResult {
+    const { result } = execution;
+    if (!result.ok) {
+      return { dispatched: false, dispatchOutcome: result.dispatchOutcome };
+    }
+    if (result.mode === 'queued') {
+      return {
+        dispatched: false,
+        queued: true,
+        dispatchOutcome: result.dispatchOutcome as CollabDispatchQueuedOutcome,
+        agentKind: target.session.agentKind,
+        wakeKind: 'queued',
+        targetTitle: result.targetTitle ?? target.session.title,
+        targetLastUserSendAt: result.targetLastUserSendAt,
+        queuedMessageId: result.clientId,
+        ...(result.steerFallbackReason ? { steerFallbackReason: result.steerFallbackReason } : {}),
+        ...(deps.getWorkerQueueHeld(target.sessionId) ? { queueHeld: true } : {}),
+      };
+    }
+    return {
+      dispatched: true,
+      dispatchOutcome: result.dispatchOutcome as CollabDispatchSuccessOutcome,
+      agentKind: result.agentKind ?? target.session.agentKind,
+      wakeKind:
+        result.mode === 'steered'
+          ? 'steered'
+          : execution.wasLiveBeforeDispatch ? 'already-active' : 'resumed',
+      targetTitle: result.targetTitle ?? target.session.title,
+      targetLastUserSendAt: result.targetLastUserSendAt,
+    };
+  }
+
+  async function dispatchResolvedWorker(params: {
+    resolved: ResolvedWorker;
+    message: string;
+    mode: 'normal' | 'interrupt';
+    initialTask?: boolean;
+    initialTaskClientId?: string;
+    delivery?: 'queue' | 'steer';
+    imagePaths?: string[];
+    hostContinuation?: DispatchWorkerTaskParams['hostContinuation'];
+    dispatchMeta: DispatchWorkerTaskParams['dispatchMeta'];
+    assertCurrent?: () => Promise<void>;
+    assertDeliveryCurrent?: () => Promise<void>;
+  }): Promise<ResolvedWorkerDispatchExecution> {
+    const { worker: target, link } = params.resolved;
+    await reserveWorkerDispatch(target.id);
+    try {
+      let acceptedSnapshot:
+        | {
+            previousStatus: OrcaWorkerStatus;
+            previousPending: AutoBridgeState | undefined;
+            previousManualInterrupt: OrcaManualInterruptSnapshot | null;
+          }
+        | undefined;
+      let currentPending: AutoBridgeState | undefined;
+      let currentProvisional: ProvisionalDispatchState | undefined;
+      let stopPromise: ReturnType<OrcaTeamServiceDeps['requestWorkerInterrupt']> | undefined;
+      const rollbackAccepted = async (): Promise<void> => {
+        if (!acceptedSnapshot) return;
+        const snapshot = acceptedSnapshot;
+        let settled: ProvisionalDispatchState | undefined;
+        let settlement: ProvisionalDispatchSettlement = { outcome: 'committed' };
+        try {
+          await withWorkerTransition(target.id, async () => {
+            const ownsRollback =
+              currentPending !== undefined &&
+              autoBridge.get(target.sessionId) === currentPending;
+            try {
+              await rollbackAcceptedDispatchState({
+                sessionId: target.sessionId,
+                worker: target,
+                previousStatus: snapshot.previousStatus,
+                currentPending,
+                previousPending: snapshot.previousPending,
+                previousManualInterrupt: snapshot.previousManualInterrupt,
+              });
+            } finally {
+              if (
+                currentProvisional &&
+                provisionalDispatches.get(target.sessionId) === currentProvisional
+              ) {
+                if (currentProvisional.previousProvisional && ownsRollback) {
+                  provisionalDispatches.set(target.sessionId, currentProvisional.previousProvisional);
+                } else {
+                  provisionalDispatches.delete(target.sessionId);
+                }
+                settled = currentProvisional;
+                settlement = ownsRollback
+                  ? {
+                      outcome: 'rolled-back',
+                      manualInterrupt: deps.getManualInterrupt(target.sessionId),
+                    }
+                  : { outcome: 'committed' };
+              }
+            }
+          });
+        } finally {
+          (settled ?? currentProvisional)?.resolveSettlement(settlement);
+          acceptedSnapshot = undefined;
+          currentProvisional = undefined;
+        }
+      };
+      const commitAccepted = async (): Promise<void> => {
+        let settled: ProvisionalDispatchState | undefined;
+        await withWorkerTransition(target.id, async () => {
+          if (
+            currentProvisional &&
+            provisionalDispatches.get(target.sessionId) === currentProvisional
+          ) {
+            provisionalDispatches.delete(target.sessionId);
+            settled = currentProvisional;
+          }
+        });
+        (settled ?? currentProvisional)?.resolveSettlement({ outcome: 'committed' });
+        acceptedSnapshot = undefined;
+        currentProvisional = undefined;
+      };
+      const onAccepted = async (): Promise<void> => {
+        const assertAcceptedCurrent = params.assertDeliveryCurrent ?? params.assertCurrent;
+        try {
+          await assertAcceptedCurrent?.();
+          await withWorkerTransition(target.id, async () => {
+            const currentWorkers = await deps.listWorkersByLead(link.leadSessionId);
+            const currentWorker = currentWorkers.find((worker) => worker.id === target.id);
+            if (!currentWorker) throw new Error('worker no longer belongs to an active team');
+            acceptedSnapshot = {
+              previousStatus: currentWorker.status,
+              previousPending: autoBridge.get(target.sessionId),
+              previousManualInterrupt: deps.getManualInterrupt(target.sessionId),
+            };
+            deps.clearManualInterrupt(target.sessionId);
+            currentPending = setPending(target.sessionId, {
+              workerId: target.id,
+              leadSessionId: link.leadSessionId,
+            });
+            let resolveSettlement!: (settlement: ProvisionalDispatchSettlement) => void;
+            const settlement = new Promise<ProvisionalDispatchSettlement>((resolve) => {
+              resolveSettlement = resolve;
+            });
+            currentProvisional = {
+              currentPending,
+              previousPendingIdentity: acceptedSnapshot.previousPending ?? null,
+              previousProvisional: provisionalDispatches.get(target.sessionId),
+              previousManualInterrupt: acceptedSnapshot.previousManualInterrupt,
+              settlement,
+              resolveSettlement,
+            };
+            provisionalDispatches.set(target.sessionId, currentProvisional);
+            await deps.updateWorkerStatus(target.id, 'running');
+            deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+          });
+          if (currentPending) await markPendingReady(target.sessionId, currentPending);
+          await assertAcceptedCurrent?.();
+        } catch (err) {
+          try {
+            await rollbackAccepted();
+          } catch (rollbackErr) {
+            deps.log.warn('orca accepted lifecycle rollback failed', {
+              workerId: target.id,
+              err: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
+            });
+          }
+          throw new AcceptedCallbackDispatchCancelled(
+            `Orca worker accepted lifecycle failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      };
+
+      const wasLiveBeforeDispatch = deps.getLiveSession(target.sessionId) !== null;
+      const leadRuntime = deps.getLiveSession(link.leadSessionId);
+      const dispatchTurnGeneration = leadRuntime?.getTurnGeneration?.() ?? 0;
+      let result: DispatchWorkerMessageResult;
+      try {
+        await params.assertCurrent?.();
+        if (params.mode === 'normal') {
+          if (!params.hostContinuation && !wasLiveBeforeDispatch && !deps.hasPendingAgentSwitch?.(target.sessionId)) {
+            await deps.resumeWorkerSession(target, link);
+          }
+          await params.assertCurrent?.();
+          result = await deps.dispatchWorkerMessage({
+            targetSessionId: target.sessionId,
+            message: params.message,
+            workerId: link.workerId,
+            ...(params.initialTaskClientId ? { initialTaskClientId: params.initialTaskClientId } : {}),
+            ...(params.initialTask ? { initialTask: true } : {}),
+            ...(params.delivery ? { delivery: params.delivery } : {}),
+            ...(params.imagePaths ? { imagePaths: params.imagePaths } : {}),
+            ...(params.hostContinuation ? { hostContinuation: params.hostContinuation } : {}),
+            dispatchMeta: params.dispatchMeta,
+            onAccepted,
+            onAcceptedRollback: rollbackAccepted,
+            onAcceptedCommit: commitAccepted,
+          });
+        } else {
+          result = await deps.reserveWorkerMessage({
+            targetSessionId: target.sessionId,
+            message: params.message,
+            workerId: target.id,
+            dispatchMeta: params.dispatchMeta,
+            beforeReserve: params.assertCurrent,
+            onReserved: () => {
+              try {
+                stopPromise = deps.requestWorkerInterrupt(target.sessionId);
+              } catch (err) {
+                stopPromise = Promise.reject(err);
+              }
+              return stopPromise.then(() => undefined, () => undefined);
+            },
+            onAccepted,
+            onAcceptedRollback: rollbackAccepted,
+            onAcceptedCommit: commitAccepted,
+          });
+        }
+      } catch (err) {
+        await rollbackAccepted();
+        return {
+          result: {
+            ok: false,
+            dispatchOutcome: dispatchFailureFromThrown(err, params.dispatchMeta),
+          },
+          wasLiveBeforeDispatch,
+        };
+      }
+
+      if (!result.ok) {
+        if (!(result.dispatchOutcome.kind === 'host-send' && result.dispatchOutcome.code === 'DELIVERY_UNKNOWN')) {
+          await rollbackAccepted();
+        }
+        return { result, wasLiveBeforeDispatch };
+      }
+      const workerLabel = target.label ?? target.role ?? target.id;
+      const delivery = result.mode === 'queued' ? 'queued' : 'direct';
+      noteLeadDispatchFact(link.leadSessionId, {
+        dispatchId: result.clientId,
+        turnGeneration: dispatchTurnGeneration,
+        workerId: target.id,
+        workerLabel,
+        delivery,
+        ...(delivery === 'queued' ? { queuedMessageId: result.clientId } : {}),
+        ...(leadRuntime ? { instanceToken: sessionInstanceToken(leadRuntime) } : {}),
+        at: Date.now(),
+      });
+      if (result.mode === 'dispatched') {
+        await commitAccepted();
+      }
+      if (params.mode === 'normal') return { result, wasLiveBeforeDispatch };
+
+      let stopResult: ResolvedWorkerDispatchExecution['stopResult'];
+      try {
+        stopResult = stopPromise
+          ? await stopPromise
+          : {
+              stopOutcome: 'unconfirmed',
+              queuePaused: deps.getWorkerQueuePaused(target.sessionId),
+            };
+      } catch (err) {
+        deps.log.warn('orca lead interrupt stop request could not be confirmed', {
+          workerId: target.id,
+          workerSessionId: target.sessionId,
+          err: err instanceof Error ? err.message : String(err),
+        });
+        stopResult = {
+          stopOutcome: 'unconfirmed',
+          queuePaused: deps.getWorkerQueuePaused(target.sessionId),
+        };
+      }
+      return { result, wasLiveBeforeDispatch, stopResult };
+    } finally {
+      await releaseWorkerDispatch(target.id);
+    }
+  }
+
+  async function sendToWorker(params: {
+    callerLeadSessionId: string;
+    targetSessionId: string;
+    message: string;
+    delivery?: 'queue' | 'steer';
+    imagePaths?: string[];
+  }, assertCurrent?: () => Promise<void>): Promise<SendToWorkerResult> {
+    return dispatchToWorker({ ...params, mode: 'normal' }, assertCurrent) as Promise<SendToWorkerResult>;
+  }
+
+  async function interruptWorker(params: {
+    callerLeadSessionId: string;
+    targetSessionId: string;
+    message: string;
+  }): Promise<InterruptWorkerResult> {
+    return dispatchToWorker({ ...params, mode: 'interrupt' }) as Promise<InterruptWorkerResult>;
+  }
+
+  async function dispatchToWorker(params: {
+    callerLeadSessionId: string;
+    targetSessionId: string;
+    message: string;
+    mode: 'normal' | 'interrupt';
+    delivery?: 'queue' | 'steer';
+    imagePaths?: string[];
+  }, captured?: () => Promise<void>): Promise<SendToWorkerResult | InterruptWorkerResult> {
+    if (params.mode === 'interrupt' && params.imagePaths?.length) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_ARGS',
+        message: 'image attachments are not supported for interrupt_worker',
+      };
+    }
+    const assertCurrent = captured ?? await deps.captureControlAuthority?.(params.callerLeadSessionId);
+    const assertDeliveryCurrent = await deps.captureDeliveryAuthority?.(params.callerLeadSessionId);
+    const resolved = await resolveWorkerRef(params.callerLeadSessionId, params.targetSessionId);
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        errorCode: resolved.errorCode,
+        message:
+          resolved.errorCode === 'NOT_FOUND'
+            ? `worker session ${params.targetSessionId} not found`
+            : resolved.message,
+      };
+    }
+    const workerIdentity = {
+      workerId: resolved.link.workerId,
+      workerSessionId: resolved.link.workerSessionId,
+      ...(resolved.worker.label ? { workerLabel: resolved.worker.label } : {}),
+      ...(resolved.worker.role ? { workerRole: resolved.worker.role } : {}),
+    };
+    const staleFailureNotices = resolved.worker.status === 'error'
+      ? await listQueuedFailureNotices(params.callerLeadSessionId, resolved.worker.sessionId).catch(() => [])
+      : [];
+    const supersededNotices = async (): Promise<{ supersededFailureNotices?: WithdrawnFailureNotice[] }> => {
+      if (staleFailureNotices.length === 0) return {};
+      const withdrawn = await withdrawQueuedFailureNotices(
+        params.callerLeadSessionId, resolved.worker.sessionId, staleFailureNotices,
+      );
+      return withdrawn.length > 0 ? { supersededFailureNotices: withdrawn } : {};
+    };
+    const execution = await dispatchResolvedWorker({
+      resolved,
+      message: params.message,
+      mode: params.mode,
+      ...(params.delivery ? { delivery: params.delivery } : {}),
+      ...(params.imagePaths ? { imagePaths: params.imagePaths } : {}),
+      assertCurrent,
+      assertDeliveryCurrent,
+      dispatchMeta: {
+        source: 'maker-ipc/collab',
+        context:
+          params.mode === 'normal'
+            ? `send_to_worker/${resolved.worker.sessionId}/dispatch-worker-message`
+            : `interrupt_worker/${resolved.worker.sessionId}/reserve-next-input`,
+      },
+    });
+    if (params.mode === 'interrupt') {
+      if (!execution.result.ok) {
+        return sendToWorkerFailureFromDispatchOutcome(execution.result.dispatchOutcome);
+      }
+      return {
+        ok: true,
+        ...workerIdentity,
+        agentKind: resolved.worker.session.agentKind,
+        queuedMessageId: execution.result.clientId,
+        stopOutcome: execution.stopResult?.stopOutcome ?? 'unconfirmed',
+        queuePaused:
+          execution.stopResult?.queuePaused ??
+          deps.getWorkerQueuePaused(resolved.worker.sessionId),
+        ...(await supersededNotices()),
+      };
+    }
+    const dispatchResult = mapNormalDispatchResult(resolved.worker, execution);
+    if (!dispatchResult.dispatched && dispatchResult.queued !== true) {
+      return sendToWorkerFailureFromDispatchOutcome(dispatchResult.dispatchOutcome);
+    }
+
+    return {
+      ok: true,
+      ...workerIdentity,
+      agentKind: dispatchResult.agentKind,
+      wakeKind: dispatchResult.wakeKind,
+      targetTitle: dispatchResult.targetTitle,
+      targetLastUserSendAt: dispatchResult.targetLastUserSendAt,
+      ...(dispatchResult.queued === true
+        ? {
+            queuedMessageId: dispatchResult.queuedMessageId,
+            ...(dispatchResult.steerFallbackReason
+              ? { steerFallbackReason: dispatchResult.steerFallbackReason }
+              : {}),
+            ...(dispatchResult.queueHeld ? { queueHeld: true } : {}),
+          }
+        : {}),
+      ...(await supersededNotices()),
+    };
+  }
+
+  async function idleWorker(
+    params: { callerLeadSessionId: string; workerId: string; expectedStatus?: 'done' },
+    opts?: IdleWorkerOptions,
+  ): Promise<OrcaOkResult> {
+    const found = await resolveWorkerRef(params.callerLeadSessionId, params.workerId);
+    if (!found.ok) return workerRefFailureForControl(params.workerId, found);
+
+    const performIdle = async (
+      current: Extract<Awaited<ReturnType<typeof resolveWorkerRef>>, { ok: true }>,
+    ): Promise<OrcaOkResult> => {
+      const { link, worker } = current;
+      await opts?.assertCurrent?.();
+      if (params.expectedStatus && worker.status !== params.expectedStatus) {
+        return {
+          ok: false,
+          errorCode: 'WORKER_STATE_CHANGED',
+          message: `worker ${params.workerId} is ${worker.status}, expected ${params.expectedStatus}`,
+        };
+      }
+      if (worker.status === 'idle') {
+        return {
+          ok: false,
+          errorCode: 'ALREADY_IDLE',
+          message: `worker ${params.workerId} is already idle`,
+        };
+      }
+      if (params.expectedStatus && deps.getLiveSession(worker.sessionId)?.isTurnRunning()) {
+        if (params.expectedStatus === 'done' && !opts?.deferredRetry) {
+          deferDoneAcknowledgement(worker.id, await captureDeferredAuthority(params.callerLeadSessionId, opts), opts?.writer);
+        }
+        return {
+          ok: false,
+          errorCode: 'WORKER_STATE_CHANGED',
+          message: `worker ${params.workerId} has an active turn`,
+        };
+      }
+      if (params.expectedStatus && deps.hasSendToSessionLock(worker.sessionId)) {
+        if (params.expectedStatus === 'done' && !opts?.deferredRetry) {
+          deferDoneAcknowledgement(worker.id, await captureDeferredAuthority(params.callerLeadSessionId, opts), opts?.writer);
+        }
+        return {
+          ok: false,
+          errorCode: 'WORKER_STATE_CHANGED',
+          message: `worker ${params.workerId} has a send in progress`,
+        };
+      }
+      if (params.expectedStatus && (await deps.hasPendingWorkerInput(worker.sessionId))) {
+        return {
+          ok: false,
+          errorCode: 'WORKER_STATE_CHANGED',
+          message: `worker ${params.workerId} has queued input`,
+        };
+      }
+
+      await opts?.assertCurrent?.();
+      const didIdle = params.expectedStatus
+        ? (opts?.writer ? opts.writer.acknowledge(worker) : await deps.markWorkerIdleIfStatus(worker.id, params.expectedStatus))
+        : (await deps.markWorkerIdle(worker.id), true);
+      if (!didIdle) {
+        return {
+          ok: false,
+          errorCode: 'WORKER_STATE_CHANGED',
+          message: `worker ${params.workerId} is no longer ${params.expectedStatus}`,
+        };
+      }
+      const rollbackDoneAcknowledgement = async (): Promise<void> => {
+        if (opts?.writer) {
+          if (!opts.writer.restore(worker)) return;
+          opts.writer.write();
+        } else await deps.restoreWorkerDoneIfIdle(worker.id);
+        deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+      };
+      const assertAfterIdle = async () => {
+        try { await opts?.assertCurrent?.(); }
+        catch (err) {
+          if (params.expectedStatus && !opts?.writer) await rollbackDoneAcknowledgement();
+          throw err;
+        }
+      };
+      if (params.expectedStatus && (await deps.hasPendingWorkerInput(worker.sessionId))) {
+        await rollbackDoneAcknowledgement();
+        return {
+          ok: false,
+          errorCode: 'WORKER_STATE_CHANGED',
+          message: `worker ${params.workerId} has queued input`,
+        };
+      }
+      if (params.expectedStatus) {
+        await assertAfterIdle();
+        const didClose = await closeWorkerSessionIfIdleBestEffort(worker.sessionId, 'idleWorker', false, assertAfterIdle);
+        if (!didClose) {
+          await assertAfterIdle();
+          await rollbackDoneAcknowledgement();
+          if (params.expectedStatus === 'done' && !opts?.deferredRetry) {
+            await opts?.assertCurrent?.();
+            const authority = await captureDeferredAuthority(params.callerLeadSessionId, opts);
+            await opts?.assertCurrent?.();
+            deferDoneAcknowledgement(worker.id, authority, opts?.writer);
+          }
+          return {
+            ok: false,
+            errorCode: 'WORKER_STATE_CHANGED',
+            message: `worker ${params.workerId} has an active turn`,
+          };
+        }
+      }
+      opts?.writer?.write();
+      deps.cancelWorkerResume?.(worker.sessionId);
+      await assertAfterIdle();
+      opts?.writer?.write();
+      clearRuntimeState(worker.sessionId);
+      const remoteRuntimeRetained = !params.expectedStatus && await deps.isRemoteWorkerSession?.(worker.sessionId) === true;
+      if (!params.expectedStatus) {
+        await closeWorkerSessionBestEffort(worker.sessionId, 'idleWorker', opts?.assertCurrent);
+      }
+      deferredDoneAcknowledgements.delete(worker.id);
+      deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+      return { ok: true, workerId: worker.id, ...(remoteRuntimeRetained ? { remoteRuntimeRetained: true as const } : {}) };
+    };
+
+    if (!params.expectedStatus) return performIdle(found);
+
+    return withWorkerTransition(found.worker.id, async () => {
+      if ((activeWorkerDispatches.get(found.worker.id) ?? 0) > 0) {
+        return {
+          ok: false,
+          errorCode: 'WORKER_STATE_CHANGED',
+          message: `worker ${params.workerId} has a dispatch in progress`,
+        };
+      }
+      const current = await resolveWorkerRef(params.callerLeadSessionId, params.workerId);
+      if (!current.ok) return workerRefFailureForControl(params.workerId, current);
+      return performIdle(current);
+    });
+  }
+
+  async function archiveWorker(params: {
+    callerLeadSessionId: string;
+    workerId: string;
+    onlyIfIdle?: boolean;
+    beforeArchive?: () => Promise<void>;
+    writer?: WorkerLifecycleWriter;
+    preserveErrorStatus?: boolean;
+  }): Promise<OrcaOkResult> {
+    const perform = async (): Promise<OrcaOkResult> => {
+    const found = await resolveWorkerRef(params.callerLeadSessionId, params.workerId);
+    if (!found.ok) return workerRefFailureForControl(params.workerId, found);
+    const { link, worker } = found;
+
+    const archive = async (): Promise<OrcaOkResult> => {
+    await params.beforeArchive?.();
+    if (params.onlyIfIdle) {
+      if ((activeWorkerDispatches.get(worker.id) ?? 0)>0 || await deps.hasPendingWorkerInput(worker.sessionId) || !await closeWorkerSessionIfIdleBestEffort(worker.sessionId,'releaseWorker',true,params.beforeArchive,{ intent: 'explicit-release' })) return {ok:false,errorCode:'WORKER_STATE_CHANGED',message:'Worker has active or queued input'};
+      if (await deps.hasPendingWorkerInput(worker.sessionId)) return {ok:false,errorCode:'WORKER_STATE_CHANGED',message:'Worker has queued input'};
+    }
+    const clearArchiveState = () => {
+      clearRuntimeState(worker.sessionId);
+      deps.forgetWorkerSession?.(worker.sessionId);
+      deferredDoneAcknowledgements.delete(worker.id);
+      deps.cancelWorkerResume?.(worker.sessionId);
+    };
+    const remote = await deps.isRemoteWorkerSession?.(worker.sessionId);
+    await params.beforeArchive?.();
+    if (!remote) {
+      clearArchiveState();
+      await params.beforeArchive?.();
+      await closeWorkerSessionBestEffort(worker.sessionId, 'archiveWorker', params.beforeArchive);
+      await params.beforeArchive?.();
+    }
+    try {
+      const archiveSession = () => deps.archiveWorkerSession(worker.sessionId, params.beforeArchive);
+      if (params.writer) await params.writer.archive(worker, archiveSession);
+      else await archiveSession();
+    } catch (error) {
+      const failure = /^\[(UNSUPPORTED_CAPABILITY|WORKER_STATE_CHANGED)\] (.+)$/s.exec(error instanceof Error ? error.message : '');
+      if (failure) return { ok: false, errorCode: failure[1], message: failure[2] };
+      throw error;
+    }
+    await params.beforeArchive?.();
+    params.writer?.write();
+    if (remote) clearArchiveState();
+    if (!params.writer && !(params.preserveErrorStatus && worker.status === 'error')) {
+      await deps.updateWorkerStatus(worker.id, 'done');
+    }
+    deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+    const withdrawn = await withdrawQueuedFailureNotices(link.leadSessionId, worker.sessionId, undefined, params.writer?.write);
+    return {
+      ok: true,
+      workerId: worker.id,
+      ...(withdrawn.length > 0 ? { withdrawnFailureNotices: withdrawn.length } : {}),
+    };
+    };
+    if (params.onlyIfIdle && deps.hasSendToSessionLock(worker.sessionId)) return {ok:false,errorCode:'WORKER_STATE_CHANGED',message:'Worker has a send in progress'};
+    return params.onlyIfIdle ? deps.withSessionSendLock(worker.sessionId, archive) : archive();
+    };
+    return params.onlyIfIdle ? withWorkerTransition(params.workerId,perform) : perform();
+  }
+
+  async function resolveWorkerSession(params: { callerLeadSessionId: string; workerId: string }) {
+    const found = await resolveWorkerRef(params.callerLeadSessionId, params.workerId);
+    if (found.ok) return { ok: true as const, workerId: found.worker.id, sessionId: found.worker.sessionId };
+    return found.errorCode === 'NOT_FOUND'
+      ? { ok: false as const, errorCode: 'WORKER_NOT_FOUND' as const, message: `worker ${params.workerId} not found` }
+      : { ok: false as const, errorCode: 'INTERNAL' as const, message: found.message };
+  }
+
+  async function updateWorker(params: {
+    callerLeadSessionId: string;
+    workerId: string;
+    role?: string;
+    label?: string;
+  }, assertCurrent?: () => void): Promise<UpdateWorkerResult> {
+    assertCurrent?.();
+    const initial = await resolveWorkerRef(params.callerLeadSessionId, params.workerId);
+    if (!initial.ok) {
+      if (initial.errorCode === 'NOT_FOUND') {
+        return { ok: false, errorCode: 'WORKER_NOT_FOUND', message: `worker ${params.workerId} not found` };
+      }
+      return { ok: false, errorCode: 'INTERNAL', message: initial.message };
+    }
+    return withWorkerIdentityUpdate(initial.worker.id, async () => {
+      const found = await resolveWorkerRef(params.callerLeadSessionId, params.workerId);
+      if (!found.ok) {
+        if (found.errorCode === 'NOT_FOUND') {
+          return { ok: false as const, errorCode: 'WORKER_NOT_FOUND' as const, message: `worker ${params.workerId} not found` };
+        }
+        return { ok: false as const, errorCode: 'INTERNAL' as const, message: found.message };
+      }
+      const { link, worker } = found;
+      if (params.role === undefined && params.label === undefined) {
+        return { ok: false as const, errorCode: 'INVALID_PARAMS' as const, message: 'role or label required' };
+      }
+
+      let role = worker.role;
+      if (params.role !== undefined) {
+        const normalized = normalizeOrcaWorkerRole(params.role);
+        if (!normalized.ok) return { ok: false as const, errorCode: 'INVALID_PARAMS' as const, message: normalized.message };
+        role = normalized.value;
+      }
+      let label = worker.label;
+      if (params.label !== undefined) {
+        const normalized = normalizeOrcaWorkerLabel(params.label);
+        if (!normalized.ok) return { ok: false as const, errorCode: 'INVALID_PARAMS' as const, message: normalized.message };
+        label = normalized.value;
+      }
+
+      assertCurrent?.();
+      if (role === worker.role && label === worker.label) {
+        return { ok: true as const, workerId: worker.id, role, label };
+      }
+
+      const updated = await deps.updateWorkerIdentity({
+        leadSessionId: params.callerLeadSessionId,
+        workerId: worker.id,
+        role,
+        label,
+        previousRole: worker.role,
+        previousLabel: worker.label,
+      }, assertCurrent);
+      if (!updated.ok) {
+        if (updated.errorCode === 'DUPLICATE_LABEL') {
+          return {
+            ok: false as const,
+            errorCode: 'DUPLICATE_LABEL' as const,
+            message: `label "${label}" already used in this team`,
+          };
+        }
+        return { ok: false as const, errorCode: 'WORKER_NOT_FOUND' as const, message: `worker ${params.workerId} not found` };
+      }
+      publishMemberChange(deps.broadcastOrcaWorkerChanged, link.leadSessionId);
+      return { ok: true as const, workerId: worker.id, role, label };
+    });
+  }
+
+  async function withWorkerIdentityUpdate<T>(
+    workerId: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const previous = workerIdentityTails.get(workerId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    workerIdentityTails.set(workerId, current);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (workerIdentityTails.get(workerId) === current) {
+        workerIdentityTails.delete(workerId);
+      }
+    }
+  }
+
+  function queuedMessageSource(
+    item: AgentInputQueuedMessage,
+  ): WorkerQueuedMessageSnapshot['source'] {
+    if (item.origin?.kind === 'orca') return 'lead';
+    if (item.origin?.kind === 'scheduler') return 'scheduler';
+    return 'user';
+  }
+
+  async function resolveQueueTarget(
+    callerLeadSessionId: string,
+    workerRef: string | undefined,
+  ): Promise<
+    | { ok: true; sessionId: string; worker: OrcaWorkerRecordSnapshot | null }
+    | { ok: false; errorCode: 'WORKER_NOT_FOUND' | 'INTERNAL'; message: string }
+  > {
+    if (workerRef === undefined) return { ok: true, sessionId: callerLeadSessionId, worker: null };
+    const found = await resolveWorkerRef(callerLeadSessionId, workerRef);
+    if (found.ok) return { ok: true, sessionId: found.worker.sessionId, worker: found.worker };
+    return found.errorCode === 'NOT_FOUND'
+      ? { ok: false, errorCode: 'WORKER_NOT_FOUND', message: `worker ${workerRef} not found` }
+      : { ok: false, errorCode: 'INTERNAL', message: found.message };
+  }
+
+  function authorizeOrcaQueueItem(
+    entry: AgentInputQueuedMessage,
+    queuedMessageId: string,
+    ownQueue: boolean,
+  ): { ok: true } | { ok: false; message: string } {
+    if (entry.origin?.kind === 'orca') return { ok: true };
+    return {
+      ok: false,
+      message: ownQueue
+        ? `queued message ${queuedMessageId} is not a collaboration message; user/scheduler queued messages cannot be changed`
+        : `queued message ${queuedMessageId} was not sent by the lead; user/scheduler queued messages cannot be modified`,
+    };
+  }
+
+  async function listWorkerQueuedMessages(params: {
+    callerLeadSessionId: string;
+    workerRef?: string;
+  }): Promise<ListWorkerQueuedMessagesResult> {
+    const target = await resolveQueueTarget(params.callerLeadSessionId, params.workerRef);
+    if (!target.ok) return target;
+    const snapshot = await deps.getSessionQueueSnapshot(target.sessionId);
+    if ('errorCode' in snapshot) return snapshot;
+    const messages = (
+      snapshot.inspectionMessages ??
+      snapshot.pendingQueue.map((item, index): WorkerQueuedMessageSnapshot => {
+        const source = queuedMessageSource(item);
+        const content =
+          item.origin?.kind === 'orca' ? (item.origin.displayText ?? item.text) : item.text;
+        return {
+          queuedMessageId: item.clientId,
+          position: index,
+          source,
+          content,
+          consuming: snapshot.consumingClientIds.includes(item.clientId),
+          held: item.held === true,
+        };
+      })
+    ).map((entry) =>
+      target.worker === null && entry.source === 'lead' ? { ...entry, source: 'worker' as const } : entry,
+    );
+    return {
+      ok: true,
+      workerId: target.worker?.id ?? null,
+      workerSessionId: target.sessionId,
+      status: target.worker?.status ?? 'lead',
+      isWorking: snapshot.isWorking,
+      willQueue: snapshot.willQueue,
+      queuePaused: snapshot.queuePaused,
+      queueHeld: snapshot.queueHeld ?? snapshot.pendingQueue.some((item) => item.held === true),
+      messages,
+    };
+  }
+
+  async function steerWorkerQueuedMessage(params: {
+    callerLeadSessionId: string;
+    workerRef?: string;
+    queuedMessageId: string;
+  }): Promise<SteerWorkerQueuedMessageResult> {
+    const assertCurrent = await deps.captureControlAuthority?.(params.callerLeadSessionId);
+    const target = await resolveQueueTarget(params.callerLeadSessionId, params.workerRef);
+    if (!target.ok) return target;
+    const ownQueue = target.worker === null;
+    const controlled = await queueControl.steer({
+      beforeMutation: assertCurrent,
+      sessionId: target.sessionId,
+      queuedMessageId: params.queuedMessageId,
+      authorize: (entry) => authorizeOrcaQueueItem(entry, params.queuedMessageId, ownQueue),
+    });
+    if (!controlled.ok) return mapWorkerQueueControlFailure(controlled, ownQueue);
+    deps.log.info('orca queued message steer requested', {
+      targetSessionId: target.sessionId,
+      ownQueue,
+      queuedMessageId: params.queuedMessageId,
+      delivery: controlled.delivery,
+    });
+    return {
+      ok: true,
+      workerId: target.worker?.id ?? null,
+      queuedMessageId: params.queuedMessageId,
+      delivery: controlled.delivery,
+      ...(controlled.delivery === 'queued' ? { reason: controlled.reason } : {}),
+    };
+  }
+
+  async function moveWorkerQueuedMessage(params: {
+    callerLeadSessionId: string;
+    workerRef?: string;
+    queuedMessageId: string;
+    position: number;
+  }): Promise<MoveWorkerQueuedMessageResult> {
+    const assertCurrent = await deps.captureControlAuthority?.(params.callerLeadSessionId);
+    const target = await resolveQueueTarget(params.callerLeadSessionId, params.workerRef);
+    if (!target.ok) return target;
+    const ownQueue = target.worker === null;
+    const controlled = await queueControl.move({
+      beforeMutation: assertCurrent,
+      sessionId: target.sessionId,
+      queuedMessageId: params.queuedMessageId,
+      position: params.position,
+      authorize: (entry) => authorizeOrcaQueueItem(entry, params.queuedMessageId, ownQueue),
+    });
+    if (!controlled.ok) return mapWorkerQueueControlFailure(controlled, ownQueue);
+    return {
+      ok: true,
+      workerId: target.worker?.id ?? null,
+      queuedMessageId: params.queuedMessageId,
+      position: controlled.position,
+    };
+  }
+
+  async function holdWorkerQueuedMessage(params: {
+    callerLeadSessionId: string;
+    workerRef?: string;
+    queuedMessageId: string;
+  }): Promise<HoldWorkerQueuedMessageResult> {
+    const assertCurrent = await deps.captureControlAuthority?.(params.callerLeadSessionId);
+    const target = await resolveQueueTarget(params.callerLeadSessionId, params.workerRef);
+    if (!target.ok) return target;
+    const ownQueue = target.worker === null;
+    const controlled = await queueControl.hold({
+      beforeMutation: assertCurrent,
+      sessionId: target.sessionId,
+      queuedMessageId: params.queuedMessageId,
+      authorize: (entry) => authorizeOrcaQueueItem(entry, params.queuedMessageId, ownQueue),
+    });
+    if (!controlled.ok) return mapWorkerQueueControlFailure(controlled, ownQueue);
+    deps.log.info('orca queue stop point set', {
+      targetSessionId: target.sessionId,
+      ownQueue,
+      queuedMessageId: params.queuedMessageId,
+    });
+    return {
+      ok: true,
+      workerId: target.worker?.id ?? null,
+      queuedMessageId: params.queuedMessageId,
+    };
+  }
+
+  async function releaseOwnQueueHold(params: {
+    callerLeadSessionId: string;
+  }): Promise<{ ok: true; released: true } | WorkerQueuedMessageFailure> {
+    const assertCurrent = await deps.captureControlAuthority?.(params.callerLeadSessionId);
+    const controlled = await queueControl.releaseHold({
+      beforeMutation: assertCurrent,
+      sessionId: params.callerLeadSessionId,
+    });
+    if (!controlled.ok) return mapWorkerQueueControlFailure(controlled, true);
+    return { ok: true, released: true };
+  }
+
+  async function updateWorkerQueuedMessage(params: {
+    callerLeadSessionId: string;
+    workerRef: string;
+    queuedMessageId: string;
+    message: string;
+  }): Promise<WorkerQueuedMessageControlResult> {
+    const assertCurrent = await deps.captureControlAuthority?.(params.callerLeadSessionId);
+    const found = await resolveWorkerRef(params.callerLeadSessionId, params.workerRef);
+    if (!found.ok) {
+      return found.errorCode === 'NOT_FOUND'
+        ? {
+            ok: false,
+            errorCode: 'WORKER_NOT_FOUND',
+            message: `worker ${params.workerRef} not found`,
+          }
+        : { ok: false, errorCode: 'INTERNAL', message: found.message };
+    }
+    const controlled = await queueControl.update({
+      beforeMutation: assertCurrent,
+      sessionId: found.worker.sessionId,
+      queuedMessageId: params.queuedMessageId,
+      message: params.message,
+      authorize: (entry) =>
+        entry.origin?.kind === 'orca'
+          ? { ok: true }
+          : {
+              ok: false,
+              message: `queued message ${params.queuedMessageId} was not sent by the lead; user/scheduler queued messages cannot be modified`,
+            },
+      rebuild: (entry, message) => rebuildQueuedOrcaLeadMessage(entry, message, found.worker.id),
+    });
+    if (!controlled.ok) return mapWorkerQueueControlFailure(controlled);
+    deps.log.info('orca lead updated queued worker message', {
+      workerId: found.worker.id,
+      workerSessionId: found.worker.sessionId,
+      queuedMessageId: params.queuedMessageId,
+    });
+    return { ok: true, workerId: found.worker.id, queuedMessageId: params.queuedMessageId };
+  }
+
+  async function cancelWorkerQueuedMessage(params: {
+    callerLeadSessionId: string;
+    workerRef: string;
+    queuedMessageId: string;
+  }): Promise<WorkerQueuedMessageControlResult> {
+    const assertCurrent = await deps.captureControlAuthority?.(params.callerLeadSessionId);
+    const found = await resolveWorkerRef(params.callerLeadSessionId, params.workerRef);
+    if (!found.ok) {
+      return found.errorCode === 'NOT_FOUND'
+        ? {
+            ok: false,
+            errorCode: 'WORKER_NOT_FOUND',
+            message: `worker ${params.workerRef} not found`,
+          }
+        : { ok: false, errorCode: 'INTERNAL', message: found.message };
+    }
+    const controlled = await queueControl.cancel({
+      beforeMutation: assertCurrent,
+      sessionId: found.worker.sessionId,
+      queuedMessageId: params.queuedMessageId,
+      authorize: (entry) =>
+        entry.origin?.kind === 'orca'
+          ? { ok: true }
+          : {
+              ok: false,
+              message: `queued message ${params.queuedMessageId} was not sent by the lead; user/scheduler queued messages cannot be modified`,
+            },
+    });
+    if (!controlled.ok) return mapWorkerQueueControlFailure(controlled);
+    dropLeadDispatchFact(params.callerLeadSessionId, params.queuedMessageId);
+    deps.log.info('orca lead cancelled queued worker message', {
+      workerId: found.worker.id,
+      workerSessionId: found.worker.sessionId,
+      queuedMessageId: params.queuedMessageId,
+    });
+    return { ok: true, workerId: found.worker.id, queuedMessageId: params.queuedMessageId };
+  }
+
+  async function mergeWorkerQueuedMessages(params: {
+    callerLeadSessionId: string;
+    workerRef: string;
+    queuedMessageIds: string[];
+    message: string;
+  }): Promise<MergeWorkerQueuedMessagesResult> {
+    const assertCurrent = await deps.captureControlAuthority?.(params.callerLeadSessionId);
+    const found = await resolveWorkerRef(params.callerLeadSessionId, params.workerRef);
+    if (!found.ok) {
+      return found.errorCode === 'NOT_FOUND'
+        ? {
+            ok: false,
+            errorCode: 'WORKER_NOT_FOUND',
+            message: `worker ${params.workerRef} not found`,
+          }
+        : { ok: false, errorCode: 'INTERNAL', message: found.message };
+    }
+    if (
+      params.queuedMessageIds.length < 2 ||
+      new Set(params.queuedMessageIds).size !== params.queuedMessageIds.length ||
+      params.message.trim().length === 0
+    ) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_ARGS',
+        message:
+          'queued_message_ids must contain at least two unique ids and message must not be empty',
+      };
+    }
+
+    const restored = await deps.ensureWorkerQueueRestored(found.worker.sessionId);
+    if (typeof restored !== 'boolean') return restored;
+    if (!restored) {
+      return {
+        ok: false,
+        errorCode: 'INTERNAL',
+        message: 'worker queue could not be restored; no messages were changed',
+      };
+    }
+    const beforeMerge = await deps.getSessionQueueSnapshot(found.worker.sessionId);
+    if ('errorCode' in beforeMerge) return beforeMerge;
+    if (
+      beforeMerge.pendingQueue.some(
+        (item) => item.held === true && params.queuedMessageIds.includes(item.clientId),
+      )
+    ) {
+      const current = await listWorkerQueuedMessages({
+        callerLeadSessionId: params.callerLeadSessionId,
+        workerRef: params.workerRef,
+      });
+      return {
+        ok: false,
+        errorCode: 'QUEUE_HAS_HELD',
+        message: 'one of the messages to merge is the queue stop point; resume it before merging',
+        messages: current.ok ? current.messages : [],
+      };
+    }
+    await assertCurrent?.();
+    const merged = deps.mergeQueuedMessages(
+      found.worker.sessionId,
+      params.queuedMessageIds,
+      (targets) => {
+        if (
+          targets.some((item) => item.origin?.kind !== 'orca' || item.origin.senderLabel !== 'Lead')
+        )
+          return null;
+        if (targets.some((item) => item.held === true)) return null;
+        const survivor = targets[0]!;
+        const mergedFiles = [
+          ...(survivor.files ?? []),
+          ...targets.slice(1).flatMap((item) => item.files ?? []),
+        ];
+        return rebuildQueuedOrcaLeadMessage(
+          mergedFiles.length > 0 ? { ...survivor, files: mergedFiles } : survivor,
+          params.message,
+          found.worker.id,
+        );
+      },
+    );
+    const latest = await listWorkerQueuedMessages({
+      callerLeadSessionId: params.callerLeadSessionId,
+      workerRef: params.workerRef,
+    });
+    const messages = latest.ok ? latest.messages : [];
+    if (!merged) {
+      return {
+        ok: false,
+        errorCode: 'QUEUE_CHANGED',
+        message:
+          'worker queue changed before the messages could be merged; inspect the latest queue and retry',
+        messages,
+      };
+    }
+    for (const id of params.queuedMessageIds.slice(1)) {
+      dropLeadDispatchFact(params.callerLeadSessionId, id);
+    }
+    deps.log.info('orca lead merged queued worker messages', {
+      workerId: found.worker.id,
+      workerSessionId: found.worker.sessionId,
+      survivorQueuedMessageId: params.queuedMessageIds[0],
+      mergedCount: params.queuedMessageIds.length,
+    });
+    return {
+      ok: true,
+      workerId: found.worker.id,
+      queuedMessageId: params.queuedMessageIds[0]!,
+      messages,
+    };
+  }
+
+  function mapWorkerQueueControlFailure(
+    failure: {
+      ok: false;
+      errorCode: string;
+      message: string;
+    },
+    ownQueue = false,
+  ): WorkerQueuedMessageFailure {
+    return {
+      ok: false,
+      errorCode:
+        failure.errorCode === 'NOT_AUTHORIZED'
+          ? ownQueue ? 'NOT_ORCA_MESSAGE' : 'NOT_LEAD_MESSAGE'
+          : (failure.errorCode as WorkerQueuedMessageFailureCode),
+      message: failure.message,
+    };
+  }
+
+  async function closeWorkerSessionBestEffort(sessionId: string, owner: string, assertCurrent?: () => Promise<void>): Promise<void> {
+    let authorityRejected = false;
+    const beforeClose = assertCurrent ? async () => {
+      try { await assertCurrent(); }
+      catch (err) { authorityRejected = true; throw err; }
+    } : undefined;
+    try {
+      if (owner === 'archiveWorker') await deps.closeWorkerSession(sessionId, beforeClose, 'archive');
+      else if (beforeClose) await deps.closeWorkerSession(sessionId, beforeClose);
+      else await deps.closeWorkerSession(sessionId);
+    } catch (err) {
+      if (authorityRejected) throw err;
+      deps.log.warn(`${owner}: close worker session failed`, {
+        sessionId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function closeWorkerSessionIfIdleBestEffort(
+    sessionId: string,
+    owner: string,
+    sendLockHeld = false,
+    beforeClose?: () => Promise<void>,
+    options?: { intent: 'explicit-release' },
+  ): Promise<boolean> {
+    let authorityRejected = false;
+    const assertCloseAuthority = async () => {
+      try { await beforeClose?.(); }
+      catch (err) { authorityRejected = true; throw err; }
+    };
+    try {
+      const runtime = deps.getLiveSession(sessionId);
+      const generation = runtime?.getTurnGeneration?.();
+      if (runtime?.hasLiveBackgroundWork) {
+        const busy = await runtime.hasLiveBackgroundWork();
+        const queued = !busy && await deps.hasPendingWorkerInput(sessionId);
+        await assertCloseAuthority();
+        if (busy || queued) return false;
+        if (deps.getLiveSession(sessionId) !== runtime
+          || runtime.getTurnGeneration?.() !== generation) return false;
+      }
+      const didClose = await (options
+        ? deps.closeWorkerSessionIfIdle(sessionId, sendLockHeld, options)
+        : sendLockHeld ? deps.closeWorkerSessionIfIdle(sessionId, true) : deps.closeWorkerSessionIfIdle(sessionId));
+      await assertCloseAuthority();
+      return didClose;
+    } catch (err) {
+      if (authorityRejected) throw err;
+      await assertCloseAuthority();
+      deps.log.warn(`${owner}: close idle worker session failed`, {
+        sessionId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  return {
+    dispatchWorkerTask,
+    sendToWorker,
+    interruptWorker,
+    idleWorker,
+    archiveWorker,
+    updateWorker,
+    resolveWorkerSession,
+    listWorkerQueuedMessages,
+    updateWorkerQueuedMessage,
+    cancelWorkerQueuedMessage,
+    mergeWorkerQueuedMessages,
+    steerWorkerQueuedMessage,
+    moveWorkerQueuedMessage,
+    holdWorkerQueuedMessage,
+    releaseOwnQueueHold,
+    captureWorkerText(sessionId, text, opts) {
+      const state = autoBridge.get(sessionId);
+      if (!state?.pending || text.length === 0) return;
+      state.capturedText =
+        opts?.isFinal === true
+          ? text.slice(-MAX_CAPTURED_TEXT)
+          : (state.capturedText + text).slice(-MAX_CAPTURED_TEXT);
+    },
+    clearAutoBridgeState(sessionId) {
+      clearRuntimeState(sessionId);
+    },
+    forgetSessionMemoryState(sessionId) {
+      forgetLeadDispatchLedger(sessionId);
+    },
+    captureLocalWorkerReport(sessionId) {
+      const state = autoBridge.get(sessionId);
+      if (!state) return async () => {};
+      const runtime = deps.getLiveSession(sessionId);
+      const generation = runtime?.getTurnGeneration?.();
+      if (state.productTerminal && (
+        state.productTerminal.runtime !== runtime
+        || state.productTerminal.turnGeneration !== generation
+      )) return async () => {};
+      let release!: () => void;
+      const settled = new Promise<void>(resolve => { release = resolve; });
+      state.reportsInFlight.add(settled);
+      let finished = false;
+      return async (accepted, receipt) => {
+        if (finished) return;
+        finished = true;
+        if (accepted && receipt?.delivered) state.deliveredReports += 1;
+        else if (accepted && receipt?.queuedMessageId) state.queuedReportIds.add(receipt.queuedMessageId);
+        try {
+          await withWorkerTransition(state.workerId, async () => {
+            if (accepted && (autoBridge.get(sessionId) === state
+              || findProvisionalPrevious(sessionId, state))) settlePendingReport(state);
+          });
+        } finally {
+          state.reportsInFlight.delete(settled);
+          release();
+        }
+      };
+    },
+    workerReportWithdrawalStanding(sessionId, queuedMessageId) {
+      const state = autoBridge.get(sessionId);
+      if (!state) return 'untracked';
+      const runtime = deps.getLiveSession(sessionId);
+      if (state.productTerminal && (
+        state.productTerminal.runtime !== runtime
+        || state.productTerminal.turnGeneration !== runtime?.getTurnGeneration?.()
+      )) return 'untracked';
+      if (!state.queuedReportIds.has(queuedMessageId)) return 'other-assignment';
+      return state.deliveredReports > 0 || state.queuedReportIds.size > 1 ? 'covered' : 'last';
+    },
+    forgetWorkerQueuedReports(sessionId, queuedMessageIds) {
+      const state = autoBridge.get(sessionId);
+      if (!state) return;
+      for (const id of queuedMessageIds) state.queuedReportIds.delete(id);
+    },
+    adoptWorkerQueuedReport(sessionId, queuedMessageId) {
+      autoBridge.get(sessionId)?.queuedReportIds.add(queuedMessageId);
+    },
+    async settleReportedWorker(capture, commit) {
+      const link = await deps.getWorkerLinkBySessionId(capture.sessionId);
+      if (!link) return;
+      await withWorkerTransition(link.workerId, async () => {
+        const ownsReport = !!capture.autoBridgeIdentity
+          && autoBridge.get(capture.sessionId) === capture.autoBridgeIdentity;
+        if (commit) {
+          if (!await commit(ownsReport) || !ownsReport) return;
+        } else {
+          if (!ownsReport) return;
+          await deps.updateWorkerStatus(link.workerId, 'done');
+        }
+        clearRuntimeState(capture.sessionId);
+        deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+      });
+    },
+    hasPendingWorkerReports,
+    hasPendingWorkerReport: (workerSessionId) => autoBridge.get(workerSessionId)?.pending === true,
+    restoreWorkerPendingReport(sessionId, input) {
+      if (autoBridge.has(sessionId)) return;
+      const state = setPending(sessionId, input);
+      state.ready = true;
+      state.retryAfterRejectedDelivery = true;
+    },
+    captureWorkerTerminalTurn,
+    noteWorkerProductTerminal,
+
+    async handleWorkerTurnStarted(sessionId) {
+      const link = await deps.getWorkerLinkBySessionId(sessionId);
+      if (!link) return;
+
+      await withWorkerTransition(link.workerId, async () => {
+        const workers = await deps.listWorkersByLead(link.leadSessionId);
+        const worker = workers.find((item) => item.id === link.workerId);
+        if (!worker || worker.status === 'running') return;
+
+        await deps.updateWorkerStatus(link.workerId, 'running');
+        deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+      });
+      deferredDoneAcknowledgements.delete(link.workerId);
+    },
+    async handleWorkerRejectedInput(params) {
+      const link = await deps.getWorkerLinkBySessionId(params.sessionId);
+      if (!link) return;
+      let shouldNotify = false;
+      await withWorkerTransition(link.workerId, async () => {
+        const workers = await deps.listWorkersByLead(link.leadSessionId);
+        const worker = workers.find((item) => item.id === link.workerId);
+        if (!worker || worker.status === 'running') return;
+        shouldNotify = true;
+        if (worker.status !== 'error') {
+          await deps.updateWorkerStatus(link.workerId, 'error');
+          deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+        }
+      });
+      if (!shouldNotify) return;
+      const errorText = params.error?.trim() || 'Worker queued input could not start.';
+      const hint = workerRouteFailureHint(errorText);
+      const detail = hint ? `${hint}\n\n${errorText}` : errorText;
+      const hostNote = params.location === 'active-turn'
+        ? `(Host note: message ${params.clientId} was saved in Worker ${params.sessionId}'s history, but startup failed before the turn could run. ` +
+          `Its status is now error. Fix or switch the Worker route (e.g. set_worker_runtime) and retry or continue via send_to_worker.)`
+        : `(Host note: queued message ${params.clientId} is still at the head of Worker ${params.sessionId}'s queue and was not delivered. ` +
+          `Its status is now error. Fix or switch the Worker route (e.g. set_worker_runtime) and retry or withdraw queued message ${params.clientId} before sending duplicate work.)`;
+      const report =
+        `${ORCA_AUTO_BRIDGE_FAILURE_HEADER}\n\n` +
+        `${detail}\n\n` +
+        hostNote;
+      try {
+        await deps.sendAutoBridgeToLead(
+          link.leadSessionId,
+          report,
+          link.workerId,
+          undefined,
+          `orca-blocked:${params.clientId}`,
+        );
+      } catch (err) {
+        deps.log.warn('orca blocked input notice to lead failed', {
+          sessionId: params.sessionId,
+          workerId: link.workerId,
+          clientId: params.clientId,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    async handleWorkerTerminalTurn(params) {
+      const capture =
+        params.capture?.sessionId === params.sessionId
+          ? params.capture
+          : captureWorkerTerminalTurn(params.sessionId);
+      noteWorkerProductTerminal(capture);
+      let manualInterruptOwnership = capture.manualInterrupt;
+      const autoBridgeAtEntry = capture.autoBridgeIdentity;
+      const ownsRuntime = () => {
+        if (capture.runtime === undefined) return true;
+        const live = deps.getLiveSession(params.sessionId);
+        if (capture.runtime === null) return !live;
+        if (live && live !== capture.runtime) return false;
+        return capture.runtime.getTurnGeneration?.() === capture.turnGeneration;
+      };
+      const link = await deps.getWorkerLinkBySessionId(params.sessionId);
+      if (!link) return;
+
+      let retryAcknowledgeDone = false;
+      let retryWriter: WorkerLifecycleWriter | undefined;
+      let retryAuthority: (() => Promise<void>) | undefined;
+      let manualInterruptSuppressed = false;
+      for (;;) {
+        const workers = await deps.listWorkersByLead(link.leadSessionId);
+        const worker = workers.find((item) => item.id === link.workerId);
+        let staleTerminal = false;
+        let completionState: AutoBridgeState | undefined;
+        let provisionalWait:
+          | {
+              settlement: Promise<ProvisionalDispatchSettlement>;
+              capturedIdentity: 'previous' | 'current';
+            }
+          | undefined;
+        await withWorkerTransition(link.workerId, async () => {
+          const currentAutoBridge = autoBridge.get(params.sessionId) ?? null;
+          const currentManualInterrupt = deps.getManualInterrupt(params.sessionId);
+          const previous = findProvisionalPrevious(params.sessionId, autoBridgeAtEntry);
+          if (previous && manualInterruptOwnership === previous.previousManualInterrupt) {
+            provisionalWait = { settlement: previous.settlement, capturedIdentity: 'previous' };
+            return;
+          }
+          const provisional = provisionalDispatches.get(params.sessionId);
+          if (provisional) {
+            if (
+              autoBridgeAtEntry === provisional.currentPending &&
+              manualInterruptOwnership === currentManualInterrupt
+            ) {
+              provisionalWait = {
+                settlement: provisional.settlement,
+                capturedIdentity: 'current',
+              };
+              return;
+            }
+          }
+
+          if (currentAutoBridge !== autoBridgeAtEntry) {
+            staleTerminal = true;
+            return;
+          }
+          if (!ownsRuntime()) {
+            const state = autoBridge.get(params.sessionId);
+            if (state?.pending && !manualInterruptOwnership) completionState = state;
+            else if (state) deletePendingReport(params.sessionId);
+            return;
+          }
+          if (currentManualInterrupt !== manualInterruptOwnership) {
+            staleTerminal = true;
+            return;
+          }
+          if (!worker) {
+            deferredDoneAcknowledgements.delete(link.workerId);
+            clearRuntimeState(params.sessionId);
+            return;
+          }
+
+          const state = autoBridge.get(params.sessionId);
+          if (worker.status === 'done' || worker.status === 'error' || worker.status === 'idle') {
+            if (state?.pending && (state.terminalObserved || state.retryAfterRejectedDelivery)) {
+              completionState = state;
+              return;
+            }
+            retryWriter = deferredDoneAcknowledgements.get(link.workerId)?.writer;
+            retryAuthority = deferredDoneAcknowledgements.get(link.workerId)?.assertDeliveryCurrent;
+            retryAcknowledgeDone =
+              worker.status === 'done' && deferredDoneAcknowledgements.delete(link.workerId);
+            clearRuntimeState(params.sessionId);
+            return;
+          }
+
+          if (manualInterruptOwnership) {
+            await deps.markWorkerIdle(link.workerId);
+            deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+            clearRuntimeState(params.sessionId);
+            manualInterruptSuppressed = true;
+            return;
+          }
+
+          await deps.updateWorkerStatus(link.workerId, params.status);
+          if (state) state.terminalObserved = true;
+          deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+          if (state && !state.pending) clearRuntimeState(params.sessionId);
+          else completionState = state;
+        });
+
+        if (provisionalWait) {
+          const settlement = await provisionalWait.settlement;
+          if (
+            provisionalWait.capturedIdentity === 'previous' &&
+            settlement.outcome === 'rolled-back'
+          ) {
+            manualInterruptOwnership = settlement.manualInterrupt;
+            continue;
+          }
+          if (
+            provisionalWait.capturedIdentity === 'current' &&
+            settlement.outcome === 'committed'
+          ) {
+            continue;
+          }
+          return;
+        }
+        if (staleTerminal) return;
+        if (completionState) {
+          const sourceMessageClientId = params.sourceMessageClientId ?? capture.sourceMessageClientId;
+          await bridgeWorkerCompletion(
+            params.sessionId,
+            sourceMessageClientId ? { ...params, sourceMessageClientId } : params,
+            completionState,
+          );
+          await withWorkerTransition(link.workerId, async () => {
+            if (completionState && autoBridge.get(params.sessionId) === completionState && !completionState.pending) {
+              if (ownsRuntime()) clearRuntimeState(params.sessionId);
+              else deletePendingReport(params.sessionId);
+            }
+          });
+        }
+        break;
+      }
+
+      if (manualInterruptSuppressed && manualInterruptOwnership) {
+        deps.log.info('worker manual interrupt: suppressed auto-bridge', {
+          workerId: link.workerId,
+          leadSessionId: link.leadSessionId,
+          sessionId: params.sessionId,
+          reason: manualInterruptOwnership.reason,
+          status: params.status,
+        });
+      }
+      if (!retryAcknowledgeDone) return;
+      const acknowledged = await idleWorker(
+        {
+          callerLeadSessionId: link.leadSessionId,
+          workerId: link.workerId,
+          expectedStatus: 'done',
+        },
+        { deferredRetry: true, assertCurrent: retryAuthority, writer: retryWriter },
+      ).catch((err): OrcaOkResult => ({ ok: false, errorCode: 'INTERNAL', message: err instanceof Error ? err.message : String(err) }));
+      if (!acknowledged.ok) {
+        deps.log.info('orca deferred done acknowledgement skipped', {
+          workerId: link.workerId,
+          leadSessionId: link.leadSessionId,
+          sessionId: params.sessionId,
+          errorCode: acknowledged.errorCode,
+          message: acknowledged.message,
+        });
+      }
+    },
+  };
+}

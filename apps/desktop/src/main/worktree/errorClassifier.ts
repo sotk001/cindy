@@ -1,0 +1,108 @@
+import path from 'node:path';
+import { MANAGED_WORKTREE_DIR_NAME } from '../../shared/managedWorktreePaths';
+import type { WorktreeError, WorktreeErrorKind } from './types';
+
+export interface ClassifyInput {
+  stderr?: string;
+  exitCode?: number | null;
+  cause?: unknown;
+}
+
+interface NodeErrno {
+  code?: string;
+  syscall?: string;
+  path?: string;
+  errno?: number;
+}
+
+function getErrno(cause: unknown): NodeErrno | null {
+  if (typeof cause !== 'object' || cause === null) return null;
+  const c = cause as NodeErrno;
+  if (typeof c.code !== 'string') return null;
+  return c;
+}
+
+function summarize(stderr: string, max = 200): string {
+  return stderr.trim().slice(0, max);
+}
+
+export function classifyError(input: ClassifyInput): WorktreeError {
+  const stderr = input.stderr ?? '';
+  const errno = getErrno(input.cause);
+
+  if (typeof errno?.path === 'string' && (
+    (errno.code === 'EEXIST' && errno.syscall === 'mkdir' && path.basename(errno.path) === MANAGED_WORKTREE_DIR_NAME)
+    || (errno.code === 'ENOTDIR' && errno.syscall === 'realpath' && path.basename(path.dirname(errno.path)) === MANAGED_WORKTREE_DIR_NAME)
+  )) {
+    return { kind: 'unknown', message: `项目中的 ${MANAGED_WORKTREE_DIR_NAME} 已被占用，无法创建工作树目录` };
+  }
+
+  if (errno?.code === 'ENOENT' && (errno.syscall === 'spawn git' || stderr === '')) {
+    return {
+      kind: 'git-not-installed',
+      message: '未检测到 git 命令',
+      hint: '请先安装 git(https://git-scm.com/downloads)后重试',
+    };
+  }
+
+  if (/not a git repository/i.test(stderr)) {
+    return {
+      kind: 'not-a-git-repo',
+      message: '当前目录不是 git 仓库',
+      hint: '请切换到 git 仓库根目录后重试',
+    };
+  }
+
+  if (/dubious ownership|safe\.directory/i.test(stderr)) {
+    return {
+      kind: 'dubious-ownership',
+      message: 'git 拒绝信任此目录',
+      hint: '已自动加入 safe.directory, 请重试; 若仍失败请检查目录所有者',
+    };
+  }
+
+  if (/git-crypt|encrypted/i.test(stderr) && /unable to|locked|cannot/i.test(stderr)) {
+    return {
+      kind: 'git-crypt-locked',
+      message: '文件被 git-crypt 加密, 当前 worktree 无法访问',
+      hint: '请先 git-crypt unlock 后重试',
+    };
+  }
+
+  if (/git-lfs|smudge error|lfs:/i.test(stderr)) {
+    return {
+      kind: 'lfs-error',
+      message: 'LFS 操作失败',
+      hint: '请检查 git-lfs 安装与认证(git lfs install / git lfs pull)',
+    };
+  }
+
+  if (
+    errno?.code === 'EACCES' ||
+    errno?.code === 'EPERM' ||
+    errno?.code === 'EBUSY' ||
+    /permission denied|operation not permitted|is being used by another process|access is denied/i.test(stderr)
+  ) {
+    return {
+      kind: 'permission-denied',
+      message: '文件或目录权限不足或被占用',
+      hint: '请关闭可能占用文件的程序(编辑器/终端/杀毒软件)后重试',
+    };
+  }
+
+  return {
+    kind: 'unknown',
+    message: '操作失败',
+    rawStderr: summarize(stderr) || (input.cause instanceof Error ? input.cause.message : ''),
+  };
+}
+
+export const ALL_ERROR_KINDS: readonly WorktreeErrorKind[] = [
+  'git-not-installed',
+  'not-a-git-repo',
+  'dubious-ownership',
+  'git-crypt-locked',
+  'lfs-error',
+  'permission-denied',
+  'unknown',
+];

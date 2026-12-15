@@ -1,0 +1,178 @@
+import { assertSessionCreationCurrent, currentSessionCreationSignal, runSessionCreationAttempt } from '../localDb/sessionRuntimeCleanup.js';
+import type { EngineKind } from '@cindy/maker-core';
+
+import { MAKER_INVOKE } from './channels.js';
+import type { IpcHandlerRegistry } from './ipcHandlerRegistry.js';
+import type { IpcErrorCode } from '../../shared/ipc-errors.js';
+import {
+  type MakerSessionCreateOpts,
+  readCreateSessionOpts,
+  withCreateSessionStderr,
+} from './sessionRequest.js';
+import { isCredentialModeSwitchBusyError } from '../maker-host/codex-credential-switch.js';
+import { throwIpcError } from '../utils/ipcValidate.js';
+
+function remoteRouteErrorCode(err: unknown): IpcErrorCode | null {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.includes('[REMOTE_PROVIDER_UPDATING]')) return 'REMOTE_PROVIDER_UPDATING';
+  if (msg.includes('[REMOTE_PROVIDER_UNSUPPORTED]')) return 'REMOTE_PROVIDER_UNSUPPORTED';
+  if (msg.includes('[REMOTE_NATIVE_OAUTH_UNAVAILABLE]')) return 'REMOTE_NATIVE_OAUTH_UNAVAILABLE';
+  if (msg.includes('[CLAUDE_SUBSCRIPTION_WORKSPACE_OVERRIDE]')) return 'CLAUDE_SUBSCRIPTION_WORKSPACE_OVERRIDE';
+  if (msg.includes('[REMOTE_GATEWAY_ENDPOINT_UNAVAILABLE]'))
+    return 'REMOTE_GATEWAY_ENDPOINT_UNAVAILABLE';
+  if (msg.includes('[REMOTE_LOCAL_ONLY_PROVIDER]')) return 'REMOTE_LOCAL_ONLY_PROVIDER';
+  if (msg.includes('[LOCAL_OLLAMA_NOT_READY]')) return 'LOCAL_OLLAMA_NOT_READY';
+  return null;
+}
+
+export interface MakerSessionCreateResultSession {
+  id: string;
+  agentKind: EngineKind;
+  workDir: string;
+  capabilities: unknown;
+}
+
+export interface MakerSessionCreateHandlerDeps<
+  TSession extends MakerSessionCreateResultSession = MakerSessionCreateResultSession,
+> {
+  creationOwner?: () => object;
+  closeCancelledSession?: (session: TSession) => Promise<void>;
+  prepareSession?: (opts: MakerSessionCreateOpts) => Promise<{
+    sessionId: string;
+    agentKind: string;
+    workDir: string;
+    session: unknown;
+  } | null>;
+  bootstrapSession(opts: MakerSessionCreateOpts): Promise<{
+    session: TSession;
+    didInjectOrcaInstructions: boolean;
+    didInjectProjectContext: boolean;
+  }>;
+  markOrcaRoleIfNeeded(
+    sessionId: string,
+    orcaRole: MakerSessionCreateOpts['orcaRole'],
+  ): Promise<void>;
+  markKnownNonOrcaIfApplicable(sessionId: string, opts: MakerSessionCreateOpts): void;
+  allocateDialogueWorkspace?: (sessionId: string, nowMs: number) => string;
+  createSessionId?: () => string;
+  now?: () => number;
+  withSessionLock?: <T>(sessionId: string, task: () => Promise<T>) => Promise<T>;
+  sendWorkerReadyMessage(session: TSession): void;
+  broadcastSessionCreated(sessionId: string): void;
+  logCreateSession(fields: Record<string, unknown>): void;
+  warnStderr(agentKind: EngineKind, line: string): void;
+}
+
+export function registerMakerSessionCreateHandler<TSession extends MakerSessionCreateResultSession>(
+  registry: IpcHandlerRegistry,
+  deps: MakerSessionCreateHandlerDeps<TSession>,
+): void {
+  registry.handle(MAKER_INVOKE.CREATE_SESSION, async (_e, opts: unknown) => {
+    const o = withCreateSessionStderr(
+      readCreateSessionOpts(opts, {
+        allocateDialogueWorkspace: deps.allocateDialogueWorkspace,
+        createSessionId: deps.createSessionId,
+        now: deps.now,
+      }),
+      deps.warnStderr,
+    );
+
+    const run = async () => {
+      assertSessionCreationCurrent();
+      if (o.deferRuntimeStart === true && o.id && o.workspaceKind === 'dialogue'
+        && !o.remoteHostId && !o.agentDeviceId && !o.orcaRole && !o.resumeSessionId
+        && o.agentKind !== 'acp' && deps.prepareSession) {
+        const prepared = await deps.prepareSession(o);
+        assertSessionCreationCurrent();
+        if (prepared) {
+          deps.logCreateSession({
+            agentKind: o.agentKind,
+            model: o.model,
+            fastMode: o.fastMode ?? 'default',
+            workDir: prepared.workDir,
+            providedId: true,
+            usedOrcaInstructions: false,
+            usedProjectContext: false,
+            extraDirsCount: o.extraDirs?.length ?? 0,
+            deferredRuntimeStart: true,
+          });
+          deps.markKnownNonOrcaIfApplicable(prepared.sessionId, o);
+          deps.broadcastSessionCreated(prepared.sessionId);
+          return prepared;
+        }
+      }
+      let bootstrapped: Awaited<ReturnType<typeof deps.bootstrapSession>>;
+      try {
+        bootstrapped = await deps.bootstrapSession(o);
+      } catch (err) {
+        if (isCredentialModeSwitchBusyError(err)) {
+          throwIpcError('CREDENTIAL_SWITCH_BUSY', err.message);
+        }
+        const remoteRouteCode = remoteRouteErrorCode(err);
+        if (remoteRouteCode) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throwIpcError(remoteRouteCode, msg);
+        }
+        throw err;
+      }
+      const { session, didInjectOrcaInstructions, didInjectProjectContext } = bootstrapped;
+
+      const signal = currentSessionCreationSignal(session.id);
+      let closing = false;
+      const closeCancelled = () => {
+        if (closing) return;
+        closing = true;
+        void deps.closeCancelledSession?.(session).catch(error => {
+          deps.warnStderr(session.agentKind, 'Cancelled creation cleanup failed: ' + String(error));
+        });
+      };
+      signal?.addEventListener('abort', closeCancelled, { once: true });
+      if (signal?.aborted) closeCancelled();
+      try {
+        assertSessionCreationCurrent();
+        deps.logCreateSession({
+          agentKind: o.agentKind,
+          model: o.model,
+          fastMode: o.fastMode ?? 'default',
+          workDir: o.workingDir,
+          providedId: !!o.id,
+          usedOrcaInstructions: didInjectOrcaInstructions,
+          usedProjectContext: didInjectProjectContext,
+          extraDirsCount: o.extraDirs?.length ?? 0,
+        });
+
+        if (o.orcaRole === 'lead') {
+          await deps.markOrcaRoleIfNeeded(session.id, o.orcaRole);
+        }
+        assertSessionCreationCurrent();
+        deps.markKnownNonOrcaIfApplicable(session.id, o);
+        if (o.orcaRole === 'worker' && !o.resumeSessionId) {
+          deps.sendWorkerReadyMessage(session);
+        }
+        deps.broadcastSessionCreated(session.id);
+
+        return {
+          sessionId: session.id,
+          agentKind: session.agentKind,
+          workDir: session.workDir,
+          capabilities: session.capabilities,
+          usedProjectContext: didInjectProjectContext,
+        };
+      } finally { signal?.removeEventListener('abort', closeCancelled); }
+    };
+
+    const explicitSessionId = typeof o.id === 'string' && o.id ? o.id : null;
+    const owner = deps.creationOwner?.();
+    const create = () => {
+      if (owner && deps.creationOwner?.() !== owner) {
+        throw new Error('[REMOTE_AGENT_EXPIRED] The task owner has changed.');
+      }
+      return explicitSessionId && deps.creationOwner
+        ? runSessionCreationAttempt(explicitSessionId, deps.creationOwner, run)
+        : run();
+    };
+    return explicitSessionId && deps.withSessionLock
+      ? deps.withSessionLock(explicitSessionId, create)
+      : create();
+  });
+}

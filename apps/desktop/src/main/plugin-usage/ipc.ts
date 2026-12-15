@@ -1,0 +1,57 @@
+import { usageHistoryId } from './historyReadCore.js';
+import type { IpcMain, IpcMainInvokeEvent } from 'electron';
+import { isGhostInstanceId } from '../../shared/pluginIdentity.js';
+import { isIpcError } from '../../shared/ipc-errors.js';
+import type { PluginUsageIdentity } from '../../shared/pluginUsage.js';
+import { throwIpcError } from '../utils/ipcValidate.js';
+import type { PluginUsageService } from './service.js';
+import { withGhostInstallLock } from '../cindy-brain/ghostInstallLock.js';
+
+export function registerPluginUsageIpc(deps: {
+  ipcMain: Pick<IpcMain, 'handle'>;
+  assertTrusted(event: IpcMainInvokeEvent): void;
+  service(): PluginUsageService | null;
+  identity(ghostId: string): PluginUsageIdentity | null;
+  lockId?(instanceId: string): string;
+  warn(): void;
+}): void {
+  const service = (): PluginUsageService => {
+    const current = deps.service();
+    if (!current) throwIpcError('PRECONDITION_FAILED', 'Plugin usage unavailable');
+    return current;
+  };
+  const invoke = async <T>(event: IpcMainInvokeEvent, operation: () => Promise<T>): Promise<T> => {
+    deps.assertTrusted(event);
+    try {
+      return await operation();
+    } catch (error) {
+      if (isIpcError(error)) throw error;
+      deps.warn();
+      throwIpcError('PRECONDITION_FAILED', 'Plugin usage unavailable');
+    }
+  };
+  deps.ipcMain.handle('ghosts:usage-summary', (event, id: unknown) =>
+    invoke(event, async () => {
+      if (typeof id !== 'string' || !isGhostInstanceId(id))
+        throwIpcError('INVALID_PARAMS', 'Invalid plugin id');
+      const current = service();
+      return withGhostInstallLock(deps.lockId?.(id) ?? id, async () => {
+        if (service() !== current)
+          throwIpcError('PRECONDITION_FAILED', 'Plugin usage owner changed');
+        const identity = deps.identity(id);
+        if (!identity) throwIpcError('NOT_FOUND', 'Plugin usage identity unavailable');
+        let handle = current.captureBound(identity.ghostId, identity.revision);
+        if (!handle || handle.identity.stableKey !== identity.stableKey) {
+          await current.bind(identity);
+          handle = current.captureBound(identity.ghostId, identity.revision);
+        }
+        if (!handle) throwIpcError('PRECONDITION_FAILED', 'Plugin usage unavailable');
+        return current.summary(handle.subjectId);
+      });
+    }),
+  );
+  deps.ipcMain.handle('ghosts:usage-history', (event) => invoke(event, () => service().history()));
+  deps.ipcMain.handle('ghosts:usage-history-summary', (event, id: unknown) =>
+    invoke(event, () => service().summary(usageHistoryId(id))),
+  );
+}

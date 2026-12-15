@@ -1,0 +1,436 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { File, Paths } from "expo-file-system";
+import * as Sharing from "expo-sharing";
+import { AppState } from "react-native";
+import { getEffectiveAppState, subscribeAppForegroundState } from "../platform/appForegroundState";
+import { mobileDebugLog, setMobileDebugSink } from "./mobileDebugLog";
+import { serializeMobileDebugRecord } from "./mobileDebugRecord";
+import {
+  appendMobileDebugFile,
+  clearMobileDebugFiles,
+  clearInterruptedDiagnosticUploads,
+  copyMobileDebugFiles,
+  pruneMobileDebugFiles,
+} from "./mobileDebugFiles";
+import { getMobileMarkdownRenderMetrics } from "../session/mobileMarkdownRenderMetrics";
+import { getMobileMessageWebViewMetrics } from "../session/mobileMessageWebViewMetrics";
+import { recordLoopLag, recordUiThreadLag, setJankMetricsEnabled, setRuntimeHealthSource, takeJankMetrics, takeSyncWorkMetrics } from "./jankMetrics";
+import { readRuntimeHealthMetrics } from "./runtimeHealth";
+import { createUiThreadProbe, createWorkletUiPing, UI_THREAD_STALL_MS } from "./uiThreadProbe";
+import {
+  MAX_DIAGNOSTIC_EVENTS,
+  projectDiagnostic,
+  restoreDiagnosticEvents,
+  type DiagnosticEvent,
+} from "./diagnosticEvents";
+
+const LOOP_LAG_SAMPLE_MS = 250;
+const KEY = "cindy.mobile.localDiagnostics.v1";
+const DEFAULT_ENABLED = process.env.EXPO_PUBLIC_CINDY_DIAGNOSTICS === "1";
+let enabled = false;
+let override: boolean | undefined;
+let persistedOverride: boolean | undefined;
+let cardOpenedAt: number | undefined;
+let cardRequestId: string | undefined;
+let autoCloseAt: number | undefined;
+let persistedCardOpenedAt: number | undefined;
+let persistedCardRequestId: string | undefined;
+let persistedAutoCloseAt: number | undefined;
+const recordingListeners = new Set<() => void>();
+let events: DiagnosticEvent[] = [];
+let hydration: Promise<void> | undefined;
+let ready = false;
+let dirty = false;
+let writes = Promise.resolve();
+let flushing = false;
+let sharing = false;
+let clearedInterruptedUploads = false;
+let debugBatch: string[] = [];
+let debugBytes = 0;
+let dropped = 0;
+const MAX_PENDING_BYTES = 512 * 1024;
+const JANK_METRICS_EVERY_TICKS = 15;
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function updateDebugSink(): void {
+  setMobileDebugSink(
+    enabled
+      ? (level, scope, args) => {
+          if (scope === "device-link" || scope === "lifecycle")
+            recordDiagnostic(...args);
+          const line = serializeMobileDebugRecord(level, scope, args);
+          const bytes = utf8ByteLength(line);
+          if (debugBytes + bytes > MAX_PENDING_BYTES) {
+            dropped++;
+            return;
+          }
+          debugBatch.push(line);
+          debugBytes += bytes;
+        }
+      : undefined,
+  );
+  for (const listener of recordingListeners) listener();
+}
+
+function retainedEvents(value: unknown): DiagnosticEvent[] {
+  const now = Date.now();
+  return restoreDiagnosticEvents(value).filter(
+    (event) => event.at >= now - 7 * 24 * 60 * 60 * 1000 && event.at <= now,
+  );
+}
+
+export function hydrateDiagnostics(): Promise<void> {
+  return (hydration ??= (async () => {
+    try {
+      const raw = await AsyncStorage.getItem(KEY);
+      if (raw !== null) {
+        if (raw.length > 256_000) throw new Error("oversized diagnostics");
+        const saved = JSON.parse(raw);
+        if (
+          !saved ||
+          typeof saved !== "object" ||
+          Array.isArray(saved) ||
+          (saved.enabled !== undefined && typeof saved.enabled !== "boolean")
+        )
+          throw new Error("invalid diagnostics");
+        cardRequestId = typeof saved.cardRequestId === "string" ? saved.cardRequestId : undefined;
+        cardOpenedAt = typeof saved.cardOpenedAt === "number" && Number.isFinite(saved.cardOpenedAt) ? saved.cardOpenedAt : undefined;
+        autoCloseAt = typeof saved.autoCloseAt === "number" && Number.isFinite(saved.autoCloseAt) ? saved.autoCloseAt : undefined;
+        override =
+          typeof saved.enabled === "boolean" ? saved.enabled : undefined;
+        events = retainedEvents(saved.events);
+        dirty =
+          Array.isArray(saved.events) && saved.events.length !== events.length;
+      }
+      if (autoCloseAt !== undefined && autoCloseAt <= Date.now()) {
+        override = false;
+        cardOpenedAt = undefined;
+        cardRequestId = undefined;
+        autoCloseAt = undefined;
+        dirty = true;
+      }
+      enabled = override ?? DEFAULT_ENABLED;
+    } catch {
+      enabled = false;
+      override = false;
+    }
+    ready = true;
+    persistedOverride = override;
+    persistedCardOpenedAt = cardOpenedAt;
+    persistedCardRequestId = cardRequestId;
+    persistedAutoCloseAt = autoCloseAt;
+    updateDebugSink();
+  })());
+}
+
+export function diagnosticsEnabled(): boolean {
+  return enabled;
+}
+
+export async function diagnosticSnapshot(): Promise<DiagnosticEvent[]> {
+  await hydrateDiagnostics();
+  return retainedEvents(events);
+}
+
+export function recordDiagnostic(...args: unknown[]): void {
+  if (!ready || !enabled) return;
+  const event = projectDiagnostic(args);
+  if (!event) return;
+  events.push(event);
+  if (events.length > MAX_DIAGNOSTIC_EVENTS)
+    events.splice(0, events.length - MAX_DIAGNOSTIC_EVENTS);
+  dirty = true;
+}
+
+export function flushDiagnostics(): Promise<void> {
+  if (flushing) return writes.then(flushDiagnostics);
+  const retained = retainedEvents(events);
+  if (retained.length !== events.length) {
+    events = retained;
+    dirty = true;
+  }
+  if (!ready || (!dirty && debugBatch.length === 0 && !dropped)) return writes;
+  const needsSnapshotWrite = dirty;
+  dirty = false;
+  flushing = true;
+  const batch =
+    (debugBatch.length > 0 ? debugBatch.join("") : "") +
+    (dropped
+      ? serializeMobileDebugRecord("warn", "performance", [
+          "debug records lost (buffer or storage)",
+          { dropped },
+        ])
+      : "");
+  debugBatch = [];
+  debugBytes = 0;
+  dropped = 0;
+  const snapshotOverride = override;
+  const snapshotOpenedAt = cardOpenedAt;
+  const snapshotRequestId = cardRequestId;
+  const snapshotCloseAt = autoCloseAt;
+  const snapshot = needsSnapshotWrite
+    ? JSON.stringify({ enabled: snapshotOverride, events, cardOpenedAt: snapshotOpenedAt, cardRequestId: snapshotRequestId, autoCloseAt: snapshotCloseAt })
+    : undefined;
+  let snapshotPersisted = !needsSnapshotWrite;
+  const pending = writes.then(async () => {
+    try {
+      appendMobileDebugFile(batch);
+    } catch (error) {
+      if (batch) dropped += batch.split("\n").length - 1;
+      throw error;
+    } finally {
+      if (snapshot !== undefined) {
+        await AsyncStorage.setItem(KEY, snapshot);
+        persistedOverride = snapshotOverride;
+        persistedCardOpenedAt = snapshotOpenedAt;
+        persistedCardRequestId = snapshotRequestId;
+        persistedAutoCloseAt = snapshotCloseAt;
+        snapshotPersisted = true;
+      }
+    }
+  });
+  writes = pending
+    .catch(() => {
+      if (!snapshotPersisted) dirty = true;
+    })
+    .finally(() => {
+      flushing = false;
+    });
+  return pending;
+}
+
+export function diagnosticCardOpenedAt(requestId: string): number | undefined {
+  return cardRequestId === requestId ? cardOpenedAt : undefined;
+}
+
+export function subscribeDiagnosticsRecording(listener: () => void): () => void {
+  recordingListeners.add(listener);
+  return () => { recordingListeners.delete(listener); };
+}
+
+export async function setDiagnosticsEnabled(value: boolean, card?: { autoClose: boolean; requestId: string }): Promise<void> {
+  if (!ready) await hydrateDiagnostics();
+  if (card && (enabled || override === true)) return;
+  if (!value) {
+    enabled = false;
+    updateDebugSink();
+  }
+  override = value;
+  cardOpenedAt = value && card ? Date.now() : undefined;
+  cardRequestId = value ? card?.requestId : undefined;
+  autoCloseAt = cardOpenedAt !== undefined && card?.autoClose ? cardOpenedAt + 24 * 60 * 60 * 1000 : undefined;
+  dirty = true;
+  try {
+    await flushDiagnostics();
+  } finally {
+    override = persistedOverride;
+    cardOpenedAt = persistedCardOpenedAt;
+    cardRequestId = persistedCardRequestId;
+    autoCloseAt = persistedAutoCloseAt;
+    enabled = override ?? DEFAULT_ENABLED;
+    updateDebugSink();
+  }
+  if (value)
+    mobileDebugLog("info", "lifecycle", "debug recording enabled", {
+      appState: AppState.currentState,
+    });
+}
+
+function expireCardRecording(): void {
+  if (autoCloseAt === undefined || Date.now() < autoCloseAt) return;
+  enabled = false;
+  override = false;
+  cardOpenedAt = undefined;
+  cardRequestId = undefined;
+  autoCloseAt = undefined;
+  dirty = true;
+  updateDebugSink();
+  void flushDiagnostics().catch(() => {});
+}
+
+export async function clearDiagnostics(): Promise<void> {
+  await hydrateDiagnostics();
+  events = [];
+  debugBatch = [];
+  debugBytes = 0;
+  dropped = 0;
+  dirty = true;
+  const cleared = writes.then(clearMobileDebugFiles);
+  writes = cleared.catch(() => {});
+  await cleared;
+  await flushDiagnostics();
+}
+
+export async function exportDiagnostics(): Promise<void> {
+  if (sharing) return;
+  sharing = true;
+  let file: File | undefined;
+  try {
+    await hydrateDiagnostics();
+    await flushDiagnostics();
+    if (!(await Sharing.isAvailableAsync()))
+      throw new Error("sharing unavailable");
+    file = new File(Paths.cache, `cindy-mobile-debug-${Date.now()}.ndjson`);
+    copyMobileDebugFiles(file);
+    await Sharing.shareAsync(file.uri, {
+      mimeType: "text/plain",
+      UTI: "public.plain-text",
+    });
+  } finally {
+    try {
+      if (file?.exists) file.delete();
+    } finally {
+      sharing = false;
+    }
+  }
+}
+
+export function startLocalDiagnostics(): () => void {
+  if (!clearedInterruptedUploads) {
+    clearedInterruptedUploads = true;
+    try { clearInterruptedDiagnosticUploads(); } catch { }
+  }
+  const prune = () => {
+    writes = writes.then(pruneMobileDebugFiles).catch(() => {});
+  };
+  prune();
+  let stopped = false;
+  let state = getEffectiveAppState();
+  let lastTick = performance.now();
+  let lastWallTick = Date.now();
+  let lifecycleAt = lastTick;
+  let lastRenderSnapshot: string | undefined;
+  let lastRenderAt = -Infinity;
+  let lastLoopSample = lastTick;
+  let loopTimer: ReturnType<typeof setInterval> | undefined;
+  let uiProbe: ReturnType<typeof createUiThreadProbe> | null = null;
+  void hydrateDiagnostics().then(() => {
+    if (dirty) void flushDiagnostics().catch(() => {});
+    if (!stopped)
+      mobileDebugLog("info", "lifecycle", "app started", { appState: state });
+  });
+  const listener = subscribeAppForegroundState((next) => {
+    if (next === "active") { prune(); expireCardRecording(); }
+    state = next;
+    lastTick = performance.now();
+    lastWallTick = Date.now();
+    lifecycleAt = lastTick;
+    lastRenderSnapshot = undefined;
+    uiProbe?.reset();
+    syncLoopSampler();
+    mobileDebugLog("info", "lifecycle", `app ${next}`);
+    void flushDiagnostics().catch(() => {});
+  });
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let ticksSinceJankMetrics = 0;
+  const tick = () => {
+    expireCardRecording();
+    const now = performance.now();
+    const stalled = state === "active" && now - lastTick > 3000;
+    if (stalled)
+      mobileDebugLog("warn", "lifecycle", "js stall", {
+        elapsedMs: now - lastTick - 2000,
+        wallElapsedMs: Math.max(0, Date.now() - lastWallTick - 2000),
+        lifecycleElapsedMs: Math.max(0, now - lifecycleAt),
+      });
+    lastTick = now;
+    lastWallTick = Date.now();
+    if (state === "active") uiProbe?.sample();
+    if (enabled) {
+      const metrics = {
+        markdown: getMobileMarkdownRenderMetrics(),
+        webViews: getMobileMessageWebViewMetrics(),
+      };
+      const snapshot = JSON.stringify(metrics);
+      if (stalled || snapshot !== lastRenderSnapshot || now - lastRenderAt >= 30_000) {
+        mobileDebugLog("debug", "performance", "render metrics", metrics);
+        lastRenderSnapshot = snapshot;
+        lastRenderAt = now;
+      }
+    }
+    ticksSinceJankMetrics += 1;
+    if (
+      enabled &&
+      (stalled || ticksSinceJankMetrics >= JANK_METRICS_EVERY_TICKS)
+    ) {
+      ticksSinceJankMetrics = 0;
+      mobileDebugLog("debug", "performance", "jank metrics", takeJankMetrics());
+      mobileDebugLog("debug", "performance", "sync work metrics", takeSyncWorkMetrics());
+    }
+    void flushDiagnostics().catch(() => {});
+  };
+  const stopLoopSampler = () => {
+    if (loopTimer !== undefined) clearInterval(loopTimer);
+    loopTimer = undefined;
+  };
+  const syncLoopSampler = () => {
+    if (state !== "active" || timer === undefined) {
+      stopLoopSampler();
+      return;
+    }
+    lastLoopSample = performance.now();
+    if (loopTimer !== undefined) return;
+    loopTimer = setInterval(() => {
+      const sampledAt = performance.now();
+      recordLoopLag(Math.max(0, sampledAt - lastLoopSample - LOOP_LAG_SAMPLE_MS));
+      lastLoopSample = sampledAt;
+    }, LOOP_LAG_SAMPLE_MS);
+  };
+  const syncProbe = () => {
+    setJankMetricsEnabled(enabled && !stopped);
+    if (!enabled || stopped) {
+      setRuntimeHealthSource(null);
+      if (timer !== undefined) clearInterval(timer);
+      timer = undefined;
+      stopLoopSampler();
+      uiProbe = null;
+    } else if (timer === undefined) {
+      setRuntimeHealthSource(readRuntimeHealthMetrics);
+      lastTick = performance.now();
+      lastWallTick = Date.now();
+      lastRenderSnapshot = undefined;
+      timer = setInterval(tick, 2000);
+      syncLoopSampler();
+      const ping = createWorkletUiPing();
+      uiProbe = ping && createUiThreadProbe({
+        ping,
+        onLag: (lagMs) => {
+          recordUiThreadLag(lagMs);
+          if (lagMs >= UI_THREAD_STALL_MS) mobileDebugLog("warn", "lifecycle", "ui thread stall", { lagMs });
+        },
+        onUnanswered: (pendingMs) => {
+          mobileDebugLog("warn", "lifecycle", "ui thread ping unanswered", { pendingMs });
+        },
+      });
+    }
+  };
+  recordingListeners.add(syncProbe);
+  syncProbe();
+  return () => {
+    stopped = true;
+    listener.remove();
+    recordingListeners.delete(syncProbe);
+    syncProbe();
+    void flushDiagnostics().catch(() => {});
+  };
+}

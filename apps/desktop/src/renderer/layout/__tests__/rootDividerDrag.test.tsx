@@ -1,0 +1,462 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { createDefaultLayout, type Layout, type SplitNode } from '../../../shared/layoutTree';
+import {
+  BuiltinPanelBridgeProvider,
+  type BuiltinPanelBridge,
+} from '../../panels/BuiltinPanelBridge';
+import { __resetBuiltinPanelsForTest } from '../../panels/builtinPanels';
+import { __resetPanelRegistryForTest, registerPanelKind } from '../../panels/registry';
+import type { BrowserWindow } from 'electron';
+import { SidebarWindowExpansion } from '../../../main/sidebarWindowExpansion';
+import { LayoutRoot } from '../LayoutRoot';
+import { ContentAvailableWidthProvider, usePanelWidth } from '../paneWidths';
+
+const AVAIL = 1660;
+const CHAT_MIN = 400;
+
+let currentLayout: Layout;
+let setCalls: Layout[];
+
+function stubElectronLayoutApi(): void {
+  setCalls = [];
+  (window as unknown as { electronAPI: unknown }).electronAPI = {
+    layout: {
+      getStateSync: () => ({ layout: currentLayout }),
+      set: (next: Layout) => {
+        setCalls.push(next);
+        currentLayout = next;
+        return Promise.resolve({ layout: next });
+      },
+      onChanged: () => () => undefined,
+    },
+  };
+}
+
+function treeWithUninstalledResidue(): Layout {
+  const layout = createDefaultLayout();
+  const split = layout.content as SplitNode;
+  split.children[0].fraction = 0.4589135021784424;
+  split.children[1].fraction = 0.32108649782155757;
+  split.children.unshift({
+    fraction: 0.22,
+    node: {
+      type: 'pane',
+      id: 'ghost-project-opener',
+      panelKind: 'ghost:project-opener',
+      minWidth: 240,
+    },
+  });
+  return layout;
+}
+
+function WidthProbe({ kind }: { kind: string }): React.ReactNode {
+  return <span data-testid={`w-${kind}`}>{usePanelWidth(kind) ?? 'null'}</span>;
+}
+
+const bridge: BuiltinPanelBridge = {
+  sessionList: null,
+  chatMain: <div data-testid="p-chat" data-panel-drag-root="chat-main" />,
+  rightTabs: (
+    <div data-testid="p-right" data-panel-drag-root="right-tabs">
+      <WidthProbe kind="right-tabs" />
+    </div>
+  ),
+};
+
+function renderLayoutRoot(availableWidth = AVAIL) {
+  return render(
+    <BuiltinPanelBridgeProvider value={bridge}>
+      <ContentAvailableWidthProvider value={availableWidth}>
+        <div data-testid="row">
+          <LayoutRoot />
+        </div>
+      </ContentAvailableWidthProvider>
+    </BuiltinPanelBridgeProvider>,
+  );
+}
+
+function renderLayoutRootWithoutWidthHint() {
+  return render(
+    <BuiltinPanelBridgeProvider value={bridge}>
+      <div data-testid="row">
+        <LayoutRoot />
+      </div>
+    </BuiltinPanelBridgeProvider>,
+  );
+}
+
+function mockElementWidth(element: HTMLElement, width: number): void {
+  element.getBoundingClientRect = () =>
+    ({
+      width,
+      height: 0,
+      top: 0,
+      left: 0,
+      right: width,
+      bottom: 0,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }) as DOMRect;
+}
+
+function mockPaneWidth(kind: string, width: number): void {
+  const el = document.querySelector(`[data-panel-drag-root="${kind}"]`) as HTMLElement | null;
+  expect(el).not.toBeNull();
+  mockElementWidth(el!, width);
+}
+
+function dragDividerLeft(container: HTMLElement, byPx: number): void {
+  dragDividerLeftAt(container, byPx, 0);
+}
+
+function dragDividerLeftAt(container: HTMLElement, byPx: number, dividerIndex: number): void {
+  const grabs = container.querySelectorAll('[data-testid="layout-divider"] > div');
+  const grab = grabs[dividerIndex];
+  expect(grab).not.toBeFalsy();
+  fireEvent.pointerDown(grab!, { button: 0, pointerId: 1, clientX: 1000 });
+  fireEvent.pointerMove(document, { pointerId: 1, clientX: 1000 - byPx });
+  fireEvent.pointerUp(document, { pointerId: 1, clientX: 1000 - byPx });
+}
+
+function committedShares(): Record<string, { fraction: number; share: number; px: number }> {
+  const children = (setCalls.at(-1)!.content as SplitNode).children;
+  const scale = children
+    .filter((c) => c.node.type === 'pane' && c.node.panelKind !== 'ghost:project-opener')
+    .reduce((sum, c) => sum + c.fraction, 0);
+  const out: Record<string, { fraction: number; share: number; px: number }> = {};
+  for (const child of children) {
+    if (child.node.type !== 'pane') continue;
+    out[child.node.panelKind] = {
+      fraction: child.fraction,
+      share: child.fraction / scale,
+      px: (child.fraction / scale) * AVAIL,
+    };
+  }
+  return out;
+}
+
+beforeEach(() => {
+  currentLayout = createDefaultLayout();
+  stubElectronLayoutApi();
+});
+
+afterEach(() => {
+  cleanup();
+  __resetPanelRegistryForTest();
+  __resetBuiltinPanelsForTest();
+});
+
+describe('RootDivider 拖宽 · 在场份额口径', () => {
+  it('生产路径没有宽度提示时按内容区宽度换算拖动份额', () => {
+    const { container } = renderLayoutRootWithoutWidthHint();
+    mockElementWidth(screen.getByTestId('layout-root-content'), AVAIL);
+    const divider = screen.getByTestId('layout-divider');
+    mockElementWidth(divider, 1);
+
+    dragDividerLeft(container, AVAIL * 0.1);
+
+    expect(setCalls).toHaveLength(1);
+    const children = (setCalls[0].content as SplitNode).children;
+    expect(children[0].fraction).toBeCloseTo(0.4, 6);
+    expect(children[1].fraction).toBeCloseTo(0.6, 6);
+  });
+
+  it('已卸载插件的残留份额不参与分配:右栏宽按在场份额算', () => {
+    currentLayout = treeWithUninstalledResidue();
+    renderLayoutRoot();
+    const width = screen.getByTestId('w-right-tabs').textContent ?? '';
+    const preferredPercent = width.match(
+      /^clamp\(120px, ([\d.]+)cqw, calc\(100cqw - 400px\)\)$/,
+    )?.[1];
+    expect(preferredPercent).toBeDefined();
+    expect((Number(preferredPercent) / 100) * AVAIL).toBeCloseTo(683, 0);
+    expect(screen.getByTestId('layout-root-content').style.containerType).toBe('inline-size');
+  });
+
+  it('有卸载残留时把右栏拖到最大:松手后写树成功(不回弹),聊天流正好落在最小宽', () => {
+    currentLayout = treeWithUninstalledResidue();
+    const { container } = renderLayoutRoot();
+    dragDividerLeft(container, 1000);
+
+    expect(setCalls).toHaveLength(1);
+    const after = committedShares();
+    expect(after['chat-main'].px).toBeCloseTo(CHAT_MIN, 0);
+    expect(after['right-tabs'].px).toBeCloseTo(AVAIL - CHAT_MIN, 0);
+    expect(after['chat-main'].fraction).toBeGreaterThanOrEqual(0.05);
+    expect(after['ghost:project-opener'].fraction).toBe(0.22);
+    const sum = (setCalls[0].content as SplitNode).children.reduce((s, c) => s + c.fraction, 0);
+    expect(sum).toBeCloseTo(1, 6);
+  });
+
+  it('120px clamp 自愈尚未执行时起拖，也从眼前宽度第一像素跟手', () => {
+    const layout = createDefaultLayout();
+    const split = layout.content as SplitNode;
+    split.children[0].fraction = 0.9;
+    split.children[1].fraction = 0.1;
+    currentLayout = layout;
+    const { container } = renderLayoutRoot(800);
+    mockPaneWidth('chat-main', 680);
+    mockPaneWidth('right-tabs', 120);
+
+    const grab = container.querySelector('[data-testid="layout-divider"] > div');
+    expect(grab).not.toBeNull();
+    fireEvent.pointerDown(grab!, { button: 0, pointerId: 1, clientX: 1000 });
+    fireEvent.pointerMove(document, { pointerId: 1, clientX: 992 });
+
+    const liveWidth = screen.getByTestId('w-right-tabs').textContent ?? '';
+    const liveShare = liveWidth.match(
+      /^clamp\(120px, ([\d.]+)cqw, calc\(100cqw - 400px\)\)$/,
+    )?.[1];
+    expect(Number(liveShare)).toBeCloseTo(16, 6);
+
+    fireEvent.pointerUp(document, { pointerId: 1, clientX: 992 });
+    expect(setCalls).toHaveLength(1);
+    const committed = (setCalls[0].content as SplitNode).children;
+    expect(committed[0].fraction).toBeCloseTo(0.84, 6);
+    expect(committed[1].fraction).toBeCloseTo(0.16, 6);
+  });
+
+  it('干净的两栏树:同样能把聊天流拖到最小宽,且写树成功', () => {
+    currentLayout = createDefaultLayout();
+    const { container } = renderLayoutRoot();
+    dragDividerLeft(container, 1000);
+
+    expect(setCalls).toHaveLength(1);
+    const children = (setCalls[0].content as SplitNode).children;
+    expect(children[0].fraction * AVAIL).toBeCloseTo(CHAT_MIN, 0);
+    expect(children[1].fraction * AVAIL).toBeCloseTo(AVAIL - CHAT_MIN, 0);
+  });
+
+  it('往反方向拖(压缩右栏):停在非 chat 面板的 120px 防拖丢兜底', () => {
+    currentLayout = treeWithUninstalledResidue();
+    const { container } = renderLayoutRoot();
+    dragDividerLeft(container, -1000);
+
+    expect(setCalls).toHaveLength(1);
+    expect(committedShares()['right-tabs'].px).toBeCloseTo(120, 0);
+  });
+
+  it('实测宽 > 账面宽(折叠邻居把份额让给了弹性 chat):按实测算可让空间,不被账面卡住', () => {
+    currentLayout = createDefaultLayout();
+    const split = currentLayout.content as SplitNode;
+    split.children[0].fraction = 0.6;
+    split.children[1].fraction = 0.4;
+    const { container } = renderLayoutRoot();
+    const realChatPx = 1200;
+    mockPaneWidth('chat-main', realChatPx);
+    mockPaneWidth('right-tabs', 0);
+    dragDividerLeft(container, 1000);
+
+    expect(setCalls).toHaveLength(1);
+    const givenShare = (realChatPx - CHAT_MIN) / AVAIL;
+    expect(committedShares()['chat-main'].fraction).toBeCloseTo(0.6 - givenShare, 3);
+  });
+
+  it('装插件 + 右栏折叠:chat 压到 400px,差额从折叠右栏的账上接力出账', () => {
+    const layout = createDefaultLayout();
+    const split = layout.content as SplitNode;
+    split.children[0].fraction = 0.4;
+    split.children[1].fraction = 0.4;
+    split.children.splice(1, 0, {
+      fraction: 0.2,
+      node: { type: 'pane', id: 'ghost-repro', panelKind: 'ghost:repro' },
+    });
+    currentLayout = layout;
+    registerPanelKind({
+      kind: 'ghost:repro',
+      collapseMemory: 'global',
+      Component: () => <div data-panel-drag-root="ghost:repro" />,
+    });
+    const { container } = renderLayoutRoot();
+    mockPaneWidth('chat-main', 1328);
+    mockPaneWidth('right-tabs', 0);
+    mockPaneWidth('ghost:repro', 332);
+    dragDividerLeft(container, 1000);
+
+    expect(setCalls).toHaveLength(1);
+    const children = (setCalls[0].content as SplitNode).children;
+    expect(children[0].fraction).toBeCloseTo(0.05, 3);
+    expect(children[1].fraction).toBeCloseTo(0.759, 3);
+    expect(children[2].fraction).toBeCloseTo(0.191, 3);
+    expect(children.reduce((s, c) => s + c.fraction, 0)).toBeCloseTo(1, 6);
+    expect((1 - children[1].fraction) * AVAIL).toBeCloseTo(CHAT_MIN, 0);
+  });
+
+  it('chat 树份额已顶死 0.05 的现场树:缝解冻,差额全部由折叠右栏出账', () => {
+    const layout = createDefaultLayout();
+    (layout.content as SplitNode).children = [
+      { fraction: 0.206, node: { type: 'pane', id: 'right', panelKind: 'right-tabs' } },
+      { fraction: 0.122, node: { type: 'pane', id: 'ghost-pr', panelKind: 'ghost:pr' } },
+      { fraction: 0.05, node: { type: 'pane', id: 'chat', panelKind: 'chat-main', minWidth: 400 } },
+      { fraction: 0.622, node: { type: 'pane', id: 'ghost-canvas', panelKind: 'ghost:canvas' } },
+    ];
+    currentLayout = layout;
+    for (const kind of ['ghost:pr', 'ghost:canvas']) {
+      registerPanelKind({
+        kind,
+        collapseMemory: 'global',
+        Component: () => <div data-panel-drag-root={kind} />,
+      });
+    }
+    const { container } = renderLayoutRoot();
+    mockPaneWidth('right-tabs', 0);
+    mockPaneWidth('ghost:pr', 202);
+    mockPaneWidth('ghost:canvas', 1033);
+    mockPaneWidth('chat-main', 425);
+    dragDividerLeftAt(container, 1000, 2);
+
+    expect(setCalls).toHaveLength(1);
+    const children = (setCalls[0].content as SplitNode).children;
+    const moved = 25 / AVAIL;
+    expect(children[2].fraction).toBeCloseTo(0.05, 6);
+    expect(children[0].fraction).toBeCloseTo(0.206 - moved, 6);
+    expect(children[3].fraction).toBeCloseTo(0.622 + moved, 6);
+    expect(children.reduce((s, c) => s + c.fraction, 0)).toBeCloseTo(1, 6);
+  });
+});
+
+
+it('keeps chat width during native resize, then drags the divider from the resized geometry', async () => {
+  let resolve!: (delta: number) => void;
+  window.electronAPI.windowSidebarExpansion = vi.fn(() => new Promise<number>((done) => { resolve = done; }));
+  const viewport = window.innerWidth;
+  const view = (collapsed: boolean) => (
+    <BuiltinPanelBridgeProvider value={bridge}>
+      <LayoutRoot rightTabsCollapsed={collapsed} />
+    </BuiltinPanelBridgeProvider>
+  );
+  const rendered = render(view(true));
+  const root = screen.getByTestId('layout-root-content');
+  mockElementWidth(root, 800);
+  rendered.rerender(view(false));
+  await act(async () => {
+    window.innerWidth = viewport + 800;
+    mockElementWidth(root, 1600);
+    resolve(800);
+  });
+  await waitFor(() => expect(screen.getByTestId('w-right-tabs').textContent)
+    .toBe('clamp(120px, max(800px, calc(100cqw - 800px)), calc(100cqw - 400px))'));
+
+  mockElementWidth(root, 2000);
+  window.innerWidth += 400;
+  fireEvent(window, new Event('resize'));
+  expect(screen.getByTestId('w-right-tabs').textContent)
+    .toBe('clamp(120px, max(800px, calc(100cqw - 800px)), calc(100cqw - 400px))');
+  mockPaneWidth('chat-main', 799);
+  mockPaneWidth('right-tabs', 1200);
+  dragDividerLeft(rendered.container, 100);
+  const content = setCalls.at(-1)!.content as SplitNode;
+  const right = content.children.find((child) => child.node.type === 'pane' && child.node.panelKind === 'right-tabs')!;
+  expect(right.fraction).toBeCloseTo(0.65);
+  expect(screen.getByTestId('w-right-tabs').textContent)
+    .toBe('clamp(120px, max(1300px, calc(100cqw - 700px)), calc(100cqw - 400px))');
+  window.innerWidth = viewport;
+});
+
+it('remembers native edge resizing and reopens at the saved pixel width', async () => {
+  let nativeResized: () => void = () => undefined;
+  window.electronAPI.onSidebarWindowUserResize = (callback) => { nativeResized = callback; return () => undefined; };
+  const expand = vi.fn(async () => 0);
+  window.electronAPI.windowSidebarExpansion = expand;
+  const view = (collapsed: boolean) => (
+    <BuiltinPanelBridgeProvider value={bridge}><LayoutRoot rightTabsCollapsed={collapsed} /></BuiltinPanelBridgeProvider>
+  );
+  const rendered = render(view(true));
+  const root = screen.getByTestId('layout-root-content');
+  mockElementWidth(root, 1200);
+  await act(async () => { rendered.rerender(view(false)); });
+  mockPaneWidth('chat-main', 699);
+  mockPaneWidth('right-tabs', 500);
+  act(() => nativeResized());
+  await waitFor(() => expect(setCalls.length).toBeGreaterThan(0));
+  const saved = setCalls.at(-1)!;
+  expect((saved.content as SplitNode).children[1].node).toHaveProperty('preferredWidth', 500);
+  await act(async () => { rendered.rerender(view(true)); });
+  await act(async () => { rendered.rerender(view(false)); });
+  expect(expand).toHaveBeenLastCalledWith(501);
+  expect(screen.getByTestId('w-right-tabs').textContent).toContain('calc(100cqw - 700px)');
+  const count = setCalls.length;
+  mockElementWidth(root, 850);
+  mockPaneWidth('right-tabs', 350);
+  fireEvent(window, new Event('resize'));
+  expect(setCalls).toHaveLength(count);
+});
+
+it('reopens with the same combined width and divider allocation', async () => {
+  const viewport = window.innerWidth;
+  let bounds = { x: 0, y: 0, width: 800, height: 800 };
+  const native = {
+    isDestroyed: () => false, isMaximized: () => false,
+    isFullScreen: () => false, isSimpleFullScreen: () => false,
+    getBounds: () => ({ ...bounds }),
+    setBounds: (next: typeof bounds) => { bounds = next; window.innerWidth = next.width; },
+  } as unknown as BrowserWindow;
+  const controller = new SidebarWindowExpansion();
+  window.innerWidth = bounds.width;
+  window.electronAPI.windowSidebarExpansion = async (width) =>
+    controller.update(native, width, { x: 0, y: 0, width: 3000, height: 1200 });
+  const frames: FrameRequestCallback[] = [];
+  const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+    frames.push(callback); return frames.length;
+  });
+  const view = (collapsed: boolean) => (
+    <BuiltinPanelBridgeProvider value={bridge}><LayoutRoot rightTabsCollapsed={collapsed} /></BuiltinPanelBridgeProvider>
+  );
+  try {
+    const rendered = render(view(true));
+    const root = screen.getByTestId('layout-root-content');
+    root.getBoundingClientRect = () => ({ width: bounds.width }) as DOMRect;
+    const toggle = async (collapsed: boolean) => {
+      await act(async () => { rendered.rerender(view(collapsed)); });
+      act(() => { frames.splice(0).forEach((callback) => callback(0)); });
+    };
+    await toggle(false);
+    const expanded = bounds.width;
+    mockPaneWidth('chat-main', expanded / 2 - 1);
+    mockPaneWidth('right-tabs', expanded / 2);
+    dragDividerLeft(rendered.container, 100);
+    const allocation = screen.getByTestId('w-right-tabs').textContent;
+    const saved = structuredClone(currentLayout);
+    await toggle(true);
+    expect(bounds.width).toBe(800);
+    await toggle(false);
+    expect(bounds.width).toBe(expanded);
+    expect(screen.getByTestId('w-right-tabs').textContent).toBe(allocation);
+    expect(currentLayout).toEqual(saved);
+  } finally {
+    raf.mockRestore();
+    window.innerWidth = viewport;
+  }
+});
+
+it('allows shrinking chat down to the narrow-window effective floor when available width is below 520px', () => {
+  currentLayout = {
+    ...createDefaultLayout(),
+    content: {
+      type: 'split',
+      id: 'root',
+      direction: 'row',
+      children: [
+        { fraction: 0.79, node: { type: 'pane', id: 'chat', panelKind: 'chat-main', minWidth: 400 } },
+        { fraction: 0.21, node: { type: 'pane', id: 'right', panelKind: 'right-tabs' } },
+      ],
+    },
+  };
+  const { container } = renderLayoutRoot(480);
+  const root = screen.getByTestId('layout-root-content');
+  mockElementWidth(root, 480);
+  mockPaneWidth('chat-main', 380);
+  mockPaneWidth('right-tabs', 100);
+
+  dragDividerLeft(container, 100);
+
+  expect(setCalls).toHaveLength(1);
+  const children = (setCalls[0].content as SplitNode).children;
+  const expectedMoved = 21 / 480;
+  expect(children[0].fraction).toBeCloseTo(0.79 - expectedMoved, 5);
+  expect(children[1].fraction).toBeCloseTo(0.21 + expectedMoved, 5);
+});

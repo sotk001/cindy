@@ -1,0 +1,268 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { PendingPermission } from '@/lib/makerChatStore';
+import {
+  PROVIDER_SHARE_CREDENTIAL_SESSION_APPROVAL,
+  PROVIDER_SHARE_CREDENTIAL_TRUST_SHARE,
+} from '../../../../shared/providerShareCredentialConsent';
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, args?: Record<string, unknown>) =>
+      args && Object.keys(args).length > 0 ? `${key}:${JSON.stringify(args)}` : key,
+  }),
+}));
+
+vi.mock('@/components/ui/tooltip', () => ({
+  Tip: ({ children, text }: { children: React.ReactNode; text?: string }) => (
+    <>
+      {children}
+      <span data-testid="tip-text">{text}</span>
+    </>
+  ),
+}));
+
+import { PermissionPrompt } from '../PermissionPrompt';
+
+afterEach(cleanup);
+
+const bashRule = {
+  type: 'addRules',
+  rules: [{ toolName: 'Bash', ruleContent: 'curl:*' }],
+  behavior: 'allow',
+  destination: 'session',
+};
+
+function permission(suggestions?: unknown[]): PendingPermission {
+  return {
+    requestId: 'req-1',
+    toolName: 'Bash',
+    input: { command: 'curl -s https://example.com' },
+    ...(suggestions ? { suggestions } : {}),
+  };
+}
+
+describe('PermissionPrompt 的会话级授权按钮', () => {
+  it('供应商分享的凭证确认提供本任务允许，并回传本机提供的授权标记', () => {
+    const onRespond = vi.fn();
+    render(<PermissionPrompt permission={permission([PROVIDER_SHARE_CREDENTIAL_SESSION_APPROVAL])} onRespond={onRespond} />);
+    expect(screen.getByTestId('tip-text').textContent).toBe('newChat.sharedProviderCredential.sessionApprovalHint');
+    fireEvent.click(screen.getByRole('button', { name: /alwaysAllowForSession/ }));
+    expect(onRespond).toHaveBeenCalledWith({
+      behavior: 'allow',
+      updatedPermissions: [PROVIDER_SHARE_CREDENTIAL_SESSION_APPROVAL],
+      decisionClassification: 'user_permanent',
+    });
+  });
+
+  it('供应商分享凭证确认展示信任提示栏，点信任并允许提交专用标记且不绑快捷键', () => {
+    const onRespond = vi.fn();
+    render(
+      <PermissionPrompt
+        permission={{
+          ...permission([PROVIDER_SHARE_CREDENTIAL_SESSION_APPROVAL, PROVIDER_SHARE_CREDENTIAL_TRUST_SHARE]),
+          sharedProviderTrust: { ownerName: '李毅', providerLabel: 'Antigravity' },
+        }}
+        onRespond={onRespond}
+      />,
+    );
+    expect(screen.getByTestId('shared-provider-trust-strip')).toBeTruthy();
+    expect(
+      screen.getByText('newChat.sharedProviderCredential.trustHintWithProvider:{"name":"李毅","provider":"Antigravity"}'),
+    ).toBeTruthy();
+    expect(screen.getByText('newChat.sharedProviderCredential.trustScope')).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: 'Enter', ctrlKey: true });
+    expect(onRespond).toHaveBeenLastCalledWith({
+      behavior: 'allow',
+      updatedPermissions: [PROVIDER_SHARE_CREDENTIAL_SESSION_APPROVAL],
+      decisionClassification: 'user_permanent',
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'newChat.sharedProviderCredential.trustAction' }));
+    expect(onRespond).toHaveBeenLastCalledWith({
+      behavior: 'allow',
+      updatedPermissions: [PROVIDER_SHARE_CREDENTIAL_TRUST_SHARE],
+      decisionClassification: 'user_permanent',
+    });
+  });
+
+  it('缺少信任建议标记时不展示信任提示栏', () => {
+    render(
+      <PermissionPrompt
+        permission={{
+          ...permission([PROVIDER_SHARE_CREDENTIAL_SESSION_APPROVAL]),
+          sharedProviderTrust: { ownerName: '李毅', providerLabel: 'Antigravity' },
+        }}
+        onRespond={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('shared-provider-trust-strip')).toBeNull();
+  });
+  it('提交中禁用按钮和快捷键，失败后允许重试', () => {
+    const onRespond = vi.fn();
+    const request = permission([bashRule]);
+    const { rerender } = render(<PermissionPrompt permission={{ ...request, submitting: true }} onRespond={onRespond} />);
+    for (const button of screen.getAllByRole('button')) {
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(button);
+    }
+    fireEvent.keyDown(window, { key: 'Enter' });
+    fireEvent.keyDown(window, { key: 'Enter', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onRespond).not.toHaveBeenCalled();
+    expect(screen.getByRole('status').textContent).toBe('newChat.permissionPrompt.submitting');
+    rerender(<PermissionPrompt permission={{ ...request, submitting: false, submissionFailed: true }} onRespond={onRespond} />);
+    expect(screen.getByRole('status').textContent).toBe('newChat.permissionPrompt.submissionFailed');
+    fireEvent.click(screen.getByRole('button', { name: /allowOnce/ }));
+    expect(onRespond).toHaveBeenCalledWith({ behavior: 'allow' });
+  });
+
+  it('把规则范围写进按钮文案', () => {
+    render(<PermissionPrompt permission={permission([bashRule])} onRespond={vi.fn()} />);
+
+    expect(
+      screen.getByText('newChat.permissionPrompt.alwaysAllowScoped:{"scope":"Bash(curl:*)"}'),
+    ).toBeTruthy();
+  });
+
+  it('规则描述不出来时退回原文案,不编造范围', () => {
+    const unknownShape = { type: 'setMode', mode: 'bypassPermissions', destination: 'session' };
+    render(<PermissionPrompt permission={permission([unknownShape])} onRespond={vi.fn()} />);
+
+    expect(screen.getByText('agentIsland.native.alwaysAllowForSession')).toBeTruthy();
+    expect(screen.queryByText(/alwaysAllowScoped:/)).toBeNull();
+  });
+
+  it('列不出范围时提示只讲时效,不声称范围', () => {
+    render(
+      <PermissionPrompt
+        permission={permission([{ type: 'codexSessionApproval', destination: 'session' }])}
+        onRespond={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('tip-text').textContent).toBe(
+      'newChat.permissionPrompt.alwaysAllowSessionHint',
+    );
+  });
+
+  it('有范围时提示带上完整规则与范围限定', () => {
+    render(<PermissionPrompt permission={permission([bashRule])} onRespond={vi.fn()} />);
+
+    expect(screen.getByTestId('tip-text').textContent).toBe(
+      'Bash(curl:*)\nnewChat.permissionPrompt.alwaysAllowScopedHint',
+    );
+  });
+
+  it('授权项描述不全时不做范围声明', () => {
+    render(
+      <PermissionPrompt
+        permission={permission([
+          bashRule,
+          { type: 'setMode', mode: 'bypassPermissions', destination: 'session' },
+        ])}
+        onRespond={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('agentIsland.native.alwaysAllowForSession')).toBeTruthy();
+    expect(screen.queryByText(/alwaysAllowScoped:/)).toBeNull();
+    expect(screen.getByTestId('tip-text').textContent).toBe(
+      'newChat.permissionPrompt.alwaysAllowSessionHint',
+    );
+  });
+
+  it('多条规则用当前语言的分隔符拼接', () => {
+    render(
+      <PermissionPrompt
+        permission={permission([
+          {
+            type: 'addRules',
+            rules: [
+              { toolName: 'Bash', ruleContent: 'curl:*' },
+              { toolName: 'Bash', ruleContent: 'git:*' },
+            ],
+            behavior: 'allow',
+            destination: 'session',
+          },
+        ])}
+        onRespond={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByRole('button', { name: /alwaysAllowScoped:/ }).textContent,
+    ).toContain('Bash(curl:*)newChat.permissionPrompt.ruleSeparatorBash(git:*)');
+  });
+
+  it('没有会话级建议时整个按钮不出现', () => {
+    render(<PermissionPrompt permission={permission()} onRespond={vi.fn()} />);
+
+    expect(screen.queryByText('agentIsland.native.alwaysAllowForSession')).toBeNull();
+    expect(screen.queryByText(/alwaysAllowScoped/)).toBeNull();
+    expect(screen.getByText('agentIsland.native.allowOnce')).toBeTruthy();
+    expect(screen.getByText('agentIsland.native.deny')).toBeTruthy();
+  });
+
+  it('点击后原样转发 agent 建议作为授权载荷', () => {
+    const onRespond = vi.fn();
+    render(<PermissionPrompt permission={permission([bashRule])} onRespond={onRespond} />);
+
+    fireEvent.click(
+      screen.getByText('newChat.permissionPrompt.alwaysAllowScoped:{"scope":"Bash(curl:*)"}'),
+    );
+
+    expect(onRespond).toHaveBeenCalledWith({
+      behavior: 'allow',
+      updatedPermissions: [bashRule],
+      decisionClassification: 'user_permanent',
+    });
+  });
+
+  it('Ctrl+Enter 与点击等价', () => {
+    const onRespond = vi.fn();
+    render(<PermissionPrompt permission={permission([bashRule])} onRespond={onRespond} />);
+
+    fireEvent.keyDown(window, { key: 'Enter', code: 'Enter', ctrlKey: true });
+
+    expect(onRespond).toHaveBeenCalledWith(
+      expect.objectContaining({ decisionClassification: 'user_permanent' }),
+    );
+  });
+});
+
+describe('PermissionPrompt 的插件安装确认', () => {
+  it('首行作说明，权限清单放进可滚动区域，不显示内部参数', () => {
+    const onRespond = vi.fn();
+    render(
+      <PermissionPrompt
+        permission={{
+          requestId: 'req-install',
+          toolName: 'cindy.plugin.install',
+          input: { ghost_id: 'weather-chip', version: '1.0.0', operation: 'install' },
+          title: '安装插件「Weather」？',
+          description: '版本 1.0.0 · 由 Agent 发起 · 来自 Cindy 插件市场\n确认后才会安装。\n安装后它将拥有：\n• 访问 api.weather.test',
+        }}
+        onRespond={onRespond}
+      />,
+    );
+    expect(screen.getByText('版本 1.0.0 · 由 Agent 发起 · 来自 Cindy 插件市场')).toBeTruthy();
+    expect(screen.queryByText(/安装后它将拥有/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /confirmInstall/ }));
+    expect(onRespond).toHaveBeenCalledOnce();
+    expect(onRespond).toHaveBeenCalledWith({ behavior: 'allow' });
+    onRespond.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /viewDetails/ }));
+    expect(onRespond).not.toHaveBeenCalled();
+    const list = screen.getByText(/安装后它将拥有/);
+    expect(list.textContent).toContain('• 访问 api.weather.test');
+    expect(list.textContent).not.toContain('版本 1.0.0');
+    expect(screen.queryByText(/weather-chip/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /alwaysAllow/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /confirmInstall/ }));
+    expect(onRespond).toHaveBeenCalledWith({ behavior: 'allow' });
+  });
+});

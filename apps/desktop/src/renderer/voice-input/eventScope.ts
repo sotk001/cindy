@@ -1,0 +1,31 @@
+import type { VoiceInputRendererEvent, VoiceInputState } from '@cindy/voice-input-core';
+
+export function isVoiceInputEventScopeActive(state: VoiceInputState): boolean {
+  return state === 'listening' || state === 'submitting' || state === 'refining';
+}
+
+export function shouldHandleVoiceInputEvent(
+  ownedRunId: string | null,
+  eventRunId: string,
+): boolean {
+  return ownedRunId !== null && eventRunId === ownedRunId;
+}
+
+export function dispatchVoiceInputEvent(
+  event: VoiceInputRendererEvent,
+  getOwnedRunId: () => string | null,
+  pendingStart: Promise<{ ok: true; runId: string } | { ok: false }> | undefined,
+  handleEvent: (event: VoiceInputRendererEvent) => void,
+): void {
+  const ownedRunId = getOwnedRunId();
+  if (ownedRunId) {
+    if (shouldHandleVoiceInputEvent(ownedRunId, event.runId)) handleEvent(event);
+    return;
+  }
+  void pendingStart?.then((result) => {
+    if (result.ok && result.runId === event.runId &&
+        shouldHandleVoiceInputEvent(getOwnedRunId(), event.runId)) {
+      handleEvent(event);
+    }
+  });
+}

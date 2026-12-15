@@ -1,0 +1,101 @@
+import { mkdtempSync, mkdirSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { PiAgent } from '../index.js';
+import type { AgentDeps } from '../../base-agent.js';
+import type { Logger } from '../../../interfaces/logger.js';
+
+const noopLogger: Logger = {
+  trace: () => {},
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+  fatal: () => {},
+  child: () => noopLogger,
+};
+
+function buildDeps(): AgentDeps {
+  return {
+    auth: {
+      getState: async () => ({ authenticated: true, identity: 'test', authSource: 'api-key' as const }),
+      triggerLogin: async () => ({ authenticated: true }),
+      logout: async () => {},
+      getAuthEnv: async () => ({}),
+    },
+    runtimeConfig: { endpoint: '' },
+    binaryPath: '/dummy/pi-not-spawned',
+    logger: noopLogger,
+    capabilityAdditions: { availableModels: [] },
+  };
+}
+
+describe('PiAgent.listAgentSkills (filesystem discovery, no binary spawn)', () => {
+  let workingDir = '';
+  beforeEach(() => {
+    workingDir = mkdtempSync(path.join(tmpdir(), 'pi-skills-'));
+  });
+  afterEach(() => {
+    rmSync(workingDir, { recursive: true, force: true });
+  });
+
+  it('discovers a project-scoped skill from .pi/skills/<name>/SKILL.md as unavailable', async () => {
+    const skillDir = path.join(workingDir, '.pi', 'skills', 'demo-skill');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: demo-skill\ndescription: A demo skill for pi\n---\n# Demo\nbody\n',
+    );
+
+    const agent = new PiAgent(buildDeps());
+    const result = await agent.listAgentSkills({ workingDir });
+
+    const found = result.skills.find((s) => s.name === 'demo-skill');
+    expect(found).toBeDefined();
+    expect(found?.kind).toBe('agent-skill');
+    expect(found?.source).toBe('skill');
+    expect(found?.scope).toBe('repo');
+    expect(found?.runtimeStatus).toBe('discovered');
+    expect(found?.runtimeCommandName).toBe('skill:demo-skill');
+    expect(found?.path).toBe(realpathSync(path.join(skillDir, 'SKILL.md')));
+    expect(found?.description).toContain('demo skill');
+  });
+
+  it('returns a skills array without throwing when the project has no skill dirs', async () => {
+    const agent = new PiAgent(buildDeps());
+    const result = await agent.listAgentSkills({ workingDir });
+    expect(Array.isArray(result.skills)).toBe(true);
+  });
+
+  it('includes Cindy-managed package skills only when the host explicitly allows them', async () => {
+    const resolver = vi.fn(async () => ({
+      extensions: [],
+      skills: [{ path: '/managed/sample/SKILL.md', name: 'managed-sample' }],
+      promptTemplates: [],
+      packageRoots: ['/managed/sample'],
+    }));
+    const agent = new PiAgent({ ...buildDeps(), resolvePiManagedPackageResources: resolver });
+
+    const isolated = await agent.listAgentSkills({
+      workingDir,
+      includeManagedPiPackages: false,
+    });
+    expect(isolated.skills.some((skill) => skill.name === 'managed-sample')).toBe(false);
+    expect(resolver).not.toHaveBeenCalled();
+
+    const ordinary = await agent.listAgentSkills({
+      workingDir,
+      includeManagedPiPackages: true,
+    });
+    expect(ordinary.skills).toContainEqual(expect.objectContaining({
+      name: 'managed-sample',
+      runtimeStatus: 'approved',
+      origin: 'package',
+      enabled: true,
+      runtimeCommandName: 'skill:managed-sample',
+    }));
+    expect(resolver).toHaveBeenCalledOnce();
+  });
+});

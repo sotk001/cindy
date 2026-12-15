@@ -1,0 +1,179 @@
+import { and, asc, eq, gt, inArray, sql } from 'drizzle-orm';
+import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
+
+import { getDbClient, getCurrentDbClientSnapshot } from '../localDb/client/current';
+import type * as schema from '../localDb/schema';
+import { ghostCards } from '../localDb/schema';
+import type { GhostCardRow } from './cardService';
+import { GHOST_CARD_SPAWN_SEP } from '../../shared/ghost';
+
+export type GhostCardDb = BetterSQLite3Database<typeof schema>;
+
+function defaultDb(): GhostCardDb {
+  return getDbClient().drizzle;
+}
+
+export const GHOST_CARDS_MAX_ROWS = 5000;
+const GC_SAMPLE_EVERY = 32;
+
+let insertCounter = 0;
+
+export async function upsertGhostCard(
+  row: GhostCardRow,
+  db: GhostCardDb = defaultDb(),
+): Promise<void> {
+  await db
+    .insert(ghostCards)
+    .values({
+      callId: row.callId,
+      ghostId: row.ghostId,
+      sessionId: row.sessionId,
+      html: row.html,
+      height: row.height,
+      v: row.v,
+      updatedAt: row.updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: ghostCards.callId,
+      set: {
+        html: row.html,
+        height: row.height,
+        v: row.v,
+        updatedAt: row.updatedAt,
+      },
+    });
+  insertCounter += 1;
+  if (insertCounter % GC_SAMPLE_EVERY === 0) {
+    await pruneGhostCards(db);
+  }
+}
+
+export interface GhostCardRecord {
+  callId: string;
+  ghostId: string;
+  sessionId: string | null;
+  html: string;
+  height: number;
+  v: number;
+}
+
+export async function getGhostCard(
+  callId: string,
+  db: GhostCardDb = defaultDb(),
+): Promise<GhostCardRecord | null> {
+  const rows = await db
+    .select({
+      callId: ghostCards.callId,
+      ghostId: ghostCards.ghostId,
+      sessionId: ghostCards.sessionId,
+      html: ghostCards.html,
+      height: ghostCards.height,
+      v: ghostCards.v,
+    })
+    .from(ghostCards)
+    .where(eq(ghostCards.callId, callId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+export async function listGhostCardsBySession(
+  sessionId: string,
+  db: GhostCardDb = defaultDb(),
+): Promise<GhostCardRecord[]> {
+  return db
+    .select({
+      callId: ghostCards.callId,
+      ghostId: ghostCards.ghostId,
+      sessionId: ghostCards.sessionId,
+      html: ghostCards.html,
+      height: ghostCards.height,
+      v: ghostCards.v,
+    })
+    .from(ghostCards)
+    .where(eq(ghostCards.sessionId, sessionId));
+}
+
+export async function listTaskArchiveCards(sessionId: string, db: GhostCardDb = defaultDb()) {
+  return db.select({ html: ghostCards.html }).from(ghostCards).where(and(
+    eq(ghostCards.sessionId, sessionId),
+    sql`instr(${ghostCards.html}, 'data-ghost-task-archive-auto') > 0`,
+  ));
+}
+
+export async function listGhostSpawnCallIds(
+  sessionId: string, rootCallId: string, ghostId: string,
+  after: string | undefined, limit: number, db: GhostCardDb = defaultDb(),
+): Promise<string[]> {
+  const prefix = rootCallId + GHOST_CARD_SPAWN_SEP;
+  const rows = await db.select({ callId: ghostCards.callId }).from(ghostCards)
+    .where(and(
+      eq(ghostCards.sessionId, sessionId), eq(ghostCards.ghostId, ghostId),
+      sql`substr(${ghostCards.callId}, 1, length(${prefix})) = ${prefix}`,
+      after ? gt(ghostCards.callId, after) : undefined,
+    )).orderBy(asc(ghostCards.callId)).limit(Math.min(201, Math.max(1, limit)));
+  return rows.map(row => row.callId);
+}
+
+export async function updateGhostCardHeight(
+  callId: string,
+  height: number,
+  db: GhostCardDb = defaultDb(),
+): Promise<void> {
+  await prepareGhostCardHeightUpdate(callId, height, db);
+}
+
+export function prepareGhostCardHeightUpdate(callId: string, height: number, db: GhostCardDb) {
+  return db.update(ghostCards).set({ height }).where(eq(ghostCards.callId, callId));
+}
+
+export async function reassignGhostCards(
+  fromGhostId: string,
+  toGhostId: string,
+  db: GhostCardDb = defaultDb(),
+): Promise<void> {
+  await db.update(ghostCards).set({ ghostId: toGhostId }).where(eq(ghostCards.ghostId, fromGhostId));
+}
+
+export const RENAMED_BUILTIN_GHOSTS: ReadonlyArray<readonly [string, string]> = [
+  ['cindy-mivo', 'xd-mivo'],
+  ['cindy-feishu', 'xd-feishu'],
+];
+
+export async function reconcileRenamedBuiltinGhostCards(userId: string): Promise<void> {
+  const owner = getCurrentDbClientSnapshot();
+  if (!owner || owner.userId !== userId) {
+    throw new Error('Ghost card migration database owner is not ready');
+  }
+  const assertCurrent = () => {
+    if (getCurrentDbClientSnapshot() !== owner) {
+      throw new Error('Ghost card migration database owner is not ready');
+    }
+  };
+  assertCurrent();
+  const db = owner.client.drizzle;
+  for (const [fromId, toId] of RENAMED_BUILTIN_GHOSTS) {
+    await reassignGhostCards(fromId, toId, db);
+    assertCurrent();
+  }
+}
+
+export async function pruneGhostCards(db: GhostCardDb = defaultDb()): Promise<number> {
+  const [{ total }] = await db
+    .select({ total: sql<number>`count(*)` })
+    .from(ghostCards);
+  const overflow = total - GHOST_CARDS_MAX_ROWS;
+  if (overflow <= 0) return 0;
+  const victims = await db
+    .select({ callId: ghostCards.callId })
+    .from(ghostCards)
+    .orderBy(asc(ghostCards.updatedAt))
+    .limit(overflow);
+  if (victims.length === 0) return 0;
+  await db.delete(ghostCards).where(
+    inArray(
+      ghostCards.callId,
+      victims.map((v) => v.callId),
+    ),
+  );
+  return victims.length;
+}

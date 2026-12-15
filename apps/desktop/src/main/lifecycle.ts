@@ -1,0 +1,617 @@
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { app, BrowserWindow, session } from 'electron';
+
+import {
+  createLogger,
+  disableDevTerminalMirror,
+  flushMainLogSync,
+  isBrokenStdioError,
+  isTransientNetworkError,
+} from './logger';
+import {
+  noteExpectedExit,
+  noteQuitDisposersCompleted,
+  noteShutdownBegin,
+  noteUncaughtExceptionDuringQuit,
+  WINDOWS_SESSION_END_REASON,
+} from './startup-diagnostics';
+import { isGhostSandboxWebContentsId } from './cindy-brain/runtime/electronSandboxAdapter';
+import { isRsbNativePopupWebContentsId } from './rsb-browser-bridge/native-popup-surfaces';
+import { isCloudLoginWindow } from './cloud-settings-client/login-window-registry.js';
+import { isResourceUsageWebContentsId } from './resource-usage-window/registry.js';
+import { isRemoteDesktopViewer } from './remote-desktop-viewer/registry.js';
+import { isDeviceTerminalWindow } from './device-terminal-window/registry.js';
+import { isRsbWindowWebContentsId } from './right-sidebar-window/registry.js';
+import { isReviewArtifactConfirmWebContentsId } from './reviewer/reviewArtifactConfirmWindowRegistry.js';
+import { isCaptureWindowWebContents } from './remote-desktop/captureWindowRegistry.js';
+import { createGpuCrashTracker, recordGpuCrashLoopFallback } from './gpuRenderingPolicy.js';
+import {
+  PRE_RUN_HOOK_SKIP_EXIT_CODE,
+  PRE_RUN_HOOK_UTILITY_SERVICE_NAME,
+} from './scheduler-host/pre-run-hook-protocol.js';
+
+export interface TransientNetworkErrorTipPayload {
+  code: string;
+  address?: string;
+  port?: number;
+}
+
+function broadcastTransientNetworkErrorTip(err: NodeJS.ErrnoException): void {
+  try {
+    const e = err as unknown as Record<string, unknown>;
+    const payload: TransientNetworkErrorTipPayload = {
+      code: err.code ?? 'UNKNOWN',
+    };
+    if (typeof e.address === 'string') payload.address = e.address;
+    if (typeof e.port === 'number') payload.port = e.port;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send('system:transient-network-error', payload);
+      }
+    }
+  } catch (broadcastErr) {
+    log.warn('failed to broadcast transient-network-error tip', broadcastErr);
+  }
+}
+
+const log = createLogger('lifecycle');
+let brokenStdioWarningLogged = false;
+
+export type DisposerPhase = 'sync' | 'async' | 'post-async';
+
+interface Disposer {
+  name: string;
+  phase: DisposerPhase;
+  fn: () => void | Promise<void>;
+}
+
+const registry: Disposer[] = [];
+
+export function onQuit(
+  name: string,
+  fn: () => void | Promise<void>,
+  phase: DisposerPhase = 'sync',
+): void {
+  registry.push({ name, phase, fn });
+}
+
+export interface QuitStepObserver {
+  fault(): void;
+  completed(reason: string): void;
+}
+let quitObserver: QuitStepObserver | null = null;
+export function observeQuitSteps(observer: QuitStepObserver): void {
+  quitObserver = observer;
+}
+
+export async function runQuitDisposers(timeoutMs = 2000): Promise<void> {
+  for (const d of registry.filter((x) => x.phase === 'sync')) {
+    try {
+      const ret = d.fn();
+      if (ret && typeof (ret as Promise<unknown>).then === 'function') {
+        quitObserver?.fault();
+        log.warn(`sync disposer "${d.name}" returned a promise — not awaited`);
+      }
+    } catch (err) {
+      quitObserver?.fault();
+      log.error(`sync disposer "${d.name}" threw`, err);
+    }
+  }
+
+  const asyncs = registry.filter((x) => x.phase === 'async');
+  if (asyncs.length > 0) {
+    const settled = Promise.allSettled(
+      asyncs.map((d) =>
+        Promise.resolve()
+          .then(() => d.fn())
+          .catch((err) => {
+            quitObserver?.fault();
+            log.error(`async disposer "${d.name}" threw`, err);
+            throw err;
+          }),
+      ),
+    );
+    let timedOut = false;
+    await Promise.race([
+      settled,
+      new Promise<void>((resolve) =>
+        setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, timeoutMs),
+      ),
+    ]);
+    if (timedOut) {
+      quitObserver?.fault();
+      log.warn(`async disposers timed out after ${timeoutMs}ms — proceeding to post-async`);
+    }
+  }
+
+  for (const d of registry.filter((x) => x.phase === 'post-async')) {
+    try {
+      const ret = d.fn();
+      if (ret && typeof (ret as Promise<unknown>).then === 'function') {
+        const settled = (ret as Promise<unknown>).catch((err) => {
+          quitObserver?.fault();
+          log.error(`post-async disposer "${d.name}" threw`, err);
+        });
+        let timer: NodeJS.Timeout | undefined;
+        let timedOut = false;
+        await Promise.race([
+          settled,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, timeoutMs);
+          }),
+        ]);
+        clearTimeout(timer);
+        if (timedOut) {
+          quitObserver?.fault();
+          log.warn(`post-async disposer "${d.name}" timed out after ${timeoutMs}ms — continuing`);
+        }
+      }
+    } catch (err) {
+      quitObserver?.fault();
+      log.error(`post-async disposer "${d.name}" threw`, err);
+    }
+  }
+}
+
+export const SHUTDOWN_HARD_KILL_GRACE_SECONDS = 20;
+
+type WatchdogSpawn = (
+  command: string,
+  args: string[],
+  options: { detached: boolean; stdio: 'ignore'; windowsHide?: boolean },
+) => {
+  unref(): void;
+  once?(event: 'error', listener: (err: Error) => void): unknown;
+};
+
+const WATCHDOG_SCRIPT_CONTENT = [
+  '// Cindy shutdown hard-kill watchdog (win32).',
+  '// Regenerated by Cindy at every app startup; safe to delete when Cindy is not running.',
+  '// Usage: wscript.exe //B //E:JScript <this file> <pid> <graceMs> <expectedExePath>',
+  '// Kills <pid> after <graceMs> ONLY if the process still exists with the same',
+  '// WMI CreationDate (captured while the arming process was provably alive) and',
+  '// the same executable path - a reused PID never matches both.',
+  'var args = WScript.Arguments;',
+  'var pid = parseInt(args(0), 10);',
+  'var graceMs = parseInt(args(1), 10);',
+  "var expectPath = ('' + args(2)).toLowerCase();",
+  '',
+  'function query() {',
+  '  try {',
+  "    var wmi = GetObject('winmgmts:{impersonationLevel=impersonate}!\\\\\\\\.\\\\root\\\\cimv2');",
+  "    var sql = 'SELECT ProcessId, ExecutablePath, CreationDate FROM Win32_Process WHERE ProcessId=' + pid;",
+  '    var rows = new Enumerator(wmi.ExecQuery(sql));',
+  '    return rows.atEnd() ? null : rows.item();',
+  '  } catch (e) {',
+  "    return null; // WMI unavailable -> never kill (fail toward 'no kill')",
+  '  }',
+  '}',
+  '',
+  'var before = query();',
+  'if (before !== null) {',
+  "  var started = '' + before.CreationDate;",
+  '  WScript.Sleep(graceMs);',
+  '  var after = query();',
+  "  if (after !== null && ('' + after.CreationDate) === started && ('' + after.ExecutablePath).toLowerCase() === expectPath) {",
+  '    try {',
+  '      after.Terminate();',
+  '    } catch (e2) {',
+  '      // already exiting / access denied -> nothing to do',
+  '    }',
+  '  }',
+  '}',
+  '',
+].join('\r\n');
+
+let _watchdogScriptPath: string | null = null;
+let _watchdogScriptPrepareFailed = false;
+
+export function prepareShutdownWatchdogScript(
+  options: { platform?: NodeJS.Platform; tmpDir?: string } = {},
+): string | null {
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'win32') return null;
+  if (_watchdogScriptPath) {
+    if (existsSync(_watchdogScriptPath)) return _watchdogScriptPath;
+    _watchdogScriptPath = null;
+  }
+  if (_watchdogScriptPrepareFailed) return null;
+  try {
+    const dir = mkdtempSync(join(options.tmpDir ?? tmpdir(), 'cindy-wd-'));
+    const scriptPath = join(dir, 'watchdog.js');
+    writeFileSync(scriptPath, WATCHDOG_SCRIPT_CONTENT);
+    _watchdogScriptPath = scriptPath;
+    return scriptPath;
+  } catch (e) {
+    _watchdogScriptPrepareFailed = true;
+    throw e;
+  }
+}
+
+let _watchdogArmed = false;
+const WATCHDOG_MAX_SPAWN_ATTEMPTS = 3;
+let _watchdogSpawnAttempts = 0;
+
+function noteWatchdogSpawnFailure(err: unknown, options: Parameters<typeof armShutdownHardKillWatchdog>[0]): void {
+  _watchdogArmed = false;
+  if (_watchdogSpawnAttempts < WATCHDOG_MAX_SPAWN_ATTEMPTS) {
+    log.warn('shutdown hard-kill watchdog process failed to start (retrying)', err);
+    armShutdownHardKillWatchdog(options);
+    return;
+  }
+  log.error(
+    `shutdown hard-kill watchdog UNAVAILABLE after ${_watchdogSpawnAttempts} spawn attempts — ` +
+      'external kill backstop ABSENT for this shutdown (continuing without it)',
+    err,
+  );
+}
+
+export function armShutdownHardKillWatchdog(
+  options: {
+    spawn?: WatchdogSpawn;
+    pid?: number;
+    platform?: NodeJS.Platform;
+    graceSeconds?: number;
+    execPath?: string;
+    tmpDir?: string;
+  } = {},
+): void {
+  if (_watchdogArmed) return;
+  if (_watchdogSpawnAttempts >= WATCHDOG_MAX_SPAWN_ATTEMPTS) return;
+  _watchdogArmed = true;
+  _watchdogSpawnAttempts += 1;
+  const spawnFn = options.spawn ?? spawn;
+  const pid = options.pid ?? process.pid;
+  const platform = options.platform ?? process.platform;
+  const graceSeconds = options.graceSeconds ?? SHUTDOWN_HARD_KILL_GRACE_SECONDS;
+  const execPath = options.execPath ?? process.execPath;
+  try {
+    const child =
+      platform === 'win32'
+        ? (() => {
+            const scriptPath = prepareShutdownWatchdogScript({
+              platform,
+              tmpDir: options.tmpDir,
+            });
+            if (!scriptPath) throw new Error('watchdog script unavailable');
+            return spawnFn(
+              `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\wscript.exe`,
+              [
+                '//B',
+                '//E:JScript',
+                scriptPath,
+                String(pid),
+                String(graceSeconds * 1000),
+                execPath,
+              ],
+              { detached: true, windowsHide: true, stdio: 'ignore' },
+            );
+          })()
+        : spawnFn(
+            '/bin/sh',
+            [
+              '-c',
+              `started="$(ps -p ${pid} -o lstart= 2>/dev/null)"; ` +
+                `[ -n "$started" ] || exit 0; ` +
+                `sleep ${graceSeconds}; ` +
+                `[ "$(ps -p ${pid} -o lstart= 2>/dev/null)" = "$started" ] && ` +
+                `ps -p ${pid} -o command= 2>/dev/null | grep -qF '${execPath.replace(/'/g, `'\\''`)}' && ` +
+                `kill -9 ${pid} 2>/dev/null`,
+            ],
+            { detached: true, stdio: 'ignore' },
+          );
+    child.once?.('error', (err) => {
+      noteWatchdogSpawnFailure(err, options);
+    });
+    child.unref();
+    log.info(`arming shutdown hard-kill watchdog: pid=${pid} grace=${graceSeconds}s`);
+  } catch (err) {
+    noteWatchdogSpawnFailure(err, options);
+  }
+}
+
+let _installed = false;
+let _isDisposing = false;
+let _disposeStarted: Promise<void> | null = null;
+
+type FatalShutdownListener = (reason: string) => void;
+const fatalShutdownListeners: FatalShutdownListener[] = [];
+
+export function onFatalShutdown(listener: FatalShutdownListener): void {
+  fatalShutdownListeners.push(listener);
+}
+
+export function isFatalShutdownReason(reason: string): boolean {
+  return reason === 'uncaughtException' || reason.startsWith('render-process-gone:');
+}
+
+function notifyFatalShutdown(reason: string): void {
+  if (!isFatalShutdownReason(reason)) return;
+  for (const listener of fatalShutdownListeners) {
+    try {
+      listener(reason);
+    } catch (err) {
+      log.warn('fatal-shutdown listener threw', err);
+    }
+  }
+}
+
+const mainRenderers = new WeakSet<Electron.WebContents>();
+const isolatedRenderers = new WeakMap<Electron.WebContents, string>();
+let currentMainRenderer: WeakRef<Electron.WebContents> | undefined;
+
+export function trackIsolatedRenderer(contents: Electron.WebContents, description: string): void {
+  isolatedRenderers.set(contents, description);
+}
+
+export function trackMainWindow(window: BrowserWindow, isQuitting: () => boolean): void {
+  const contents = window.webContents;
+  mainRenderers.add(contents);
+  currentMainRenderer = new WeakRef(contents);
+  window.on('close', () => {
+    if (isQuitting() && currentMainRenderer?.deref() === contents) currentMainRenderer = undefined;
+  });
+}
+
+function isolatedRendererDescription(contents: Electron.WebContents): string | undefined {
+  if (currentMainRenderer?.deref() === contents) return;
+  const tracked = isolatedRenderers.get(contents);
+  if (tracked) return `${tracked} render-process-gone (isolated, no shutdown)`;
+  if (mainRenderers.has(contents)) return 'retired main renderer render-process-gone (isolated, no shutdown)';
+  if (isCaptureWindowWebContents(contents)) return 'capture transport render-process-gone (isolated, no shutdown)';
+
+  let id: number;
+  let type: string;
+  try {
+    if (contents.isDestroyed()) return 'unidentified render-process-gone (isolated, no shutdown)';
+    id = contents.id;
+    type = contents.getType();
+  } catch {
+    return 'unidentified render-process-gone (isolated, no shutdown)';
+  }
+  if (isGhostSandboxWebContentsId(id)) return 'ghost sandbox render-process-gone (isolated, no shutdown)';
+  if (type === 'webview') return 'webview guest render-process-gone (isolated, no shutdown)';
+  if (isRsbNativePopupWebContentsId(id)) return 'native popup render-process-gone (isolated, no shutdown)';
+  if (isResourceUsageWebContentsId(id) || isRemoteDesktopViewer(id) || isDeviceTerminalWindow(id) || isCloudLoginWindow(id)) {
+    return 'resource usage render-process-gone (isolated, no shutdown)';
+  }
+  if (isRsbWindowWebContentsId(id)) return 'right sidebar render-process-gone (isolated, no shutdown)';
+  if (isReviewArtifactConfirmWebContentsId(id)) return 'Review artifact consent render-process-gone (isolated, access denied)';
+}
+
+function beginShutdown(timeoutMs: number, reason: string): Promise<void> {
+  if (_disposeStarted) return _disposeStarted;
+  _isDisposing = true;
+  armShutdownHardKillWatchdog();
+  log.info(`beginShutdown timeoutMs=${timeoutMs} reason=${reason}`);
+  noteShutdownBegin(reason);
+  flushMainLogSync({ enterSyncMode: true });
+  notifyFatalShutdown(reason);
+  _disposeStarted = runQuitDisposers(timeoutMs)
+    .then(() => {
+      log.info('runQuitDisposers completed');
+      noteQuitDisposersCompleted();
+      quitObserver?.completed(reason);
+    })
+    .catch((err) => {
+      quitObserver?.fault();
+      log.error('runQuitDisposers threw', err);
+    })
+    .finally(() => {
+      flushMainLogSync({ enterSyncMode: true });
+    });
+  return _disposeStarted;
+}
+
+export function isPreRunHookProtocolSkip(
+  details: Pick<Electron.Details, 'type' | 'reason' | 'exitCode' | 'name'>,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (details.type !== 'Utility' || details.name !== PRE_RUN_HOOK_UTILITY_SERVICE_NAME) {
+    return false;
+  }
+  if (platform === 'win32') {
+    return (
+      (details.reason === 'crashed' || details.reason === 'abnormal-exit') &&
+      details.exitCode === PRE_RUN_HOOK_SKIP_EXIT_CODE
+    );
+  }
+  return (
+    details.reason === 'abnormal-exit' &&
+    (details.exitCode === PRE_RUN_HOOK_SKIP_EXIT_CODE << 8 ||
+      details.exitCode === PRE_RUN_HOOK_SKIP_EXIT_CODE)
+  );
+}
+
+export function installQuitHandler(timeoutMs = 2000): void {
+  if (_installed) return;
+  _installed = true;
+
+  if (process.platform === 'win32') {
+    try {
+      prepareShutdownWatchdogScript();
+    } catch (err) {
+      log.warn('failed to pre-generate shutdown watchdog script (absent for this session)', err);
+    }
+  }
+
+  onQuit(
+    'flush-storage-data',
+    () => {
+      try {
+        session.defaultSession.flushStorageData();
+      } catch (err) {
+        log.warn('flushStorageData threw', err);
+      }
+    },
+    'post-async',
+  );
+
+  let beforeQuitExitCode: number | undefined;
+  app.on('before-quit', (e) => {
+    armShutdownHardKillWatchdog();
+    log.info('before-quit received');
+    if (_isDisposing) {
+      flushMainLogSync({ enterSyncMode: true });
+      if (beforeQuitExitCode !== undefined) e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    beforeQuitExitCode = 0;
+    void beginShutdown(timeoutMs, 'before-quit').finally(() => {
+      flushMainLogSync({ enterSyncMode: true });
+      app.exit(beforeQuitExitCode);
+    });
+  });
+
+  const shutdownSignals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM'];
+  if (process.platform === 'win32') shutdownSignals.push('SIGBREAK');
+  for (const sig of shutdownSignals) {
+    process.on(sig, () => {
+      armShutdownHardKillWatchdog();
+      log.info(`received ${sig}, gracefully shutting down`);
+      if (_isDisposing) {
+        flushMainLogSync({ enterSyncMode: true });
+        return;
+      }
+      if (app.isReady()) {
+        flushMainLogSync();
+        app.quit();
+      } else {
+        const code = sig === 'SIGINT' ? 130 : sig === 'SIGTERM' ? 143 : 131;
+        void beginShutdown(timeoutMs, `signal:${sig}`).finally(() => {
+          flushMainLogSync({ enterSyncMode: true });
+          app.exit(code);
+        });
+      }
+    });
+  }
+
+  process.on('exit', (code) => {
+    if (!_isDisposing) {
+      log.warn(`process exit without lifecycle disposal code=${code}`);
+    }
+    flushMainLogSync({ enterSyncMode: true });
+  });
+
+  process.on('uncaughtException', (err) => {
+    if (isBrokenStdioError(err)) {
+      disableDevTerminalMirror();
+      if (!brokenStdioWarningLogged) {
+        brokenStdioWarningLogged = true;
+        log.warn('disabled dev terminal log mirror after broken stdio', err);
+      }
+      return;
+    }
+    if (isTransientNetworkError(err)) {
+      log.error('ignored transient network error (no shutdown)', err);
+      broadcastTransientNetworkErrorTip(err);
+      return;
+    }
+    armShutdownHardKillWatchdog();
+    log.error('uncaughtException — shutting down', err);
+    if (_isDisposing) {
+      flushMainLogSync({ enterSyncMode: true });
+      if (beforeQuitExitCode === 0) {
+        beforeQuitExitCode = 1;
+        noteUncaughtExceptionDuringQuit();
+        notifyFatalShutdown('uncaughtException');
+      }
+      return;
+    }
+    void beginShutdown(timeoutMs, 'uncaughtException').finally(() => {
+      flushMainLogSync({ enterSyncMode: true });
+      app.exit(1);
+    });
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    log.error('unhandledRejection (continuing)', reason);
+  });
+
+  app.on('render-process-gone', (_event, webContents, details) => {
+    const isolated = isolatedRendererDescription(webContents);
+    if (isolated) {
+      log.warn(`${isolated}: reason=${details.reason} exitCode=${details.exitCode}`);
+      return;
+    }
+    armShutdownHardKillWatchdog();
+    log.error(`render-process-gone: reason=${details.reason} exitCode=${details.exitCode}`);
+    if (_isDisposing) {
+      flushMainLogSync({ enterSyncMode: true });
+      return;
+    }
+    void beginShutdown(timeoutMs, `render-process-gone:${details.reason}`).finally(() => {
+      flushMainLogSync({ enterSyncMode: true });
+      app.exit(1);
+    });
+  });
+
+  const gpuCrashTracker = createGpuCrashTracker();
+  app.on('child-process-gone', (_event, details) => {
+    const desc =
+      `child-process-gone: type=${details.type} reason=${details.reason} ` +
+      `exitCode=${details.exitCode ?? '?'}` +
+      (details.name ? ` name=${details.name}` : '') +
+      (details.serviceName ? ` serviceName=${details.serviceName}` : '');
+    if (details.reason === 'clean-exit' || details.reason === 'killed') {
+      log.info(desc);
+      return;
+    }
+    if (isPreRunHookProtocolSkip(details)) {
+      log.info(`${desc} (expected pre-run hook skip)`);
+      return;
+    }
+    log.error(desc);
+    if (details.type === 'GPU') {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed() && win.isVisible() && !win.webContents.isDestroyed()) {
+          try {
+            win.webContents.invalidate();
+          } catch {
+          }
+        }
+      }
+      const crashStatus = gpuCrashTracker.record(Date.now());
+      if (crashStatus.thresholdReached) {
+        try {
+          const armed = recordGpuCrashLoopFallback({
+            userDataDir: app.getPath('userData'),
+            appVersion: app.getVersion(),
+            crashCount: crashStatus.crashCount,
+          });
+          if (armed) {
+            log.warn(
+              `GPU process crashed ${crashStatus.crashCount} times within window — ` +
+                'armed software-rendering fallback for next restart ' +
+                '(set XDT_DISABLE_HARDWARE_ACCELERATION=0 to bypass)',
+            );
+          }
+        } catch (err) {
+          log.warn('failed to persist GPU crash-loop fallback policy', err);
+        }
+      }
+    }
+  });
+
+  if (process.platform === 'win32') {
+    const onSessionEnd = (event: Electron.WindowSessionEndEvent) => {
+      noteExpectedExit(WINDOWS_SESSION_END_REASON);
+      log.info(`session-end received reasons=${event.reasons.join(',')}`);
+      flushMainLogSync({ enterSyncMode: true });
+    };
+    for (const win of BrowserWindow.getAllWindows()) win.on('session-end', onSessionEnd);
+    app.on('browser-window-created', (_event, win) => win.on('session-end', onSessionEnd));
+  }
+
+}

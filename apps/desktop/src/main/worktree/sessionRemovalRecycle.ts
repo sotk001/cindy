@@ -1,0 +1,169 @@
+import { eq } from 'drizzle-orm';
+import { auditRegisteredWorktrees } from './recycleMaintenance';
+
+import { hasLiveSessionReference, pathKey } from './liveSessionRefs';
+import { removeWorktreeForSession } from './WorktreeManager';
+import * as store from './worktreeStore';
+import { getDbClient } from '../localDb/client/current';
+import type { DbClient } from '../localDb/client/DbClient';
+import { sessions } from '../localDb/schema';
+import { createLogger } from '../logger';
+
+const log = createLogger('sessionRemovalRecycle');
+
+export interface RecycleWorktreeForRemovedSessionOptions {
+  db?: DbClient['drizzle'];
+  isOwnerCurrent?: () => boolean;
+  scanOwners?: boolean;
+  isSessionRuntimeAlive?: (sessionId: string) => boolean | undefined;
+  recycleOwner?: (sessionId: string) => Promise<void>;
+}
+
+export function hasRegisteredWorktreeForSession(sessionId: string): boolean {
+  return store.get(sessionId) !== null;
+}
+
+export async function recycleWorktreeForRemovedSession(
+  sessionId: string,
+  options: RecycleWorktreeForRemovedSessionOptions = {},
+): Promise<void> {
+  try {
+    await recycleOwnWorktreeForRemovedSession(sessionId, options);
+  } finally {
+    if (options.scanOwners !== false) {
+      const ownerSessionIds = await findOwningWorktreeSessionIds(sessionId);
+      for (const ownerSessionId of ownerSessionIds) {
+        if (options.recycleOwner) {
+          await options.recycleOwner(ownerSessionId);
+        } else {
+          log.warn(
+            `[sessionRemovalRecycle] preserving owner ${ownerSessionId}: no runtime-close callback`,
+          );
+        }
+      }
+    }
+  }
+}
+
+async function recycleOwnWorktreeForRemovedSession(
+  sessionId: string,
+  options: Pick<RecycleWorktreeForRemovedSessionOptions, 'db' | 'isOwnerCurrent' | 'isSessionRuntimeAlive'>,
+): Promise<void> {
+  const meta = store.get(sessionId);
+  if (!meta) return;
+  if (meta.ephemeral) {
+    log.debug(
+      `[sessionRemovalRecycle] skip ephemeral worktree for session ${sessionId} (pool-managed)`,
+    );
+    return;
+  }
+  const db = options.db ?? getDbClient().drizzle;
+  const isOwnerCurrent = options.isOwnerCurrent ?? (() => true);
+  if (!isOwnerCurrent()) return;
+  const status = await readCurrentSessionStatus(sessionId, db);
+  if (meta.pendingCommit && status === 'archived') return;
+  if (status !== 'deleted' && status !== 'archived') {
+    log.info(
+      `[sessionRemovalRecycle] skip worktree recycle for session ${sessionId}: current status=${status ?? 'missing'}`,
+    );
+    return;
+  }
+  await removeWorktreeForSession(sessionId, {
+    isSessionRuntimeAlive: options.isSessionRuntimeAlive,
+    canRemove: async () => {
+      if (!isOwnerCurrent()) return false;
+      const currentStatus = await readCurrentSessionStatus(sessionId, db);
+      return currentStatus === 'deleted' || currentStatus === 'archived';
+    },
+  });
+}
+
+async function findOwningWorktreeSessionIds(sessionId: string): Promise<string[]> {
+  const row = await readSessionRecycleSnapshot(sessionId);
+  if (
+    !row ||
+    row.source === 'bot' ||
+    (row.status !== 'deleted' && row.status !== 'archived')
+  )
+    return [];
+
+  const sharedPathKeys = new Set<string>();
+  const workingDirKey = pathKey(row.workingDir);
+  const worktreePathKey = pathKey(row.worktreePath);
+  if (workingDirKey) sharedPathKeys.add(workingDirKey);
+  if (worktreePathKey) sharedPathKeys.add(worktreePathKey);
+  if (sharedPathKeys.size === 0) return [];
+
+  return store
+    .getAll()
+    .filter(
+      (owner) =>
+        !owner.ephemeral &&
+        owner.sessionId !== sessionId &&
+        hasLiveSessionReference(owner, sharedPathKeys),
+    )
+    .map((owner) => owner.sessionId);
+}
+
+interface SessionRecycleSnapshot {
+  status: string | null | undefined;
+  source: string | null | undefined;
+  workingDir: string | null;
+  worktreePath: string | null;
+}
+
+async function readSessionRecycleSnapshot(
+  sessionId: string,
+): Promise<SessionRecycleSnapshot | null> {
+  try {
+    const db = getDbClient().drizzle;
+    const [row] = await db
+      .select({
+        status: sessions.status,
+        source: sessions.source,
+        workingDir: sessions.workingDir,
+        worktreePath: sessions.worktreePath,
+      })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId));
+    return row ?? null;
+  } catch (err) {
+    log.warn(
+      `[sessionRemovalRecycle] session recycle snapshot lookup failed for ${sessionId}; preserving worktree`,
+      err instanceof Error ? err.message : String(err),
+    );
+    return null;
+  }
+}
+
+export async function isSessionStillRemovable(
+  sessionId: string,
+  db: DbClient['drizzle'] = getDbClient().drizzle,
+): Promise<boolean> {
+  const status = await readCurrentSessionStatus(sessionId, db);
+  return status === 'deleted' || status === 'archived';
+}
+
+async function readCurrentSessionStatus(
+  sessionId: string,
+  db: DbClient['drizzle'],
+): Promise<string | null> {
+  try {
+    const [row] = await db
+      .select({ status: sessions.status, source: sessions.source })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId));
+    if (row?.source === 'bot') return null;
+    return row?.status ?? null;
+  } catch (err) {
+    log.warn(
+      `[sessionRemovalRecycle] session status lookup failed for ${sessionId}; preserving worktree`,
+      err instanceof Error ? err.message : String(err),
+    );
+    return null;
+  }
+}
+
+export async function reconcileWorktreesForDeletedSessions(): Promise<void> {
+  await auditRegisteredWorktrees();
+}

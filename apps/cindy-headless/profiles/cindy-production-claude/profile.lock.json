@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "status": "frozen",
+  "profileId": "cindy-production-claude",
+  "aliases": [
+    "cindy-production-cc"
+  ],
+  "profileFile": "profile.example.json",
+  "profileFileSha256": "1f76c61ffb625d1358288a07f9b06483bf7377e888a526cca69aa2188a27e94a",
+  "profileDigest": "4b90870f15a853699b6e09af36818c6fc4ab99558921689aae1e7a0d49894c90",
+  "systemPromptDigest": "34b3d36f7a301358ac77fa65c6a1e22ba8e1eeaaa99710a92814c7f671de4cb1",
+  "agentBinaryVersion": "2.1.346",
+  "cindyUpstreamCommit": "fa3fc88d37d205ea993a67d85612fa9a5436fae5"
+}

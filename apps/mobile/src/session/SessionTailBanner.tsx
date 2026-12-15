@@ -1,0 +1,162 @@
+import { ErrorNotice, ErrorNoticeAction } from '@/components/ErrorNotice';
+import { isProviderSafetyRefusalError } from '@cindy/maker-shared/error-redaction';
+import { AgentErrorDetails } from './AgentErrorDetails';
+import { resolveMobileErrorExplain } from './chatErrorExplain';
+import { NoticeExplainButton } from './NoticeExplainSheet';
+import { localizeAgentError } from './agentErrorI18n';
+import { ReadableHistoryRecovery } from './ReadableHistoryRecovery';
+import { StyleSheet, View } from 'react-native';
+import { useTranslation } from 'react-i18next';
+import type { SessionTailBannerState } from '@/session/sessionTailBannerModel';
+import type { ErrorDiagnosisSource } from '@/session/errorDiagnosisPrompt';
+
+import { spacing } from '@/theme/tokens';
+
+export interface SessionTailBannerProps {
+  state: NonNullable<SessionTailBannerState>;
+  busy?: boolean;
+  providerId?: string | null;
+  providerName?: string | null;
+  onRecoverHistory?: () => void;
+  onDiagnose?: (error: ErrorDiagnosisSource) => void;
+  providerGroupSwitchOffer?: { label: string; onPress(): void } | null;
+  modelGroupSwitchOffer?: { label: string; onPress(): void } | null;
+  onSwitchModelAndRetry?: () => void;
+  modelSwitchedSinceRefusal?: boolean;
+  onContinue(): void;
+  onDismiss(): void;
+}
+
+export function SessionTailBanner({
+  state,
+  busy,
+  providerId,
+  providerName,
+  onContinue,
+  onDismiss,
+  onRecoverHistory,
+  onDiagnose,
+  modelGroupSwitchOffer,
+  providerGroupSwitchOffer,
+  onSwitchModelAndRetry,
+  modelSwitchedSinceRefusal,
+}: SessionTailBannerProps) {
+  const { t } = useTranslation();
+  const isInterrupted =
+    state.kind === 'interrupted' || state.continueKind === 'interrupted';
+  const namedError = state.kind === 'error-tail' && state.rawError && providerName
+    ? localizeAgentError(state.reason, null, state.rawError, undefined, undefined, {
+        providerId: state.providerId ?? providerId,
+        providerName,
+        retry: state.retryable,
+      })
+    : null;
+  const text =
+    state.kind === 'error-tail' && state.continueKind === 'error'
+      ? state.summaryKey
+        ? t(state.summaryKey)
+        : namedError?.includes(providerName ?? '\0') ? namedError : state.text
+      : t('session.tail.interrupted');
+  const errorExplain =
+    state.kind === 'error-tail' && state.rawError && !isInterrupted
+      ? resolveMobileErrorExplain(
+          {
+            message: state.rawError,
+            reason: state.reason,
+            providerId: state.providerId ?? providerId,
+            providerName,
+          },
+          t,
+        )
+      : null;
+  const isProviderSafetyRefusal =
+    state.kind === 'error-tail'
+    && state.continueKind === 'error'
+    && isProviderSafetyRefusalError(state.rawError ?? '', state.reason ?? undefined);
+  const safetyRefusalNeedsModelSwitch = isProviderSafetyRefusal && !modelSwitchedSinceRefusal;
+  const showContinue =
+    state.kind === 'interrupted'
+    || (isProviderSafetyRefusal ? Boolean(modelSwitchedSinceRefusal) : state.retryable);
+  const showSwitchModelAndRetry = safetyRefusalNeedsModelSwitch && Boolean(onSwitchModelAndRetry);
+  const effectiveProviderGroupSwitchOffer = isProviderSafetyRefusal ? null : providerGroupSwitchOffer;
+  const switchOffer = effectiveProviderGroupSwitchOffer ?? modelGroupSwitchOffer;
+  const actions = (
+    <>
+      {switchOffer ? (
+        <ErrorNoticeAction
+          primary
+          disabled={busy}
+          busy={busy}
+          label={switchOffer.label}
+          onPress={switchOffer.onPress}
+          testID={effectiveProviderGroupSwitchOffer ? "session.tailBanner.providerGroupSwitch" : "session.tailBanner.modelGroupSwitch"}
+        />
+      ) : null}
+      {showSwitchModelAndRetry && onSwitchModelAndRetry ? (
+        <ErrorNoticeAction
+          primary={!switchOffer}
+          disabled={busy}
+          busy={busy}
+          label={t('session.tail.switchModelAndRetry')}
+          onPress={onSwitchModelAndRetry}
+          testID="session.tailBanner.switchModelAndRetry"
+        />
+      ) : null}
+      {showContinue ? (
+        <ErrorNoticeAction
+          primary={!switchOffer}
+          disabled={busy}
+          busy={busy}
+          label={
+            isInterrupted || (state.kind === 'error-tail' && state.reason === 'codex_reconnect_stalled')
+              ? t('session.tail.continueTask')
+              : t('session.tail.retry')
+          }
+          onPress={onContinue}
+          testID="session.tailBanner.continue"
+        />
+      ) : null}
+      {onRecoverHistory ? (
+        <ReadableHistoryRecovery onRecover={onRecoverHistory} busy={busy} />
+      ) : null}
+    </>
+  );
+  return (
+    <ErrorNotice
+      style={styles.box}
+      testID="session.tailBanner"
+      message={text}
+      messageTestID="session.tailBanner.text"
+      description={
+        onRecoverHistory
+          ? t('session.tail.readableHistoryRecoveryDescription')
+          : undefined
+      }
+      onDismiss={onDismiss}
+      dismissLabel={t('session.tail.dismissNotice')}
+      dismissTestID="session.tailBanner.dismiss"
+      dismissDisabled={busy}
+      dismissBusy={busy}
+    >
+      {state.kind === 'error-tail' && state.rawError && !isInterrupted ? (
+        <AgentErrorDetails
+          message={state.rawError}
+          actions={actions}
+          explainButton={errorExplain ? <NoticeExplainButton content={errorExplain} /> : undefined}
+          onDiagnose={
+            onDiagnose
+              ? () => onDiagnose({ message: text, details: state.rawError ?? '', reason: state.reason })
+              : undefined
+          }
+        />
+      ) : (
+        <View style={styles.actions}>{actions}</View>
+      )}
+    </ErrorNotice>
+  );
+}
+
+const styles = StyleSheet.create({
+  box: { marginTop: spacing.sm, width: '100%' },
+  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.md },
+});

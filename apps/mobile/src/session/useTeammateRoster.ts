@@ -1,0 +1,235 @@
+import { REMOTE_DISPLAY_REUSE_MS } from '@/device-link/remoteResourceAvailability';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState } from 'react-native';
+import { useFocusEffect } from 'expo-router';
+import { useTranslation } from 'react-i18next';
+import { useAuth } from '@/auth/AuthContext';
+import { mobileDebugLog } from '@/debug/mobileDebugLog';
+import { useDeviceLinkAvailabilityState } from '@/device-link/deviceLinkStateStore';
+import { useDeviceLinkActions } from '@/device-link/useDeviceLinkActions';
+import { toDeviceListItems } from '@/device-link/devices';
+import { useRevokedDevices } from '@/device-link/revokedDevicesStore';
+import { cacheRemoteResourceHome, readRemoteResourceSnapshot } from '@/device-link/remoteResourceCache';
+import { REMOTE_RESOURCE_STARTUP_TIMEOUT_MS, readRemoteCollectionCache } from '@/device-link/remoteResourceAvailability';
+import { discoverRemoteHomeCollections, isRemoteResourcesUnsupported, remoteResourceDiscoveryTargets,
+  type RemoteHomeCollection, type RemoteResourceHostTarget } from '@/device-link/remoteResources';
+import { formatRemoteError, isAutoRecoveringRemoteError } from '@/device-link/remoteStatus';
+import { hasBotGroupCollection } from './botGroupRemote';
+import { useRemoteResourceList } from './useRemoteResourceList';
+import { createRemoteReadRecovery } from '@/device-link/remoteReadRecovery';
+import { retryRemoteSyncRead, type RemoteSyncRun, useRemoteSyncCoordinator } from '@/device-link/remoteSyncTask';
+import { startBoundedStartupRead } from './mobileHomeStartup';
+
+const NO_TARGETS: RemoteResourceHostTarget[] = [];
+export const TEAMMATE_COLLECTION_ID = 'teammates';
+
+export function useTeammateRoster(enabled = true) {
+  const { user, accountGeneration } = useAuth();
+  const { t, i18n } = useTranslation();
+  const { readDeviceList, invoke, openLink } = useDeviceLinkActions();
+  const { connectionEpoch, status, availabilityVersion: discoveryPresenceVersion } = useDeviceLinkAvailabilityState();
+  const revoked = useRevokedDevices();
+  const binding = `${user?.id ?? ''}:${accountGeneration}`;
+  const discoveryKey = JSON.stringify([binding, connectionEpoch, discoveryPresenceVersion, status, i18n.language, [...revoked]]);
+  const validatedDiscovery = useRef<string | null>(null);
+  const validatedAt = useRef(0);
+  const validatedHosts = useRef<{ key: string; at: Map<string, number> }>({ key: '', at: new Map() });
+  useEffect(() => {
+    const app = AppState.addEventListener('change', () => {
+      validatedDiscovery.current = null;
+      validatedHosts.current = { key: '', at: new Map() };
+    });
+    return () => app.remove();
+  }, []);
+  const ownerRef = useRef(binding); ownerRef.current = binding;
+  const generation = useRef(0);
+  const active = useRef(false);
+  const focusController = useRef(new AbortController());
+  const recovery = useRef<ReturnType<typeof createRemoteReadRecovery> | null>(null);
+  const lastCollections = useRef<{ binding: string; home: RemoteHomeCollection[] }>({ binding: '', home: [] });
+  const failedHosts = useRef(new Set<string>());
+  const lastCreateTargets = useRef<{ binding: string; targets: RemoteResourceHostTarget[] }>({ binding: '', targets: NO_TARGETS });
+  const lastGroupTargets = useRef<{ binding: string; targets: RemoteResourceHostTarget[] }>({ binding: '', targets: NO_TARGETS });
+  const [discovery, setDiscovery] = useState<{
+    binding: string; ready: boolean; loading: boolean; settled: boolean; targets: RemoteResourceHostTarget[]; createTargets: RemoteResourceHostTarget[];
+    groupTargets: RemoteResourceHostTarget[]; error: string | null;
+  }>({ binding: '', ready: false, loading: true, settled: false, targets: NO_TARGETS, createTargets: NO_TARGETS, groupTargets: NO_TARGETS, error: null });
+  const discover = useCallback(async (run: RemoteSyncRun) => {
+    validatedDiscovery.current = null;
+    const expected = ++generation.current;
+    const signal = focusController.current.signal;
+    const current = () => !run.isStale() && !signal.aborted && active.current && AppState.currentState === 'active'
+      && ownerRef.current === binding && generation.current === expected;
+    setDiscovery((old) => ({ ...old, loading: true }));
+    const { value: snapshot } = await startBoundedStartupRead(readRemoteResourceSnapshot(user?.id ?? ''), { home: [], items: {}, read: {} }).initial;
+    if (!current()) return;
+    let collections: RemoteHomeCollection[] = lastCollections.current.binding === binding ? lastCollections.current.home : snapshot.home;
+    if (lastCollections.current.binding !== binding) {
+      const cachedItems = snapshot.items[TEAMMATE_COLLECTION_ID]?.length ? snapshot.items[TEAMMATE_COLLECTION_ID]
+        : readRemoteCollectionCache(binding, TEAMMATE_COLLECTION_ID);
+      const previous = collections.find(collection => collection.id === TEAMMATE_COLLECTION_ID && collection.resourceKind === 'bot');
+      const hosts = new Map([...(previous?.targets ?? []), ...cachedItems.map(row => row.host)]
+        .map(host => [host.deviceId, host]));
+      if (hosts.size) collections = previous
+        ? collections.map(collection => collection === previous ? { ...collection, targets: [...hosts.values()] } : collection)
+        : [...collections, { id: TEAMMATE_COLLECTION_ID, resourceKind: 'bot', placement: 'home-scope', title: '', targets: [...hosts.values()] }];
+    }
+    const publish = (home: RemoteHomeCollection[], capabilities?: {
+      createTargets: RemoteResourceHostTarget[]; groupTargets: RemoteResourceHostTarget[];
+    }) => {
+      if (!current()) return;
+      const targets = home.find(collection => collection.id === TEAMMATE_COLLECTION_ID && collection.resourceKind === 'bot')?.targets ?? NO_TARGETS;
+      lastCollections.current = { binding, home };
+      if (capabilities) {
+        lastCreateTargets.current = { binding, targets: capabilities.createTargets };
+        lastGroupTargets.current = { binding, targets: capabilities.groupTargets };
+      }
+      const filtered = targets.filter(host => !revoked.has(host.deviceId));
+      setDiscovery(old => ({ ...old, binding, ready: true, loading: true, settled: old.binding === binding && old.settled,
+        createTargets: capabilities?.createTargets ?? (old.binding === binding ? old.createTargets : NO_TARGETS),
+        groupTargets: capabilities && (old.binding !== binding || JSON.stringify(old.groupTargets) !== JSON.stringify(capabilities.groupTargets))
+          ? capabilities.groupTargets : old.binding === binding ? old.groupTargets : NO_TARGETS,
+        targets: old.binding === binding && JSON.stringify(old.targets) === JSON.stringify(filtered) ? old.targets : filtered }));
+    };
+    publish(collections);
+    if (status === 'stopped' || status === 'connecting') return;
+    const failures: unknown[] = [];
+    let error: string | null = null;
+    let createTargets = NO_TARGETS;
+    const retryHosts = new Set(failedHosts.current);
+    const retryOnly = run.reasons.every(reason => reason === 'retry') && retryHosts.size > 0;
+    const isVisibleRefresh = run.reasons.includes('visible');
+    if (isVisibleRefresh || validatedHosts.current.key !== discoveryKey) {
+      validatedHosts.current = { key: discoveryKey, at: new Map() };
+    }
+    const nowAtStart = Date.now();
+    if (!retryOnly) failedHosts.current.clear();
+    const previousGroupTargets = lastGroupTargets.current.binding === binding ? lastGroupTargets.current.targets : NO_TARGETS;
+    let groupTargets = previousGroupTargets;
+    try {
+      if (status !== 'online') throw new Error(t('devices.resources.hostOffline'));
+      const response = await retryRemoteSyncRead({ signal, isStale: () => !current() }, readDeviceList);
+      if (!current()) return;
+      failedHosts.current.clear();
+      const devices = toDeviceListItems(response.devices, Date.now(), revoked).map((row) => ({
+        deviceId: row.device.deviceId, name: row.device.name, canOpen: row.canOpen, state: row.state,
+      }));
+      const targets = remoteResourceDiscoveryTargets(devices, collections);
+      collections = collections.map((collection) => ({ ...collection,
+        targets: collection.targets.filter((host) => targets.some((target) => target.deviceId === host.deviceId)),
+      }));
+      publish(collections);
+      const reuseTarget = (deviceId: string) => {
+        const stamp = validatedHosts.current.at.get(deviceId);
+        return !isVisibleRefresh && (retryOnly ? !retryHosts.has(deviceId)
+          : stamp !== undefined && nowAtStart - stamp < REMOTE_DISPLAY_REUSE_MS);
+      };
+      const previousCreateIds = new Set((lastCreateTargets.current.binding === binding ? lastCreateTargets.current.targets : NO_TARGETS)
+        .map(host => host.deviceId));
+      const creating = new Set([...previousCreateIds].filter(reuseTarget));
+      const selected = targets.map(target => reuseTarget(target.deviceId)
+        ? { ...target, offline: true } : target);
+      const answered = new Set<string>();
+      const advertisingGroups = new Set(previousGroupTargets.map(host => host.deviceId));
+      collections = await discoverRemoteHomeCollections(async <T,>(deviceId: string, channel: string, args?: unknown[]) => {
+        let response: T;
+        try {
+          response = await retryRemoteSyncRead({ signal, isStale: () => !current() }, async () => {
+            await openLink(deviceId);
+            return invoke<T>(deviceId, channel, args);
+          });
+        } catch (cause) {
+          if (current() && !isRemoteResourcesUnsupported(cause)) {
+            mobileDebugLog('warn', 'recovery', 'companion-roster-refresh', { source: 'computer-manifest' });
+            validatedHosts.current.at.delete(deviceId);
+            failures.push(cause);
+            if (isAutoRecoveringRemoteError(cause)) failedHosts.current.add(deviceId);
+          }
+          throw cause;
+        }
+        if (!current()) throw new Error('Remote discovery superseded');
+        return response;
+      }, selected, i18n.language, collections, (home, reply) => {
+        if (!current()) return;
+        collections = home;
+        if (!reply) { publish(home); return; }
+        const { target: { deviceId }, manifest } = reply;
+        answered.add(deviceId);
+        if (hasBotGroupCollection(manifest)) advertisingGroups.add(deviceId);
+        else advertisingGroups.delete(deviceId);
+        if (manifest?.collections.some(collection => collection.id === TEAMMATE_COLLECTION_ID
+          && collection.resourceKind === 'bot' && collection.actions?.some(action => action.id === 'open-create'))) {
+          creating.add(deviceId);
+        } else creating.delete(deviceId);
+        groupTargets = targets.filter(host => advertisingGroups.has(host.deviceId));
+        publish(home, {
+          createTargets: targets.filter(host => creating.has(host.deviceId)
+            || (!answered.has(host.deviceId) && previousCreateIds.has(host.deviceId))),
+          groupTargets,
+        });
+        if (validatedHosts.current.key === discoveryKey) validatedHosts.current.at.set(deviceId, Date.now());
+      });
+      if (!current()) return;
+      createTargets = targets.filter(host => creating.has(host.deviceId));
+      groupTargets = targets.filter(host => advertisingGroups.has(host.deviceId));
+      void cacheRemoteResourceHome(user?.id ?? '', collections);
+    } catch (cause) {
+      mobileDebugLog('warn', 'recovery', 'companion-roster-refresh', { source: 'computer-directory' });
+      error = formatRemoteError(cause); failures.push(cause);
+    }
+    if (!current()) return;
+    lastCollections.current = { binding, home: collections };
+    if (!failures.length) { validatedDiscovery.current = discoveryKey; validatedAt.current = Date.now(); recovery.current?.succeeded(); }
+    else failures.forEach(cause => recovery.current?.failed(cause));
+    const targets = collections.find((collection) => collection.id === TEAMMATE_COLLECTION_ID && collection.resourceKind === 'bot')?.targets ?? NO_TARGETS;
+    groupTargets = groupTargets.filter((host) => !revoked.has(host.deviceId));
+    lastGroupTargets.current = { binding, targets: groupTargets };
+    if (!error) lastCreateTargets.current = { binding, targets: createTargets };
+    const filtered = targets.filter(host => !revoked.has(host.deviceId));
+    setDiscovery(old => ({ binding, ready: true, loading: false, settled: true, createTargets,
+      targets: old.binding === binding && JSON.stringify(old.targets) === JSON.stringify(filtered) ? old.targets : filtered,
+      groupTargets: old.binding === binding && JSON.stringify(old.groupTargets) === JSON.stringify(groupTargets) ? old.groupTargets : groupTargets,
+      error: error ?? (failures.length ? formatRemoteError(failures[0]) : null) }));
+  }, [binding, discoveryKey, i18n.language, invoke, openLink, readDeviceList, revoked, status, t, user?.id]);
+  useEffect(() => {
+    if (!enabled || discovery.binding !== binding || !discovery.ready || discovery.settled
+      || (status !== 'stopped' && status !== 'connecting')) return;
+    const timer = setTimeout(() => {
+      setDiscovery((old) => old.binding === binding && !old.settled ? {
+        ...old, settled: true, loading: false, error: t('devices.resources.hostOffline'),
+      } : old);
+    }, REMOTE_RESOURCE_STARTUP_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [binding, discovery.binding, discovery.ready, discovery.settled, enabled, status, t]);
+  const requestDiscover = useRemoteSyncCoordinator(discover, JSON.stringify([binding, connectionEpoch, discoveryPresenceVersion, status, enabled]));
+  useFocusEffect(useCallback(() => {
+    if (!enabled) return;
+    const start = () => {
+      active.current = AppState.currentState === 'active';
+      focusController.current = new AbortController();
+      recovery.current = createRemoteReadRecovery(() => { void requestDiscover({ reason: 'retry' }); },
+        () => active.current && status === 'online' && AppState.currentState === 'active');
+      if (active.current && (validatedDiscovery.current !== discoveryKey || Date.now() - validatedAt.current >= REMOTE_DISPLAY_REUSE_MS)) void requestDiscover({ reason: 'focus' });
+    };
+    const stop = () => { active.current = false; generation.current += 1;
+      focusController.current.abort(); recovery.current?.dispose(); };
+    start();
+    const foreground = AppState.addEventListener('change', (value) => { stop(); if (value === 'active') start(); });
+    return () => { stop(); foreground.remove(); };
+  }, [connectionEpoch, discover, discoveryKey, discoveryPresenceVersion, enabled, requestDiscover, status]));
+  const ready = discovery.binding === binding && discovery.ready;
+  const list = useRemoteResourceList(TEAMMATE_COLLECTION_ID, ready ? discovery.targets : NO_TARGETS, enabled && ready);
+  const refresh = useCallback(async () => { await requestDiscover({ reason: 'visible' }); await list.refresh(); }, [requestDiscover, list.refresh]);
+  const items = list.items.filter(row => row.item.ref.kind === 'bot' && !revoked.has(row.host.deviceId)
+    && (!ready || discovery.targets.some(host => host.deviceId === row.host.deviceId)));
+  return { ...list, items,
+    isOnline: (host: RemoteResourceHostTarget) => ready && !revoked.has(host.deviceId) && list.isOnline(host),
+    targets: ready ? discovery.targets : NO_TARGETS,
+    groupTargets: ready ? discovery.groupTargets : NO_TARGETS,
+    createTargets: ready && status === 'online' ? discovery.createTargets.filter((host) => !revoked.has(host.deviceId) && list.isOnline(host)) : NO_TARGETS,
+    authoritative: ready && !discovery.loading && !list.loading && !list.syncing && status === 'online' && !discovery.error
+      && (!discovery.targets.length || (!list.error && discovery.targets.every(list.isOnline))),
+    loading: !ready || !discovery.settled || list.loading,
+    refreshing: list.refreshing,
+    error: ready ? discovery.error ?? (discovery.targets.length ? list.error : null) : null, refresh };
+}

@@ -1,0 +1,1078 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
+import i18n from '@/i18n';
+import { RemoteDesktopViewerWindow } from '../RemoteDesktopViewerWindow';
+import type { ViewerSnapshot } from '../viewerController';
+import { getToastSnapshot, toast } from '@/lib/toast';
+
+const lifecycle = vi.hoisted(() => ({
+  created: vi.fn(),
+  disposed: vi.fn(),
+  releaseInput: vi.fn(),
+  setControl: vi.fn(),
+  zoom: vi.fn(),
+  fit: vi.fn(),
+  actualSize: vi.fn(),
+  keys: vi.fn(),
+  workspaceAction: vi.fn(async () => {}),
+  resolutionModes: vi.fn(async (): Promise<unknown[]> => []),
+  fixedResolution: vi.fn(async () => {}),
+  followWindow: vi.fn(async () => {}),
+  restoreDisplay: vi.fn(async () => {}),
+  resolution: vi.fn(async () => {}),
+  settings: vi.fn(),
+  connectionRoute: vi.fn(),
+  preference: vi.fn(),
+  clipboard: vi.fn(async (_action: 'copy' | 'paste') => {}),
+  update: null as ((state: ViewerSnapshot) => void) | null,
+}));
+vi.mock('../viewerController', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../viewerController')>()),
+  DesktopViewerController: class {
+    constructor(
+      private _api: { close(generation: number): Promise<void> },
+      _root: HTMLElement,
+      update: typeof lifecycle.update,
+    ) {
+      lifecycle.created();
+      lifecycle.update = update;
+    }
+    dispose = lifecycle.disposed;
+    releaseInput = lifecycle.releaseInput;
+    setControl = lifecycle.setControl;
+    zoom = lifecycle.zoom;
+    fit = lifecycle.fit;
+    actualSize = lifecycle.actualSize;
+    keys = lifecycle.keys;
+    workspaceAction = lifecycle.workspaceAction;
+    resolutionModes = lifecycle.resolutionModes;
+    fixedResolution = lifecycle.fixedResolution;
+    followWindow = lifecycle.followWindow;
+    restoreDisplay = lifecycle.restoreDisplay;
+    resolution = lifecycle.resolution;
+    settings = lifecycle.settings;
+    connectionRoute = lifecycle.connectionRoute;
+    preference = lifecycle.preference;
+    clipboard = lifecycle.clipboard;
+    close = () => this._api.close(1);
+  },
+}));
+const fullscreen = vi.hoisted(() => ({ value: false }));
+vi.mock('@/hooks/useMacFullscreen', () => ({
+  useMacFullscreen: () => ({ isMac: true, isFullscreen: fullscreen.value }),
+}));
+vi.mock('@/components/title-bar/WindowControls', () => ({ WindowControls: () => null }));
+
+afterEach(() => {
+  fullscreen.value = false;
+  cleanup();
+  vi.clearAllMocks();
+});
+
+const clipboardNotices = ['clipboardSyncSkipped', 'clipboardSyncConflict'] as const;
+it.each(clipboardNotices)('shows %s briefly without retry', async (notice) => {
+  await i18n.changeLanguage('zh-CN');
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: () => () => {},
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus: async () => {},
+      },
+    },
+  });
+  render(<RemoteDesktopViewerWindow />);
+  await act(async () => {});
+  vi.useFakeTimers();
+  const snapshot: ViewerSnapshot = {
+    target: { deviceId: 'host', name: 'Mac' },
+    status: 'live',
+    error: null,
+    ready: true,
+    controlling: true,
+    controlPending: false,
+    closing: false,
+    displayId: 'one',
+    transport: 'direct',
+    latency: null,
+    receiveRate: null,
+    videoQuality: null,
+    settings: { fps: 30, quality: 'auto', audio: false },
+    caps: null,
+    preferences: {
+      audio: true,
+      idleTimeoutMinutes: 5,
+      privacyScreen: false,
+      hostMute: false,
+      clipboardSync: true,
+      lockOnExit: false,
+      connectionRoute: 'auto',
+    },
+    turnAvailable: null,
+    safety: { privacyActive: false, notice, clipboardProgress: null },
+    credential: null,
+    credentialBusy: false,
+    credentialNotice: null,
+    fittedDisplay: null,
+  };
+  try {
+    act(() => lifecycle.update?.(snapshot));
+    const text = i18n.t(`remoteDesktop.${notice}`);
+    expect(screen.getByText(text)).toBeDefined();
+    expect(screen.queryByRole('button', { name: i18n.t('remoteDesktop.retry') })).toBeNull();
+    expect(document.querySelector('.remote-viewer-feedback')).toBeNull();
+    expect(getToastSnapshot()).toHaveLength(1);
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    act(() => lifecycle.update?.({ ...snapshot }));
+    await act(async () => vi.advanceTimersByTimeAsync(1400));
+    expect(screen.queryByText(text)).toBeNull();
+    act(() => lifecycle.update?.({ ...snapshot }));
+    expect(getToastSnapshot()).toHaveLength(0);
+
+    const next = { ...snapshot, safety: { ...snapshot.safety, clipboardNoticeVersion: 2 } };
+    act(() => lifecycle.update?.(next));
+    expect(screen.getByText(text)).toBeDefined();
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    act(() => lifecycle.update?.({ ...next }));
+    await act(async () => vi.advanceTimersByTimeAsync(1400));
+    expect(getToastSnapshot()).toHaveLength(0);
+
+    act(() =>
+      lifecycle.update?.({
+        ...snapshot,
+        safety: { ...snapshot.safety, notice: 'clipboardSyncTooLarge' },
+      }),
+    );
+    expect(screen.getByText(i18n.t('remoteDesktop.clipboardSyncTooLarge'))).toBeDefined();
+    act(() => lifecycle.update?.({ ...snapshot, safety: { ...snapshot.safety, notice: null } }));
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    expect(getToastSnapshot()).toHaveLength(0);
+
+    act(() =>
+      lifecycle.update?.({
+        ...snapshot,
+        safety: { ...snapshot.safety, notice: 'privacyFailed' },
+      }),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.getByRole('button', { name: i18n.t('remoteDesktop.retry') })).toBeDefined();
+    expect(document.querySelector('.remote-viewer-feedback')).not.toBeNull();
+  } finally {
+    cleanup();
+    toast.dismissAll();
+    await vi.advanceTimersByTimeAsync(400);
+    vi.useRealTimers();
+  }
+});
+
+it('confirms toolbar and native exits, keeps cancellation connected, and discards stale confirmations', async () => {
+  await i18n.changeLanguage('zh-CN');
+  const close = vi.fn(async () => {});
+  let closeRequested!: (generation: number) => void;
+  let active!: (state: { generation: number; active: boolean }) => void;
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: (listener: typeof active) => {
+          active = listener;
+          return () => {};
+        },
+        onLocale: () => () => {},
+        onCloseRequested: (listener: typeof closeRequested) => {
+          closeRequested = listener;
+          return () => {};
+        },
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus: async () => {},
+        close,
+      },
+    },
+  });
+  render(<RemoteDesktopViewerWindow />);
+  await act(async () => {});
+  act(() => closeRequested(1));
+  expect(close).toHaveBeenCalledExactlyOnceWith(1);
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  close.mockClear();
+  const connected: ViewerSnapshot = {
+    target: null,
+    status: 'live',
+    error: null,
+    controlling: false,
+    controlPending: false,
+    caps: null,
+    displayId: '',
+    transport: 'direct',
+    latency: null,
+    settings: { fps: 30, quality: 'auto', audio: true },
+    ready: true,
+    preferences: {
+      audio: true,
+      idleTimeoutMinutes: 5,
+      privacyScreen: false,
+      hostMute: false,
+      clipboardSync: false,
+      lockOnExit: false,
+      connectionRoute: 'auto',
+    },
+    turnAvailable: null,
+    safety: { privacyActive: false, notice: null, clipboardProgress: null },
+    receiveRate: null,
+    videoQuality: null,
+    closing: false,
+    credential: null,
+    credentialBusy: false,
+    credentialNotice: null,
+    fittedDisplay: null,
+  };
+  for (const status of ['connecting', 'reconnecting']) {
+    act(() => lifecycle.update?.({ ...connected, ready: false, status }));
+    expect(screen.queryByRole('button', { name: i18n.t('remoteDesktop.disconnect') })).toBeNull();
+    act(() => closeRequested(1));
+    expect(close).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    close.mockClear();
+  }
+  act(() => lifecycle.update?.(connected));
+  expect(screen.queryByRole('button', { name: i18n.t('remoteDesktop.takeControl') })).toBeNull();
+  expect(screen.queryByRole('button', { name: i18n.t('remoteDesktop.releaseControl') })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '放大' }));
+  fireEvent.click(screen.getByRole('button', { name: '缩小' }));
+  fireEvent.click(screen.getByRole('button', { name: '适应窗口' }));
+  expect(lifecycle.zoom.mock.calls).toEqual([['in'], ['out']]);
+  expect(lifecycle.fit).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole('button', { name: '实际大小（1:1）' }));
+  expect(lifecycle.actualSize).toHaveBeenCalledOnce();
+  expect(
+    screen.queryByRole('button', { name: i18n.t('remoteDesktop.viewer.fullscreen') }),
+  ).toBeNull();
+  expect(screen.queryByRole('button', { name: i18n.t('remoteDesktop.disconnect') })).toBeNull();
+  act(() => closeRequested(1));
+  expect(close).not.toHaveBeenCalled();
+  expect(lifecycle.releaseInput).toHaveBeenCalled();
+  const dialog = within(screen.getByRole('alertdialog'));
+  const cancel = dialog.getByRole('button', { name: i18n.t('commonUi.confirmDialog.cancel') });
+  expect(document.activeElement).toBe(cancel);
+  fireEvent.click(cancel);
+  expect(close).not.toHaveBeenCalled();
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  act(() => {
+    closeRequested(1);
+    closeRequested(1);
+  });
+  expect(screen.getAllByRole('alertdialog')).toHaveLength(1);
+  fireEvent.click(
+    within(screen.getByRole('alertdialog')).getByRole('button', {
+      name: i18n.t('remoteDesktop.disconnect'),
+    }),
+  );
+  expect(close).toHaveBeenCalledExactlyOnceWith(1);
+  act(() => closeRequested(1));
+  act(() => active({ generation: 2, active: false }));
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  act(() => closeRequested(1));
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it('hides view-only controls and enables desktop actions only after control is confirmed', async () => {
+  await i18n.changeLanguage('zh-CN');
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: () => () => {},
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus: async () => {},
+      },
+    },
+  });
+  render(<RemoteDesktopViewerWindow />);
+  const state: ViewerSnapshot = {
+    preferences: {
+      audio: true,
+      idleTimeoutMinutes: 5,
+      privacyScreen: false,
+      hostMute: false,
+      clipboardSync: false,
+      lockOnExit: false,
+      connectionRoute: 'auto',
+    },
+    turnAvailable: null,
+    safety: { privacyActive: false, notice: null, clipboardProgress: null },
+    receiveRate: null,
+    videoQuality: null,
+    closing: false,
+    credential: null,
+    credentialBusy: false,
+    credentialNotice: null,
+    fittedDisplay: null,
+    target: { deviceId: 'host', name: 'Windows' },
+    ready: true,
+    controlling: false,
+    controlPending: false,
+    status: 'live',
+    error: null,
+    displayId: 'one',
+    transport: 'direct',
+    latency: null,
+    settings: { fps: 30, quality: 'auto', audio: false },
+    caps: {
+      version: 1,
+      enabled: true,
+      canControl: true,
+      clipboardText: true,
+      platform: 'win32',
+      displays: [],
+    },
+  };
+  await act(async () => lifecycle.update?.(state));
+  expect(screen.queryByText(i18n.t('remoteDesktop.viewOnly'))).toBeNull();
+  const openPanel = (label: string) => {
+    fireEvent.click(screen.getByRole('button', { name: label }));
+    return within(screen.getByRole('dialog', { name: label }));
+  };
+  let panel = openPanel('剪贴板');
+  expect(
+    panel.queryByRole('switch', {
+      name: i18n.t('remoteDesktop.clipboardSync'),
+    }),
+  ).toBeNull();
+  expect(panel.queryByRole('button', { name: i18n.t('remoteDesktop.takeControl') })).toBeNull();
+  const desktop = screen.getByRole('button', {
+    name: i18n.t('remoteDesktop.showDesktop'),
+  }) as HTMLButtonElement;
+  expect(desktop.disabled).toBe(true);
+  await act(async () => lifecycle.update?.({ ...state, controlPending: true }));
+  expect(panel.queryByRole('button', { name: i18n.t('remoteDesktop.takeControl') })).toBeNull();
+  const supported = {
+    ...state,
+    controlling: true,
+    caps: {
+      ...state.caps!,
+      privacyScreen: true,
+      hostMute: true,
+      clipboardSync: true,
+      lockOnExit: true,
+    },
+  };
+  await act(async () => lifecycle.update?.(supported));
+  expect(screen.queryByRole('button', { name: '剪贴板' })).toBeNull();
+  expect(screen.queryByRole('dialog', { name: '剪贴板' })).toBeNull();
+  expect(desktop.disabled).toBe(false);
+  fireEvent.click(desktop);
+  expect(lifecycle.keys).toHaveBeenLastCalledWith(['MetaLeft', 'KeyD']);
+  await act(async () =>
+    lifecycle.update?.({ ...supported, caps: { ...supported.caps, platform: 'darwin' } }),
+  );
+  fireEvent.click(desktop);
+  expect(lifecycle.keys).toHaveBeenLastCalledWith(['F11']);
+  await act(async () =>
+    lifecycle.update?.({
+      ...supported,
+      caps: { ...supported.caps, platform: 'linux', workspaceNavigation: true, omarchyMenu: true },
+    }),
+  );
+  expect(screen.queryByRole('button', { name: i18n.t('remoteDesktop.showDesktop') })).toBeNull();
+  expect(screen.queryByRole('button', { name: i18n.t('remoteDesktop.allWindows') })).toBeNull();
+  for (const action of ['workspaceLeft', 'workspaceRight', 'omarchyMenu'] as const) {
+    fireEvent.click(screen.getByRole('button', { name: i18n.t(`remoteDesktop.${action}`) }));
+    expect(lifecycle.workspaceAction).toHaveBeenLastCalledWith(action);
+  }
+  lifecycle.workspaceAction.mockRejectedValueOnce(new Error('DESKTOP_INPUT_UNSUPPORTED'));
+  fireEvent.click(screen.getByRole('button', { name: i18n.t('remoteDesktop.workspaceLeft') }));
+  expect(await screen.findByText(i18n.t('remoteDesktop.viewer.actionFailed'))).toBeDefined();
+  expect(lifecycle.keys).toHaveBeenCalledTimes(2);
+  await act(async () => lifecycle.update?.(supported));
+  panel = openPanel('安全');
+  expect(screen.queryByRole('dialog', { name: '剪贴板' })).toBeNull();
+  expect(panel.queryByRole('switch', { name: i18n.t('remoteDesktop.clipboardSync') })).toBeNull();
+  expect(
+    (
+      panel.getByRole('switch', {
+        name: i18n.t('remoteDesktop.privacyScreen'),
+      }) as HTMLButtonElement
+    ).disabled,
+  ).toBe(false);
+  expect(lifecycle.releaseInput).toHaveBeenCalled();
+  await act(async () => lifecycle.update?.({ ...supported, ready: false }));
+  panel = within(screen.getByRole('dialog', { name: '安全' }));
+  expect(
+    (
+      panel.getByRole('switch', {
+        name: i18n.t('remoteDesktop.privacyScreen'),
+      }) as HTMLButtonElement
+    ).disabled,
+  ).toBe(true);
+  expect(panel.getAllByText(i18n.t('remoteDesktop.loadingSettings'))).toHaveLength(2);
+  fireEvent.keyDown(screen.getByRole('dialog', { name: '安全' }), { key: 'Escape' });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  await waitFor(() =>
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '安全' })),
+  );
+  openPanel('安全');
+  const remotePointer = vi.fn();
+  const stage = document.getElementById('stage')!;
+  stage.addEventListener('pointerdown', remotePointer);
+  fireEvent.pointerDown(stage);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(remotePointer).not.toHaveBeenCalled();
+  stage.removeEventListener('pointerdown', remotePointer);
+  expect(lifecycle.disposed).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['direct', '电脑直连', false, true, 12.4],
+  ['relay', '服务器视频中转', true, false, 0],
+  ['screenshots', '服务器截图中转', true, false, null],
+] as const)('toggles the picture overlay for %s without changing the panel or session', async (transport, label, isFullscreen, controlling, latency) => {
+  const storageKey = 'remoteDesktop.viewer.showConnectionInfo';
+  onTestFinished(() => localStorage.removeItem(storageKey));
+  if (transport === 'relay') localStorage.setItem(storageKey, 'invalid');
+  fullscreen.value = isFullscreen;
+  await i18n.changeLanguage('zh-CN');
+  let changeLocale!: (locale: string) => void;
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: (listener: typeof changeLocale) => {
+          changeLocale = listener;
+          return () => {};
+        },
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus: async () => {},
+      },
+    },
+  });
+  const view = render(<RemoteDesktopViewerWindow />);
+  await act(async () =>
+    lifecycle.update?.({
+      preferences: {
+        audio: true,
+        idleTimeoutMinutes: 5,
+        privacyScreen: false,
+        hostMute: false,
+        clipboardSync: false,
+        lockOnExit: false,
+        connectionRoute: 'auto',
+      },
+      turnAvailable: null,
+      safety: { privacyActive: false, notice: null, clipboardProgress: null },
+      receiveRate: 142_000,
+      videoQuality: transport === 'screenshots' ? null : { decodedFps: 1.4, packetLossPercent: 0.4 },
+      closing: false,
+      credential: null,
+      credentialBusy: false,
+      credentialNotice: null,
+      fittedDisplay: null,
+      target: null,
+      ready: true,
+      controlling,
+      controlPending: false,
+      status: transport === 'screenshots' ? 'compatibility' : 'live',
+      error: null,
+      caps: null,
+      displayId: 'one',
+      transport,
+      latency,
+      settings: { fps: 30, quality: 'auto', audio: false },
+    }),
+  );
+  const toolbar = within(view.container.querySelector('header')!);
+  const overlay = () => view.container.querySelector<HTMLElement>('.remote-viewer-network-overlay');
+  const display = toolbar.getByRole('button', { name: '影音' });
+  const checkConnectionText = (surface: HTMLElement | null) => {
+    const text = surface?.textContent?.replace(/\s+/g, ' ');
+    expect(text).toContain(`${label} · 142 KB/s`);
+    if (transport === 'screenshots') {
+      expect(text).not.toMatch(/网络往返|\d+ ms|FPS|丢包/);
+    } else {
+      const roundTrip = transport === 'direct' ? '12 ms' : '0 ms';
+      expect(text).toContain(`142 KB/s · 网络往返 ${roundTrip} · 1.4 FPS · 丢包 0.4%`);
+    }
+  };
+
+  if (controlling) expect(toolbar.getByText('正在控制')).toBeDefined();
+  expect(toolbar.getByText(label)).toBeDefined();
+  expect(overlay()).toBeNull();
+  fireEvent.click(display);
+  const panel = screen.getByRole('dialog', { name: '影音' });
+  const toggle = within(panel).getByRole('switch', { name: '在画面上显示连接信息' });
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+  checkConnectionText(panel);
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute('aria-checked')).toBe('true');
+  expect(localStorage.getItem(storageKey)).toBe('true');
+  checkConnectionText(overlay());
+  if (transport === 'direct') {
+    for (const [locale, name, roundTrip, previousLabel] of [
+      ['en', 'Display & Sound', 'Round trip 12 ms', '网络往返'],
+      ['zh-CN', '影音', '网络往返 12 ms', 'Round trip'],
+    ] as const) {
+      await act(async () => changeLocale(locale));
+      for (const surface of [screen.getByRole('dialog', { name }), overlay()!]) {
+        expect(within(surface).getByText(`· ${roundTrip}`)).toBeDefined();
+        expect(surface.textContent).not.toContain(previousLabel);
+      }
+    }
+  }
+  fireEvent.keyDown(panel, { key: 'Escape' });
+  expect(screen.queryByRole('dialog', { name: '影音' })).toBeNull();
+  checkConnectionText(overlay());
+  expect(toolbar.getByText(label)).toBeDefined();
+
+  fireEvent.click(display);
+  const reopened = screen.getByRole('dialog', { name: '影音' });
+  fireEvent.click(within(reopened).getByRole('switch', { name: '在画面上显示连接信息' }));
+  expect(overlay()).toBeNull();
+  expect(localStorage.getItem(storageKey)).toBeNull();
+  checkConnectionText(reopened);
+  expect(lifecycle.created).toHaveBeenCalledTimes(1);
+  expect(lifecycle.disposed).not.toHaveBeenCalled();
+  expect(lifecycle.settings).not.toHaveBeenCalled();
+  expect(lifecycle.preference).not.toHaveBeenCalled();
+});
+
+it('announces an active privacy screen without a banner or toolbar setting markers', async () => {
+  await i18n.changeLanguage('zh-CN');
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: () => () => {},
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+      },
+    },
+  });
+  render(<RemoteDesktopViewerWindow />);
+  await act(async () =>
+    lifecycle.update?.({
+      preferences: {
+        audio: true,
+        idleTimeoutMinutes: 5,
+        privacyScreen: true,
+        hostMute: false,
+        clipboardSync: true,
+        lockOnExit: false,
+        connectionRoute: 'auto',
+      },
+      turnAvailable: null,
+      safety: { privacyActive: true, notice: null, clipboardProgress: null },
+      receiveRate: null,
+      videoQuality: null,
+      closing: false,
+      credential: null,
+      credentialBusy: false,
+      credentialNotice: null,
+      fittedDisplay: null,
+      target: null,
+      ready: true,
+      controlling: true,
+      controlPending: false,
+      status: 'live',
+      error: null,
+      caps: null,
+      displayId: 'one',
+      transport: 'direct',
+      latency: null,
+      settings: { fps: 30, quality: 'auto', audio: false },
+    }),
+  );
+  expect(document.querySelector('.remote-viewer-feedback')).toBeNull();
+  const announcement = screen.getByText(i18n.t('remoteDesktop.privacyActive'));
+  expect(announcement.getAttribute('role')).toBe('status');
+  expect(announcement.classList.contains('sr-only')).toBe(true);
+  expect(screen.queryByRole('button', { name: '剪贴板' })).toBeNull();
+  expect(screen.getByRole('button', { name: '安全' }).querySelector('span')).toBeNull();
+});
+
+it('updates translated controls without ending or recreating the viewer connection', async () => {
+  await i18n.changeLanguage('en');
+  const listeners = new Set<(locale: string) => void>();
+  const rendererReady = vi.fn(async () => {});
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onCloseRequested: () => () => {},
+        onLocale: (listener: (locale: string) => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        state: async () => ({ generation: 1 }),
+        rendererReady,
+        presentationReady: async () => {},
+      },
+    },
+  });
+  const view = render(<RemoteDesktopViewerWindow />);
+  expect(lifecycle.created).toHaveBeenCalledOnce();
+  await act(async () => {
+    for (const listener of [...listeners]) listener('zh-CN');
+  });
+  const display = screen.getByRole('button', { name: '影音' });
+  expect(display.textContent).toBe('');
+  expect(screen.queryByRole('button', { name: '剪贴板' })).toBeNull();
+  expect(screen.getByRole('button', { name: '安全' }).textContent).toBe('');
+  expect(lifecycle.disposed).not.toHaveBeenCalled();
+  expect(lifecycle.created).toHaveBeenCalledOnce();
+  expect(rendererReady).toHaveBeenCalledOnce();
+  expect(listeners.size).toBe(1);
+  view.unmount();
+  expect(lifecycle.disposed).toHaveBeenCalledOnce();
+  expect(listeners.size).toBe(0);
+});
+
+it('reveals the fullscreen toolbar from the top edge and keeps it while macOS covers the edge', async () => {
+  fullscreen.value = true;
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: () => () => {},
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus: async () => {},
+        close: async () => {},
+      },
+    },
+  });
+  const { container } = render(<RemoteDesktopViewerWindow />);
+  await act(async () => {});
+  const toolbar = container.querySelector('.remote-viewer-toolbar')!;
+  Object.defineProperty(toolbar, 'offsetHeight', { value: 60 });
+  const move = (clientY: number) => fireEvent.pointerMove(window, { clientY });
+  expect(toolbar.hasAttribute('data-revealed')).toBe(false);
+  move(4);
+  expect(toolbar.getAttribute('data-revealed')).toBe('true');
+  move(70);
+  expect(toolbar.getAttribute('data-revealed')).toBe('true');
+  move(200);
+  expect(toolbar.hasAttribute('data-revealed')).toBe(false);
+});
+it('keeps the revealed fullscreen toolbar below the macOS menu bar and titlebar', async () => {
+  const geometry = { width: 1536, availTop: 30, screenY: 0, innerWidth: 1024 };
+  const screenSpy = vi
+    .spyOn(window, 'screen', 'get')
+    .mockImplementation(
+      () => ({ width: geometry.width, availTop: geometry.availTop }) as unknown as Screen,
+    );
+  const screenYSpy = vi.spyOn(window, 'screenY', 'get').mockImplementation(() => geometry.screenY);
+  const innerWidthSpy = vi
+    .spyOn(window, 'innerWidth', 'get')
+    .mockImplementation(() => geometry.innerWidth);
+  onTestFinished(() => {
+    screenSpy.mockRestore();
+    screenYSpy.mockRestore();
+    innerWidthSpy.mockRestore();
+  });
+  fullscreen.value = true;
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: () => () => {},
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus: async () => {},
+        close: async () => {},
+      },
+    },
+  });
+  const { container } = render(<RemoteDesktopViewerWindow />);
+  await act(async () => {});
+  const toolbar = container.querySelector<HTMLElement>('.remote-viewer-toolbar')!;
+  const inset = () => toolbar.style.getPropertyValue('--remote-viewer-system-inset');
+  expect(inset()).toBe('42px');
+  geometry.screenY = 38;
+  geometry.availTop = 38;
+  geometry.innerWidth = 1536;
+  fireEvent(window, new Event('resize'));
+  expect(inset()).toBe('32px');
+});
+it('releases shortcut capture when the picture input loses focus programmatically', async () => {
+  const inputFocus = vi.fn(async () => {});
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: () => () => {},
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus,
+      },
+    },
+  });
+  const view = render(<RemoteDesktopViewerWindow />);
+  await act(async () => {});
+  const input = view.container.querySelector<HTMLTextAreaElement>('#keyboard-input')!;
+  act(() => input.focus());
+  expect(inputFocus).toHaveBeenLastCalledWith(1, true);
+  act(() => input.blur());
+  expect(inputFocus).toHaveBeenLastCalledWith(1, false);
+});
+
+it('offers native and follow window with confirmed dimensions and no separate mode list', async () => {
+  await i18n.changeLanguage('zh-CN');
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: () => () => {},
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus: async () => {},
+      },
+    },
+  });
+  lifecycle.resolutionModes.mockResolvedValue([
+    { id: 'hd', width: 1920, height: 1080, current: false },
+    { id: 'qhd', width: 2560, height: 1440, current: true, native: true },
+  ]);
+  render(<RemoteDesktopViewerWindow />);
+  const state: ViewerSnapshot = {
+    target: { deviceId: 'host', name: 'Mac' },
+    status: 'live',
+    error: null,
+    controlling: true,
+    controlPending: false,
+    caps: {
+      version: 1,
+      enabled: true,
+      canControl: true,
+      platform: 'darwin',
+      displays: [{ id: 'one', name: 'Display', width: 2560, height: 1440 }],
+      displayModes: true,
+      viewerDisplay: true,
+      viewerDisplayRestore: true,
+    },
+    displayId: 'one',
+    transport: 'direct',
+    latency: null,
+    settings: { fps: 30, quality: 'auto', audio: false },
+    ready: true,
+    preferences: {
+      audio: false,
+      idleTimeoutMinutes: 5,
+      privacyScreen: false,
+      hostMute: false,
+      clipboardSync: false,
+      lockOnExit: false,
+      connectionRoute: 'auto',
+    },
+    turnAvailable: null,
+    safety: { privacyActive: false, notice: null, clipboardProgress: null },
+    receiveRate: null,
+    videoQuality: null,
+    closing: false,
+    credential: null,
+    credentialBusy: false,
+    credentialNotice: null,
+    fittedDisplay: null,
+  };
+  await act(async () => lifecycle.update?.(state));
+  fireEvent.click(screen.getByRole('button', { name: '影音' }));
+  const panel = within(screen.getByRole('dialog', { name: '影音' }));
+  expect(panel.queryByRole('combobox', { name: '画面比例' })).toBeNull();
+  expect(panel.queryByRole('combobox', { name: '电脑分辨率' })).toBeNull();
+  expect(lifecycle.resolutionModes).not.toHaveBeenCalled();
+  const native = panel.getByRole('radio', { name: '远端原生' });
+  const follow = panel.getByRole('radio', { name: '跟随窗口' });
+  expect(native.getAttribute('aria-checked')).toBe('true');
+  expect(panel.getByText('2560 × 1440')).toBeTruthy();
+  fireEvent.click(follow);
+  expect(lifecycle.followWindow).toHaveBeenCalledOnce();
+  await act(async () => lifecycle.update?.({ ...state, fittedDisplay: { width: 1512, height: 982 } }));
+  expect(follow.getAttribute('aria-checked')).toBe('true');
+  expect(panel.getByText('1512 × 982')).toBeTruthy();
+  const button = (name: string) => panel.getByRole('button', { name });
+  expect(panel.queryByRole('switch', { name: '声音' })).toBeNull();
+  expect(panel.queryByRole('switch', { name: '被控端静音' })).toBeNull();
+  fireEvent.click(button('自定义分辨率'));
+  expect(panel.queryByRole('radio', { name: '跟随窗口' })).toBeNull();
+  fireEvent.click(button('1920 × 1080'));
+  fireEvent.click(button('返回'));
+  expect(document.activeElement).toBe(button('自定义分辨率'));
+  expect(lifecycle.fixedResolution).not.toHaveBeenCalled();
+  fireEvent.click(button('自定义分辨率'));
+  fireEvent.click(panel.getByRole('radio', { name: '16:9' }));
+  fireEvent.click(button('1920 × 1080'));
+  const width = panel.getByRole('textbox', { name: '宽度' }) as HTMLInputElement;
+  const height = panel.getByRole('textbox', { name: '高度' }) as HTMLInputElement;
+  fireEvent.change(width, { target: { value: '1600' } });
+  expect(height.value).toBe('900');
+  fireEvent.click(button('切换竖屏'));
+  expect(width.value).toBe('900');
+  expect(height.value).toBe('1600');
+  fireEvent.click(button('锁定比例'));
+  fireEvent.change(height, { target: { value: '2561' } });
+  expect(button('应用分辨率').hasAttribute('disabled')).toBe(true);
+  fireEvent.change(height, { target: { value: '1513' } });
+  expect(lifecycle.fixedResolution).not.toHaveBeenCalled();
+  await act(async () => fireEvent.click(button('应用分辨率')));
+  expect(lifecycle.fixedResolution).toHaveBeenCalledExactlyOnceWith({ width: 900, height: 1513 });
+  await act(async () =>
+    lifecycle.update?.({
+      ...state,
+      fittedDisplay: { fixed: true, width: 900, height: 1513 },
+    }),
+  );
+  expect(button('自定义 · 900 × 1513').getAttribute('aria-pressed')).toBe('true');
+  expect(panel.queryByRole('textbox', { name: '宽度' })).toBeNull();
+  expect(panel.getByText('900 × 1513')).toBeTruthy();
+  expect(panel.getByRole('radio', { name: '跟随窗口' }).getAttribute('aria-checked')).toBe('false');
+  const original = panel.getByRole('radio', { name: '远端原生' });
+  expect(original.getAttribute('aria-checked')).toBe('false');
+  fireEvent.click(original);
+  expect(lifecycle.restoreDisplay).toHaveBeenCalledOnce();
+  fireEvent.click(button('自定义 · 900 × 1513'));
+  expect(panel.getByRole('textbox', { name: '宽度' })).toBeTruthy();
+  await act(async () => lifecycle.update?.({ ...state, ready: false, controlling: false }));
+  expect(panel.queryByRole('textbox', { name: '宽度' })).toBeNull();
+  await act(async () =>
+    lifecycle.update?.({
+      ...state,
+      caps: { ...state.caps!, systemAudio: true, hostMute: true },
+    }),
+  );
+  expect(panel.getByRole('switch', { name: '声音' }).hasAttribute('disabled')).toBe(false);
+  expect(panel.getByRole('switch', { name: '被控端静音' }).hasAttribute('disabled')).toBe(false);
+  await act(async () => lifecycle.update?.({ ...state, controlling: false }));
+  expect(panel.getByRole('radio', { name: '跟随窗口' }).hasAttribute('disabled')).toBe(true);
+  await act(async () => lifecycle.update?.({ ...state, caps: { ...state.caps!, viewerDisplayRestore: false, resolutionRestore: true } }));
+  expect(panel.queryByRole('radio', { name: '跟随窗口' })).toBeNull();
+  const resolution = await panel.findByRole('combobox', { name: '电脑分辨率' });
+  expect(resolution.textContent).toBe('2560 × 1440 · 原生');
+});
+
+it('explains why a manual clipboard transfer failed and clears it on the next attempt', async () => {
+  await i18n.changeLanguage('zh-CN');
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: () => () => {},
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus: async () => {},
+      },
+    },
+  });
+  render(<RemoteDesktopViewerWindow />);
+  await act(async () =>
+    lifecycle.update?.({
+      preferences: {
+        audio: true,
+        idleTimeoutMinutes: 5,
+        privacyScreen: false,
+        hostMute: false,
+        clipboardSync: false,
+        lockOnExit: false,
+        connectionRoute: 'auto',
+      },
+      turnAvailable: null,
+      safety: { privacyActive: false, notice: null, clipboardProgress: null },
+      receiveRate: null,
+      videoQuality: null,
+      closing: false,
+      credential: null,
+      credentialBusy: false,
+      credentialNotice: null,
+      fittedDisplay: null,
+      target: { deviceId: 'host', name: 'Mac' },
+      ready: true,
+      controlling: true,
+      controlPending: false,
+      status: 'live',
+      error: null,
+      displayId: 'one',
+      transport: 'direct',
+      latency: null,
+      settings: { fps: 30, quality: 'auto', audio: false },
+      caps: {
+        version: 1,
+        enabled: true,
+        canControl: true,
+        clipboardContent: true,
+        platform: 'darwin',
+        displays: [],
+      },
+    }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: '剪贴板' }));
+  const panel = within(screen.getByRole('dialog', { name: '剪贴板' }));
+  expect(panel.queryByRole('switch', { name: i18n.t('remoteDesktop.clipboardSync') })).toBeNull();
+  expect(panel.queryByText(i18n.t('remoteDesktop.viewer.clipboardShortcutHint'))).toBeNull();
+  const paste = panel.getByRole('button', { name: i18n.t('remoteDesktop.paste') });
+  lifecycle.clipboard.mockRejectedValueOnce(new Error('CLIPBOARD_UNSUPPORTED'));
+  fireEvent.click(paste);
+  expect(lifecycle.clipboard).toHaveBeenCalledWith('paste');
+  const unsupported = i18n.t('remoteDesktop.viewer.clipboardUnsupported');
+  await waitFor(() => expect(screen.getByText(unsupported)).toBeDefined());
+  fireEvent.click(paste);
+  await waitFor(() => expect(screen.queryByText(unsupported)).toBeNull());
+  let failEarlier!: (error: Error) => void;
+  lifecycle.clipboard.mockImplementationOnce(
+    () =>
+      new Promise<void>((_resolve, reject) => {
+        failEarlier = reject;
+      }),
+  );
+  fireEvent.click(paste);
+  fireEvent.click(panel.getByRole('button', { name: i18n.t('remoteDesktop.copy') }));
+  await act(async () => failEarlier(new Error('CLIPBOARD_UNSUPPORTED')));
+  expect(screen.queryByText(unsupported)).toBeNull();
+  lifecycle.clipboard.mockRejectedValueOnce(new Error('DESKTOP_STOPPED'));
+  await act(async () => fireEvent.click(paste));
+  expect(screen.queryByText(i18n.t('remoteDesktop.viewer.clipboardPasteFailed'))).toBeNull();
+});
+
+it('switches connection route from Display & Sound and explains when relay has no TURN server', async () => {
+  await i18n.changeLanguage('zh-CN');
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: () => () => {},
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus: async () => {},
+      },
+    },
+  });
+  render(<RemoteDesktopViewerWindow />);
+  const base: ViewerSnapshot = {
+    preferences: {
+      audio: true,
+      idleTimeoutMinutes: 5,
+      privacyScreen: false,
+      hostMute: false,
+      clipboardSync: false,
+      lockOnExit: false,
+      connectionRoute: 'auto',
+    },
+    turnAvailable: null,
+    safety: { privacyActive: false, notice: null, clipboardProgress: null },
+    receiveRate: null,
+    videoQuality: null,
+    closing: false,
+    credential: null,
+    credentialBusy: false,
+    credentialNotice: null,
+    fittedDisplay: null,
+    target: { deviceId: 'host', name: 'Mac' },
+    ready: true,
+    controlling: false,
+    controlPending: false,
+    status: 'live',
+    error: null,
+    displayId: 'one',
+    transport: 'direct',
+    latency: null,
+    settings: { fps: 30, quality: 'auto', audio: false },
+    caps: null,
+  };
+  await act(async () => lifecycle.update?.(base));
+  fireEvent.click(screen.getByRole('button', { name: '影音' }));
+  const panel = within(screen.getByRole('dialog', { name: '影音' }));
+  expect(
+    panel.getByRole('button', { name: i18n.t('remoteDesktop.viewer.connectionRouteHint') }),
+  ).toBeDefined();
+  fireEvent.click(panel.getByRole('radio', { name: i18n.t('remoteDesktop.viewer.routeRelay') }));
+  expect(lifecycle.connectionRoute).toHaveBeenCalledExactlyOnceWith('relay');
+  await act(async () =>
+    lifecycle.update?.({
+      ...base,
+      preferences: { ...base.preferences, connectionRoute: 'relay' },
+      turnAvailable: false,
+    }),
+  );
+  expect(
+    panel.getByText(i18n.t('remoteDesktop.viewer.connectionRouteRelayUnavailable')),
+  ).toBeDefined();
+});
+
+it('offers only pasting text in a 代输入 window view, and explains a paste shortcut that failed', async () => {
+  await i18n.changeLanguage('zh-CN');
+  Object.assign(window, {
+    electronAPI: {
+      remoteDesktopViewer: {
+        onActive: () => () => {},
+        onLocale: () => () => {},
+        onCloseRequested: () => () => {},
+        state: async () => ({ generation: 1 }),
+        rendererReady: async () => {},
+        presentationReady: async () => {},
+        inputFocus: async () => {},
+      },
+    },
+  });
+  render(<RemoteDesktopViewerWindow />);
+  const snapshot: ViewerSnapshot = {
+    preferences: {
+      audio: true, idleTimeoutMinutes: 5, privacyScreen: false, hostMute: false, clipboardSync: true,
+      lockOnExit: false, connectionRoute: 'auto',
+    },
+    turnAvailable: null,
+    safety: { privacyActive: false, notice: null, clipboardProgress: null },
+    receiveRate: null,
+    videoQuality: null,
+    closing: false,
+    credential: null,
+    credentialBusy: false,
+    credentialNotice: null,
+    fittedDisplay: null,
+    target: { deviceId: 'host', name: 'Mac', handoff: 'req1' },
+    window: { app: 'Google Chrome' },
+    ready: true,
+    controlling: true,
+    controlPending: false,
+    status: 'live',
+    error: null,
+    displayId: 'one',
+    transport: 'direct',
+    latency: null,
+    settings: { fps: 30, quality: 'auto', audio: false },
+    caps: { version: 1, enabled: true, canControl: true, platform: 'darwin', displays: [], handoffWindow: true },
+  };
+  await act(async () => lifecycle.update?.(snapshot));
+  fireEvent.click(screen.getByRole('button', { name: '剪贴板' }));
+  const panel = within(screen.getByRole('dialog', { name: '剪贴板' }));
+  expect(panel.queryByRole('switch', { name: i18n.t('remoteDesktop.clipboardSync') })).toBeNull();
+  expect(panel.queryByRole('button', { name: i18n.t('remoteDesktop.copy') })).toBeNull();
+  expect(panel.queryByText(i18n.t('remoteDesktop.viewer.clipboardShortcutHint'))).toBeNull();
+  fireEvent.click(panel.getByRole('button', { name: i18n.t('remoteDesktop.paste') }));
+  expect(lifecycle.clipboard).toHaveBeenCalledWith('paste');
+  await act(async () => lifecycle.update?.({ ...snapshot, pasteFailure: { code: 'CLIPBOARD_EMPTY', attempt: 1 } }));
+  await waitFor(() => expect(screen.getByText(i18n.t('remoteDesktop.viewer.clipboardEmpty'))).toBeDefined());
+});

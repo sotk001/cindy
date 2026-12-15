@@ -1,0 +1,183 @@
+import type { CreatePluginPageTask, UpdatePluginPageTask } from '@cindy/plugin-protocol';
+export type { PluginPageTaskView } from '@cindy/plugin-protocol';
+import type { MessageSourcePluginRelay } from '@cindy/maker-shared/message-source';
+import type { PluginMessageAttachment } from './pluginAttachments.js';
+export type PluginTaskMessageRelay = MessageSourcePluginRelay;
+export interface PluginTaskRoute {
+  agentDeviceId?: string;
+  agentKind: 'cc' | 'codex' | 'pi' | 'acp';
+  providerId: string;
+  model: string;
+  effort: string;
+  fastMode: boolean | 'ultrafast';
+  modelGroup?: string;
+}
+export function isPluginTaskAgentDeviceId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value) && value !== 'local';
+}
+
+export interface PluginTaskSavedModelRoute {
+  agentKind?: string | null;
+  providerId?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  fastMode?: boolean | 'ultrafast' | null;
+  modelGroup?: string | null;
+  agentDeviceId?: string | null;
+}
+
+function normalizedSavedModelRoute(route: PluginTaskSavedModelRoute): string {
+  const agentKind = route.agentKind === 'claude-code' ? 'cc' : route.agentKind ?? '';
+  const fastMode = route.fastMode === 'ultrafast' ? 'ultrafast' : route.fastMode === true ? 'fast' : '';
+  return JSON.stringify([agentKind, route.providerId ?? '', route.model ?? '', route.effort ?? '', fastMode, route.modelGroup ?? '']);
+}
+
+export function isUnchangedSavedRemotePluginTaskRoute(
+  previous: PluginTaskSavedModelRoute | null | undefined,
+  next: PluginTaskSavedModelRoute | null | undefined,
+): boolean {
+  if (!previous || !next) return false;
+  if (!isPluginTaskAgentDeviceId(next.agentDeviceId) || previous.agentDeviceId !== next.agentDeviceId) return false;
+  if (!previous.agentKind || !previous.providerId || !previous.model) return false;
+  return normalizedSavedModelRoute(previous) === normalizedSavedModelRoute(next);
+}
+export const PLUGIN_TASK_PERMISSION_MODES = ['ask', 'auto', 'bypassPermissions'] as const;
+export type PluginTaskPermissionMode = (typeof PLUGIN_TASK_PERMISSION_MODES)[number];
+export function isPluginTaskPermissionMode(value: unknown): value is PluginTaskPermissionMode {
+  return typeof value === 'string' && (PLUGIN_TASK_PERMISSION_MODES as readonly string[]).includes(value);
+}
+export type PluginTaskRunStatus =
+  | 'queued'
+  | 'running'
+  | 'stopping'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+  | 'reconciling';
+export interface PluginTaskView {
+  taskId: string;
+  title: string;
+  status: 'active' | 'archived' | 'deleted';
+  revision: number;
+  resolvedConfig: PluginTaskRoute;
+  workingDir?: string;
+  workspaceKind?: 'project' | 'dialogue';
+  permissionMode?: string;
+  planModeEnabled?: boolean;
+  hidden?: boolean;
+}
+export interface PluginBackgroundTask {
+  taskId: string;
+  title: string;
+  status: 'active' | 'archived';
+  updatedAt: number;
+  running: boolean;
+}
+export interface PluginTaskRun {
+  runId: string;
+  taskId: string;
+  inputMessageId: string;
+  status: PluginTaskRunStatus;
+  acceptedAt: number;
+  invocationId?: string;
+  acceptedConfig: PluginTaskRoute;
+  execution?: { instanceId: string; generation: number };
+  inputClientIds?: string[];
+  outputMessageId?: string;
+  completedAt?: number;
+  error?: string;
+  usage: { status: 'unavailable'; reason: string };
+  preview?: { text: string };
+  followUps?: { tasks: number; until?: number };
+  followUpOf?: string;
+}
+export const PLUGIN_TASK_FOLLOW_UP_MS = 7 * 24 * 60 * 60_000;
+export const PLUGIN_TASK_RUN_PREVIEW_MAX_CHARS = 32_768;
+export interface PluginTeamPlan {
+  concurrency: number | null;
+  task?: string;
+  items: Array<{label: string; workingDir: string; route: PluginTaskRoute; task?: string}>;
+}
+export const PLUGIN_TEAM_WORKER_PERMISSION_MODES = ['auto', 'bypassPermissions'] as const;
+export type PluginTeamWorkerPermissionMode = (typeof PLUGIN_TEAM_WORKER_PERMISSION_MODES)[number];
+export function isPluginTeamWorkerPermissionMode(value: unknown): value is PluginTeamWorkerPermissionMode {
+  return value === 'auto' || value === 'bypassPermissions';
+}
+export const PLUGIN_TEAM_PLAN_MAX_JSON_CHARS = 1_048_576;
+export const PLUGIN_TASK_RECEIPT_MAX_JSON_CHARS = PLUGIN_TEAM_PLAN_MAX_JSON_CHARS + 65_536;
+export function isPluginTeamPlanWithinBudget(plan: unknown): boolean {
+  try {
+    const json = JSON.stringify(plan);
+    return typeof json === 'string' && json.length <= PLUGIN_TEAM_PLAN_MAX_JSON_CHARS;
+  } catch { return false; }
+}
+export interface PluginImProjectOverride {
+  route?: PluginTaskRoute;
+  permissionMode?: PluginTaskPermissionMode;
+  permissionGrant?: string;
+}
+export const PLUGIN_IM_CONVERSATION_LABEL_MAX_CHARS = 120;
+export type PluginTaskRequest = (
+  | ({ type: 'tasks-request'; kind: 'createPage' } & CreatePluginPageTask)
+  | ({ type: 'tasks-request'; kind: 'updatePage' } & UpdatePluginPageTask)
+  | { type: 'tasks-request'; kind: 'capabilities' | 'models' | 'imProjects' }
+  | { type: 'tasks-request'; kind: 'imProjectConfig'; imProject: string }
+  | {
+      type: 'tasks-request';
+      kind: 'confirmImPermission';
+      imProject: string;
+      permissionMode: PluginTaskPermissionMode;
+      conversation: { label: string; kind: 'group' | 'direct' };
+    }
+  | { type: 'tasks-request'; kind: 'followImProject'; taskId: string; expectedRevision: number; imProject: string; imOverride?: PluginImProjectOverride }
+  | { type: 'tasks-request'; kind: 'setModel'; taskId: string; expectedRevision: number; route: PluginTaskRoute | 'plugin-default' }
+  | {
+      type: 'tasks-request';
+      kind: 'create';
+      callId?: string;
+      requestKey: string;
+      title?: string;
+      autoTitle?: boolean;
+      imProject?: string;
+      imOverride?: PluginImProjectOverride;
+      route?: PluginTaskRoute;
+      permissionMode?: PluginTaskPermissionMode;
+      isolatedWorkspace?: boolean;
+      hidden?: boolean;
+    }
+  | { type: 'tasks-request'; kind: 'setHidden'; taskId: string; hidden: boolean }
+  | { type: 'tasks-request'; kind: 'open'; taskId: string }
+  | { type: 'tasks-request'; kind: 'archive'; taskId: string }
+  | { type: 'tasks-request'; kind: 'list'; after?: string; limit?: number }
+  | { type: 'tasks-request'; kind: 'get'; taskId: string }
+  | { type: 'tasks-request'; kind: 'startTeam'; taskId: string; workerPermissionMode?: PluginTeamWorkerPermissionMode }
+  | { type: 'tasks-request'; kind: 'getTeam'; taskId: string; includeArchived?: boolean }
+  | { type: 'tasks-request'; kind: 'setTeamPlan'; taskId: string; plan: PluginTeamPlan }
+  | { type: 'tasks-request'; kind: 'releaseWorker'; taskId: string; workerId: string; completedAt: number }
+  | { type: 'tasks-request'; kind: 'requestWriteAccess'; taskId: string; mode?: 'acceptEdits' | 'auto' | 'bypassPermissions' }
+  | { type: 'tasks-request'; kind: 'readMessages'; taskId: string; progressForRun?: string; after?: string; limit?: number }
+  | {
+      type: 'tasks-request';
+      kind: 'send';
+      taskId: string;
+      requestKey: string;
+      expectedRevision: number;
+      text: string;
+      context?: string;
+      attachments?: PluginMessageAttachment[];
+      contextAttachments?: PluginMessageAttachment[];
+      invocationId?: string;
+      relay?: PluginTaskMessageRelay;
+      followUps?: true;
+    }
+  | { type: 'tasks-request'; kind: 'getRun'; runId: string }
+  | { type: 'tasks-request'; kind: 'listRuns'; taskId: string; after?: string; limit?: number }
+  | { type: 'tasks-request'; kind: 'cancel'; runId: string; requestKey: string }
+) & { mobilePageId?: string };
+export type PluginTaskResult =
+  | { ok: true; data: unknown }
+  | {
+      ok: false;
+      error: { code: string; message: string; retryable: boolean };
+    };

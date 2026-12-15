@@ -1,0 +1,179 @@
+import { isByokProviderId } from '@cindy/model-providers';
+import { AgentStartupStoppedError, PiByomRouteAbsentError } from '@cindy/maker-core';
+import type { IpcErrorCode } from '../../shared/ipc-errors.js';
+
+export type ColdPiRehydrationFailureCategory =
+  | 'session-lookup-failed'
+  | 'session-row-missing'
+  | 'not-local-pi'
+  | 'native-session-missing'
+  | 'working-dir-missing'
+  | 'working-dir-probe-failed'
+  | 'session-options-failed'
+  | 'bootstrap-failed'
+  | 'runtime-not-live'
+  | 'unknown';
+
+export interface ColdPiRehydrationFailure {
+  category: ColdPiRehydrationFailureCategory;
+  reason: string;
+  detail: string;
+}
+
+const REASON_MAX_LENGTH = 240;
+const DETAIL_MAX_LENGTH = 120;
+
+export class ColdPiRehydrationError extends Error {
+  readonly detail: string;
+
+  constructor(
+    readonly category: ColdPiRehydrationFailureCategory,
+    message: string,
+    options?: { cause?: unknown; detail?: string },
+  ) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
+    this.name = 'ColdPiRehydrationError';
+    this.detail = redactLocalPaths(
+      options?.detail ?? (options?.cause === undefined ? message : describeCauseForIpc(options.cause)),
+    );
+  }
+}
+
+export async function describeMissingColdPiConnection(input: {
+  error: unknown;
+  currentProviderId: string | null | undefined;
+  providers: readonly { id: string }[];
+  providerExists: (id: string) => Promise<boolean>;
+  applyingOnSend?: boolean;
+}): Promise<{ category: string; detail: string } | null> {
+  const { error, currentProviderId } = input;
+  if (!(error instanceof ColdPiRehydrationError) || error.category !== 'bootstrap-failed') return null;
+  const cause = error.cause instanceof AgentStartupStoppedError ? error.cause.cause : error.cause;
+  if (!(cause instanceof PiByomRouteAbsentError) || cause.providerId !== currentProviderId ||
+      !currentProviderId || !/^[a-z0-9_-]{1,40}$/.test(currentProviderId) ||
+      isByokProviderId(currentProviderId) || input.providers.some(provider => provider.id === currentProviderId)) return null;
+  const exists = await input.providerExists(currentProviderId).catch(() => undefined);
+  if (exists !== false) return null;
+  return {
+    category: 'current-provider-missing',
+    detail: `the previous model connection '${currentProviderId}' is missing on this computer` +
+      (input.applyingOnSend ? '; the message was not sent' : ''),
+  };
+}
+
+export function sanitizeColdPiRehydrationReason(raw: unknown): string {
+  const text = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : String(raw ?? '');
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  if (!singleLine) return 'no error detail';
+  return singleLine.length > REASON_MAX_LENGTH
+    ? `${singleLine.slice(0, REASON_MAX_LENGTH - 1)}…`
+    : singleLine;
+}
+
+export function describeCauseForIpc(cause: unknown): string {
+  if (cause instanceof Error) {
+    const code = (cause as { code?: unknown }).code;
+    const name = cause.name && cause.name !== 'Error' ? cause.name : 'Error';
+    return typeof code === 'string' && code ? `${name} ${code}` : name;
+  }
+  if (cause === null || cause === undefined) return 'no error detail';
+  return `non-error ${typeof cause}`;
+}
+
+export function redactLocalPathText(text: string): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  return singleLine
+    .replace(/~[\\/][^\s'"`<>|]*/g, '<path>')
+    .replace(/(?:[A-Za-z]:)?[\\/](?:[^\s'"`<>|]+[\\/])+[^\s'"`<>|]*/g, '<path>');
+}
+
+export function redactLocalPaths(text: string): string {
+  const redacted = redactLocalPathText(text) || 'no error detail';
+  return redacted.length > DETAIL_MAX_LENGTH
+    ? `${redacted.slice(0, DETAIL_MAX_LENGTH - 1)}…`
+    : redacted;
+}
+
+export function describeColdPiRehydrationFailure(error: unknown): ColdPiRehydrationFailure {
+  if (error instanceof ColdPiRehydrationError) {
+    return {
+      category: error.category,
+      reason: sanitizeColdPiRehydrationReason(error),
+      detail: error.detail,
+    };
+  }
+  return {
+    category: 'unknown',
+    reason: sanitizeColdPiRehydrationReason(error),
+    detail: redactLocalPaths(describeCauseForIpc(error)),
+  };
+}
+
+export function coldPiRehydrationFailureMessage(failure: ColdPiRehydrationFailure): string {
+  return `Pi current runtime could not be verified (${failure.category}: ${failure.detail}); runtime selection was not changed`;
+}
+
+export interface ColdPiRehydrationFailureContext {
+  sessionId: string;
+  fromModel: string | null;
+  toModel: string;
+  currentProviderId: string | null | undefined;
+  nextProviderId: string | null | undefined;
+}
+
+export interface ColdPiRehydrationFailureReporterDeps {
+  log: { warn(...args: unknown[]): void };
+  throwIpcError: (code: IpcErrorCode, message: string) => never;
+  errorCode: IpcErrorCode;
+}
+
+export interface ColdPiRehydrationFailureLoggerDeps {
+  log: { warn(...args: unknown[]): void };
+}
+
+export const COLD_PI_REHYDRATION_FAILURE_LOG_MESSAGE =
+  'set-model: cold Pi runtime rehydration failed; runtime selection unchanged';
+
+export const COLD_PI_REHYDRATION_DEGRADED_LOG_MESSAGE =
+  'set-model: cold Pi window verification degraded; continuing with the selected route';
+
+function logColdPiRehydrationFields(
+  log: { warn(...args: unknown[]): void },
+  message: string,
+  context: ColdPiRehydrationFailureContext,
+  failure: ColdPiRehydrationFailure,
+): void {
+  log.warn(message, {
+    sessionId: context.sessionId,
+    category: failure.category,
+    reason: failure.reason,
+    detail: failure.detail,
+    fromModel: context.fromModel,
+    toModel: context.toModel,
+    currentProviderId: context.currentProviderId,
+    nextProviderId: context.nextProviderId,
+  });
+}
+
+export function logColdPiRehydrationFailure(
+  deps: ColdPiRehydrationFailureLoggerDeps,
+  context: ColdPiRehydrationFailureContext,
+  error: unknown,
+): void {
+  logColdPiRehydrationFields(
+    deps.log,
+    COLD_PI_REHYDRATION_DEGRADED_LOG_MESSAGE,
+    context,
+    describeColdPiRehydrationFailure(error),
+  );
+}
+
+export function reportColdPiRehydrationFailure(
+  deps: ColdPiRehydrationFailureReporterDeps,
+  context: ColdPiRehydrationFailureContext,
+  error: unknown,
+): never {
+  const failure = describeColdPiRehydrationFailure(error);
+  logColdPiRehydrationFields(deps.log, COLD_PI_REHYDRATION_FAILURE_LOG_MESSAGE, context, failure);
+  return deps.throwIpcError(deps.errorCode, coldPiRehydrationFailureMessage(failure));
+}

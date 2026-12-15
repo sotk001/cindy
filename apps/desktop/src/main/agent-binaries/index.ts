@@ -1,0 +1,797 @@
+import { createPiKernelManager, type PiKernelManager } from './pi-kernel-manager.js';
+
+import path from 'node:path';
+import { app, BrowserWindow } from 'electron';
+
+import { createBinaryProvisioner } from './factory.js';
+import { isBinaryVersionNotOlder, normalizeBinaryVersion, probeBinaryVersion } from './binary-version-probe.js';
+import { findDevBinary } from './dev-fallback.js';
+import { readCachedBinaryStatus } from './binaryStatus.js';
+import {
+  findCachedLinuxRuntimeFallbackBinary,
+  findUsableLinuxRuntimeFallbackBinary,
+  prepareLinuxRuntimeFallback,
+} from './linux-runtime-fallback.js';
+import { getVendorAsset } from './manifest.js';
+import {
+  fetchManifest,
+  getCachedManifest,
+  getPlatformKey,
+  type Manifest,
+} from '../manifestService.js';
+import { ProgressNormalizer } from '../updateProgressNormalizer.js';
+import { createDownloadProgressReporter } from '../downloader/progressReporter.js';
+import { createLogger } from '../logger.js';
+import { consumeStartupBinaryUpdateMarker, type StartupBinaryUpdateScope } from './startup-update.js';
+import { clearPreparedBinaryDownloads, hasPreparedBinaryDownload } from './download-cache.js';
+
+let startupUpdateScope: StartupBinaryUpdateScope | undefined;
+
+function resolveUpdateCheck(kind: AgentBinaryKind, checkForUpdates?: boolean): boolean {
+  startupUpdateScope ??= app.isPackaged
+    && consumeStartupBinaryUpdateMarker(app.getPath('userData'), app.getVersion());
+  if (checkForUpdates !== undefined) return checkForUpdates;
+  return Array.isArray(startupUpdateScope) && startupUpdateScope.includes(kind);
+}
+
+const LINUX_CDN_LEG_TIMEOUT_MS = 180_000;
+
+const LINUX_SHARED_STARTUP_DEADLINE_MS = 5 * 60_000;
+
+const LINUX_FALLBACK_RESERVE_MS = 60_000;
+
+const LINUX_PEEK_MANIFEST_PROBE_TIMEOUT_MS = 3_000;
+
+let peekManifestProbe: Promise<Manifest | null> | null = null;
+
+let skipCdnUntilNextProbeSuccess = false;
+
+let lastPeekProbeStartMs = 0;
+
+function probeManifestForPeek(): Promise<Manifest | null> {
+  if (peekManifestProbe) return peekManifestProbe;
+  lastPeekProbeStartMs = Date.now();
+  const probe = fetchManifest(LINUX_PEEK_MANIFEST_PROBE_TIMEOUT_MS).then(
+    (manifest) => {
+      skipCdnUntilNextProbeSuccess = manifest === null;
+      return manifest;
+    },
+    () => {
+      skipCdnUntilNextProbeSuccess = true;
+      return null;
+    },
+  );
+  peekManifestProbe = probe;
+  return probe;
+}
+
+function resetPeekManifestProbe(): void {
+  peekManifestProbe = null;
+}
+
+const linuxRoundStartBySignal = new WeakMap<object, number>();
+
+function linuxCdnBudgetForSignal(sharedSignal: AbortSignal | undefined): number {
+  if (!sharedSignal) return LINUX_CDN_LEG_TIMEOUT_MS;
+  const now = Date.now();
+  let roundStart = linuxRoundStartBySignal.get(sharedSignal);
+  if (roundStart === undefined) {
+    roundStart = now;
+    linuxRoundStartBySignal.set(sharedSignal, roundStart);
+  }
+  const elapsedMs = now - roundStart;
+  const remainingMs = LINUX_SHARED_STARTUP_DEADLINE_MS - elapsedMs;
+  if (remainingMs <= LINUX_FALLBACK_RESERVE_MS) return 0;
+  return Math.min(LINUX_CDN_LEG_TIMEOUT_MS, remainingMs - LINUX_FALLBACK_RESERVE_MS);
+}
+
+const log = createLogger('agent-binaries');
+
+import type { DownloadProgress } from '../../shared/downloadProgress.js';
+import type {
+  BinaryProvisioner,
+  BinaryDownloadProgressPayload,
+  CachedBinaryStatus,
+  HotUpdateResult,
+  PrepareOpts,
+  PrepareResult,
+  ReadyBinaryChangeEvent,
+  VendorKey,
+  VendorRuntimeState,
+} from './types.js';
+
+export type AgentBinaryKind = 'claude-code' | 'codex' | 'pi';
+
+interface AgentBinaryConfig {
+  vendorKey: VendorKey;
+  manifestField: string;
+  installSubdir: string;
+  binaryName: string;
+  devBinDir: string;
+  devBinaryName?: string;
+  vendorTag: VendorKey;
+  artifactKind: 'gz' | 'tar-gz-dir';
+  optionalAsset?: boolean;
+  preserveLocalVersion?: boolean;
+}
+
+const CONFIG: Record<AgentBinaryKind, AgentBinaryConfig> = {
+  'claude-code': {
+    vendorKey: 'claude',
+    manifestField: 'claudeCode',
+    installSubdir: 'claude-code',
+    binaryName: process.platform === 'win32' ? 'claude.exe' : 'claude',
+    devBinDir: 'claude-code-bin',
+    vendorTag: 'claude',
+    artifactKind: 'gz',
+    preserveLocalVersion: true,
+  },
+  codex: {
+    vendorKey: 'codex',
+    manifestField: 'codexPackage',
+    installSubdir: 'codex-package',
+    binaryName: path.join('bin', process.platform === 'win32' ? 'codex.exe' : 'codex'),
+    devBinDir: 'codex-package-bin',
+    devBinaryName: path.join('bin', process.platform === 'win32' ? 'codex.exe' : 'codex'),
+    vendorTag: 'codex',
+    artifactKind: 'tar-gz-dir',
+    preserveLocalVersion: true,
+  },
+  pi: {
+    vendorKey: 'pi',
+    manifestField: 'pi',
+    installSubdir: 'pi',
+    binaryName: process.platform === 'win32' ? 'pi.exe' : 'pi',
+    devBinDir: 'pi-bin',
+    vendorTag: 'pi',
+    artifactKind: 'tar-gz-dir',
+    optionalAsset: true,
+    preserveLocalVersion: true,
+  },
+};
+
+const baseProvisioners = new Map<AgentBinaryKind, BinaryProvisioner>();
+
+function getBase(kind: AgentBinaryKind): BinaryProvisioner {
+  let base = baseProvisioners.get(kind);
+  if (!base) {
+    const cfg = CONFIG[kind];
+    base = createBinaryProvisioner({
+      vendorKey: cfg.vendorKey,
+      manifestField: cfg.manifestField,
+      installSubdir: cfg.installSubdir,
+      artifact: { kind: cfg.artifactKind, binaryName: cfg.binaryName },
+      optionalAsset: cfg.optionalAsset,
+      localVersionResolver: cfg.preserveLocalVersion ? probeBinaryVersion : undefined,
+    });
+    baseProvisioners.set(kind, base);
+  }
+  return base;
+}
+
+const lastReadyPath = new Map<AgentBinaryKind, string>();
+const hotUpdatedKinds = new Set<'claude-code' | 'codex'>();
+const readyBinaryChangeListeners = new Set<(event: ReadyBinaryChangeEvent) => void>();
+
+export function onReadyBinaryChanged(
+  listener: (event: ReadyBinaryChangeEvent) => void,
+): () => void {
+  readyBinaryChangeListeners.add(listener);
+  return () => {
+    readyBinaryChangeListeners.delete(listener);
+  };
+}
+
+function notifyReadyBinaryChanged(event: ReadyBinaryChangeEvent): void {
+  for (const listener of readyBinaryChangeListeners) {
+    try {
+      listener(event);
+    } catch (error) {
+      log.warn(`ready binary change listener failed for ${event.kind}: ${String((error as Error)?.message ?? error)}`);
+    }
+  }
+}
+
+let piKernelManager: PiKernelManager | undefined;
+export function getPiKernelManager(): PiKernelManager {
+  return piKernelManager ??= createPiKernelManager(path.join(app.getPath('userData'), 'pi'),
+    () => lastReadyPath.get('pi'), binary => { lastReadyPath.set('pi', binary); });
+}
+
+export async function updateReadyPiBinary(force: boolean): Promise<string> {
+  return getPiKernelManager().install({ source: 'upstream', force });
+}
+
+export function getReadyBinaryPath(kind: AgentBinaryKind): string | undefined {
+  return lastReadyPath.get(kind);
+}
+
+export async function prefetch(
+  kind: AgentBinaryKind,
+  opts: { manifest?: Manifest; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  if (!app.isPackaged) return false;
+  if (kind === 'pi' && getPiKernelManager().hasSelection()) {
+    await clearPreparedBinaryDownloads('pi').catch(() => undefined);
+    return true;
+  }
+  return getBase(kind).prefetch(opts);
+}
+
+export async function hotUpdate(
+  kind: 'claude-code' | 'codex',
+  opts: { manifest?: Manifest; signal?: AbortSignal } = {},
+): Promise<HotUpdateResult> {
+  if (!app.isPackaged) return { ready: false, applied: false, changed: false };
+  const manifest = opts.manifest ?? getCachedManifest();
+  if (!manifest) return { ready: false, applied: false, changed: false };
+  const cfg = CONFIG[kind];
+  const asset = getVendorAsset(manifest, cfg.manifestField);
+  if (!asset) {
+    await clearPreparedBinaryDownloads(cfg.vendorKey).catch(() => undefined);
+    return { ready: false, applied: false, changed: false };
+  }
+  const assetPlatform = asset.file.match(/\/(linux-x64|linux-arm64|darwin-arm64|darwin-x64|win32-x64|win32-arm64)\//)?.[1];
+  if (assetPlatform && assetPlatform !== getPlatformKey()) {
+    return { ready: false, applied: false, changed: false };
+  }
+  const targetVersion = normalizeBinaryVersion(asset.version);
+  if (!targetVersion) return { ready: false, applied: false, changed: false };
+
+  const previousPath = lastReadyPath.get(kind);
+  const previousVersion = previousPath
+    ? await probeBinaryVersion(previousPath, opts.signal).catch(() => null)
+    : null;
+  if (previousPath && !previousVersion) {
+    return {
+      ready: hasPreparedBinaryDownload(cfg.vendorKey, asset),
+      applied: false,
+      changed: false,
+    };
+  }
+  if (previousPath && previousVersion && isBinaryVersionNotOlder(previousVersion, targetVersion)) {
+    await clearPreparedBinaryDownloads(cfg.vendorKey).catch(() => undefined);
+    return { ready: true, applied: true, changed: false, path: previousPath, version: previousVersion };
+  }
+
+  const base = getBase(kind);
+  const prefetched = await base.prefetch({ manifest, signal: opts.signal });
+  if (!prefetched) return { ready: false, applied: false, changed: false };
+
+  const prepared = await base.prepare({
+    manifest,
+    checkForUpdates: true,
+    allowDownload: false,
+    preserveExistingVersions: true,
+    verifyBinary: async (binaryPath, signal) => {
+      const version = await probeBinaryVersion(binaryPath, signal).catch(() => null);
+      if (!version) return false;
+      if (!isBinaryVersionNotOlder(version, targetVersion)) return false;
+      if (previousVersion && !isBinaryVersionNotOlder(version, previousVersion)) return false;
+      return true;
+    },
+    signal: opts.signal,
+  });
+  const candidatePath = prepared.ready ? prepared.binaryPath : '';
+  const installedVersion = candidatePath
+    ? await probeBinaryVersion(candidatePath, opts.signal).catch(() => null)
+    : null;
+  if (
+    !candidatePath
+    || !installedVersion
+    || !isBinaryVersionNotOlder(installedVersion, targetVersion)
+    || (previousVersion && !isBinaryVersionNotOlder(installedVersion, previousVersion))
+  ) {
+    return {
+      ready: hasPreparedBinaryDownload(cfg.vendorKey, asset),
+      applied: false,
+      changed: false,
+    };
+  }
+
+  const currentReadyPath = lastReadyPath.get(kind);
+  if (currentReadyPath && currentReadyPath !== previousPath) {
+    const currentVersion = await probeBinaryVersion(currentReadyPath, opts.signal).catch(() => null);
+    if (!currentVersion) {
+      return {
+        ready: hasPreparedBinaryDownload(cfg.vendorKey, asset),
+        applied: false,
+        changed: false,
+      };
+    }
+    if (isBinaryVersionNotOlder(currentVersion, installedVersion)) {
+      return {
+        ready: true,
+        applied: true,
+        changed: false,
+        path: currentReadyPath,
+        version: currentVersion,
+      };
+    }
+  }
+
+  const changed = candidatePath !== currentReadyPath;
+  lastReadyPath.set(kind, candidatePath);
+  if (changed) {
+    hotUpdatedKinds.add(kind);
+    notifyReadyBinaryChanged({
+      kind,
+      previousPath: currentReadyPath,
+      binaryPath: candidatePath,
+      version: installedVersion,
+    });
+  }
+  return {
+    ready: true,
+    applied: true,
+    changed,
+    path: candidatePath,
+    version: installedVersion,
+  };
+}
+
+function resolveManagedVersionDir(
+  kind: 'claude-code' | 'codex',
+  binaryPath: string,
+): { installRoot: string; versionDir: string } | null {
+  const cfg = CONFIG[kind];
+  const installRoot = path.resolve(app.getPath('userData'), cfg.installSubdir);
+  const resolvedBinary = path.resolve(binaryPath);
+  const relative = path.relative(installRoot, resolvedBinary);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+  const versionDir = relative.split(path.sep)[0];
+  if (!versionDir) return null;
+  if (path.resolve(installRoot, versionDir, cfg.binaryName) !== resolvedBinary) return null;
+  return { installRoot, versionDir };
+}
+
+export async function cleanupObsoleteVersions(
+  kind: 'claude-code' | 'codex',
+  activeBinaryPath: string,
+): Promise<void> {
+  if (!app.isPackaged || !activeBinaryPath || hotUpdatedKinds.has(kind)) return;
+  const managed = resolveManagedVersionDir(kind, activeBinaryPath);
+  if (!managed) return;
+  await getBase(kind).cleanup(managed.versionDir);
+}
+
+export function isVettedAgentBinaryPath(kind: AgentBinaryKind, candidate: string): boolean {
+  if (!candidate) return false;
+  const status = getCachedBinaryStatus(kind);
+  return status.binaryReady === true && status.binaryPath === candidate;
+}
+
+export function broadcastBinaryDownloadProgress(data: BinaryDownloadProgressPayload): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('binary-download-progress', data);
+    }
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+export function getCachedBinaryStatus(kind: AgentBinaryKind): CachedBinaryStatus {
+  const cfg = CONFIG[kind];
+  const cachedReadyPath = lastReadyPath.get(kind);
+  const devPath = app.isPackaged
+    ? null
+    : findDevBinary({
+        vendorBinDir: cfg.devBinDir,
+        binaryName: cfg.devBinaryName ?? cfg.binaryName,
+      });
+  const status = readCachedBinaryStatus({
+    kind,
+    isPackaged: app.isPackaged,
+    userDataDir: app.getPath('userData'),
+    devCandidates: devPath ? [devPath] : [],
+    cachedPath: cachedReadyPath,
+    extraCandidate: kind === 'pi'
+      ? undefined
+      : () => findCachedLinuxRuntimeFallbackBinary(kind),
+  });
+  if (!status.binaryReady && cachedReadyPath) lastReadyPath.delete(kind);
+  return status;
+}
+
+export async function prepare(
+  kind: AgentBinaryKind,
+  opts: PrepareOpts = {},
+): Promise<PrepareResult> {
+  const cfg = CONFIG[kind];
+  const { step, totalSteps, broadcastProgress = true, broadcastFailure = true } = opts;
+
+  if (kind === 'pi') {
+    try {
+      const manager = getPiKernelManager();
+      if (manager.hasSelection()) {
+        if (!opts.localOnly && app.isPackaged && !await fetchManifest(undefined, opts.signal).catch(() => null)) {
+          lastReadyPath.delete('pi');
+          return { ready: false, error: 'manifest_failed', downloaded: false };
+        }
+        const selected = await manager.selectedBinary(opts.signal);
+        if (selected) {
+          lastReadyPath.set('pi', selected);
+          return { ready: true, path: selected, downloaded: false };
+        }
+      }
+    } catch {
+      lastReadyPath.delete('pi');
+      return { ready: false, error: 'pi_selection_invalid', downloaded: false };
+    }
+  }
+
+  if (!app.isPackaged) {
+    const devPath = findDevBinary({
+      vendorBinDir: cfg.devBinDir,
+      binaryName: cfg.devBinaryName ?? cfg.binaryName,
+    });
+    if (devPath) {
+      console.log(`[agent-binaries/${kind}] dev fallback hit: ${devPath}`);
+      console.warn(`[agent-binaries/${kind}] dev fallback: SHA256 check SKIPPED — for development only`);
+      lastReadyPath.set(kind, devPath);
+      return { ready: true, path: devPath, downloaded: false };
+    }
+    return { ready: false, error: `${kind} dev binary not found for ${getPlatformKey()}`, downloaded: false };
+  }
+
+  if (opts.localOnly) {
+    const local = await getBase(kind).prepare({ localOnly: true, signal: opts.signal });
+    let localPath = local.ready ? local.binaryPath : null;
+    if (process.platform === 'linux' && kind !== 'pi') {
+      const fallback = await findUsableLinuxRuntimeFallbackBinary(kind, opts.signal);
+      if (fallback && fallback !== localPath) {
+        const fallbackVersion = await probeBinaryVersion(fallback, opts.signal);
+        const managedVersion = localPath && await probeBinaryVersion(localPath, opts.signal);
+        if (!managedVersion || !fallbackVersion || isBinaryVersionNotOlder(fallbackVersion, managedVersion)) {
+          localPath = fallback;
+        }
+      }
+    }
+    if (localPath) {
+      lastReadyPath.set(kind, localPath);
+      return { ready: true, path: localPath, downloaded: false };
+    }
+    return { ready: false, error: local.error ?? 'runtime_not_installed', downloaded: false };
+  }
+
+  opts = { ...opts, checkForUpdates: resolveUpdateCheck(kind, opts.checkForUpdates) };
+
+  if (process.platform === 'linux' && app.isPackaged && kind !== 'pi') {
+    if (opts.checkForUpdates === false && !getCachedManifest()) await probeManifestForPeek();
+    if (opts.signal && !linuxRoundStartBySignal.has(opts.signal)) {
+      linuxRoundStartBySignal.set(opts.signal, lastPeekProbeStartMs > 0 ? lastPeekProbeStartMs : Date.now());
+    }
+    lastPeekProbeStartMs = 0;
+    resetPeekManifestProbe();
+    if (getCachedManifest()) skipCdnUntilNextProbeSuccess = false;
+    const cdnSkipped = skipCdnUntilNextProbeSuccess;
+    let usableLocalFallbackPath: string | undefined;
+    if (opts.checkForUpdates === false) {
+      const hasLocalCdnRuntime = getCachedManifest() && !await getBase(kind).peekNeedsDownload(opts);
+      if (!hasLocalCdnRuntime) {
+        const localPath = await findUsableLinuxRuntimeFallbackBinary(kind, opts.signal);
+        if (localPath) {
+          const manifest = getCachedManifest();
+          const asset = manifest && getVendorAsset(manifest, cfg.manifestField);
+          let usePreparedDownload = false;
+          if (asset && hasPreparedBinaryDownload(cfg.vendorKey, asset)) {
+            const localVersion = await probeBinaryVersion(localPath, opts.signal);
+            const targetVersion = normalizeBinaryVersion(asset.version);
+            usePreparedDownload = Boolean(localVersion && targetVersion
+              && !isBinaryVersionNotOlder(localVersion, targetVersion));
+          }
+          if (!usePreparedDownload) {
+            lastReadyPath.set(kind, localPath);
+            return { ready: true, path: localPath, downloaded: false };
+          }
+          usableLocalFallbackPath = localPath;
+          opts = { ...opts, allowDownload: false };
+        }
+      }
+    }
+    let cdnResult: PrepareResult = { ready: false, error: 'cdn_skipped_probe_failed', downloaded: false };
+    if (!cdnSkipped) {
+      try {
+        cdnResult = await prepareViaCdn(kind, opts, {
+          broadcastProgress,
+          broadcastFailure: false,
+          linuxCdnBudget: true,
+        });
+      } catch (err) {
+        log.warn(`CDN chain failed, falling back to linux runtime fallback: ${String((err as Error)?.message ?? err)}`);
+        cdnResult = { ready: false, error: 'cdn_chain_error', downloaded: false };
+      }
+    }
+    if (cdnResult.ready) return cdnResult;
+    if (usableLocalFallbackPath) {
+      lastReadyPath.set(kind, usableLocalFallbackPath);
+      return { ready: true, path: usableLocalFallbackPath, downloaded: false };
+    }
+
+    if (broadcastProgress) {
+      broadcastBinaryDownloadProgress({
+        progress: 0,
+        step,
+        totalSteps,
+        vendor: cfg.vendorTag,
+      });
+    }
+    try {
+      const reporter = broadcastProgress
+        ? createDownloadProgressReporter({
+            initialPhase: 'downloading',
+            emit: (download) => {
+              broadcastBinaryDownloadProgress({
+                progress: download.percent ?? 0,
+                speed: download.speedBps > 0 ? `${formatBytes(download.speedBps)}/s` : undefined,
+                downloaded: download.loaded > 0 ? formatBytes(download.loaded) : undefined,
+                total: download.total && download.total > 0 ? formatBytes(download.total) : undefined,
+                step,
+                totalSteps,
+                vendor: cfg.vendorTag,
+                download,
+              });
+            },
+          })
+        : null;
+      const fallback = await prepareLinuxRuntimeFallback(kind, {
+        signal: opts.signal,
+        ...(reporter?.callbacks ?? {}),
+      });
+      if (fallback.ready) {
+        if (broadcastProgress && fallback.installed) {
+          broadcastBinaryDownloadProgress({
+            progress: 100,
+            step,
+            totalSteps,
+            vendor: cfg.vendorTag,
+          });
+        }
+        lastReadyPath.set(kind, fallback.binaryPath);
+        return {
+          ready: true,
+          path: fallback.binaryPath,
+          downloaded: fallback.installed,
+        };
+      }
+      return { ready: false, error: fallback.error ?? 'unknown', downloaded: false };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (broadcastProgress && broadcastFailure) {
+        broadcastBinaryDownloadProgress({
+          progress: 0,
+          failed: true,
+          error: message,
+          step,
+          totalSteps,
+          vendor: cfg.vendorTag,
+        });
+      }
+      return { ready: false, error: message, downloaded: false };
+    }
+  }
+
+  return prepareViaCdn(kind, opts, { broadcastProgress, broadcastFailure, linuxCdnBudget: false });
+}
+
+async function prepareViaCdn(
+  kind: AgentBinaryKind,
+  opts: PrepareOpts,
+  {
+    broadcastProgress,
+    broadcastFailure,
+    linuxCdnBudget,
+  }: {
+    broadcastProgress: boolean;
+    broadcastFailure: boolean;
+    linuxCdnBudget: boolean;
+  },
+): Promise<PrepareResult> {
+  const cfg = CONFIG[kind];
+  const { step, totalSteps } = opts;
+  const base = getBase(kind);
+
+  if (!broadcastProgress) {
+    const result = await base.prepare({ signal: opts.signal, checkForUpdates: opts.checkForUpdates, allowDownload: opts.allowDownload });
+    if (result.ready) {
+      lastReadyPath.set(kind, result.binaryPath);
+      return { ready: true, path: result.binaryPath };
+    }
+    return { ready: false, error: result.error ?? 'unknown' };
+  }
+
+  let lastReceived = 0;
+  let lastTotal = 0;
+  let lastSpeed: string | undefined;
+  let lastDownload: DownloadProgress | undefined;
+  let lastBarProgress = 0;
+  let didDownload = false;
+
+  if (linuxCdnBudget && linuxCdnBudgetForSignal(opts.signal) <= 0) {
+    return { ready: false, error: 'cdn_budget_exhausted', downloaded: false };
+  }
+  const cdnBudget = linuxCdnBudget ? new AbortController() : null;
+  let budgetTimer: ReturnType<typeof setTimeout> | null = null;
+  const startCdnBudget = (): void => {
+    if (!cdnBudget || budgetTimer) return;
+    const budgetMs = linuxCdnBudgetForSignal(opts.signal);
+    if (budgetMs <= 0) {
+      cdnBudget.abort();
+      return;
+    }
+    budgetTimer = setTimeout(() => cdnBudget.abort(), budgetMs);
+  };
+  const effectiveSignal = cdnBudget
+    ? opts.signal
+      ? AbortSignal.any([opts.signal, cdnBudget.signal])
+      : cdnBudget.signal
+    : opts.signal;
+
+  const normalizer = new ProgressNormalizer({
+    onIpc: (progress) => {
+      lastBarProgress = progress;
+      broadcastBinaryDownloadProgress({
+        progress,
+        speed: lastSpeed,
+        downloaded: lastReceived > 0 ? formatBytes(lastReceived) : undefined,
+        total: lastTotal > 0 ? formatBytes(lastTotal) : undefined,
+        step,
+        totalSteps,
+        vendor: cfg.vendorTag,
+        download: lastDownload,
+      });
+    },
+  });
+
+  try {
+    const result = await base.prepare({
+      signal: effectiveSignal,
+      checkForUpdates: opts.checkForUpdates,
+      allowDownload: opts.allowDownload,
+      onProgress: (p: VendorRuntimeState) => {
+        if (p.status === 'downloading') {
+          didDownload = true;
+          startCdnBudget();
+        }
+        const phaseChanged = p.download !== undefined && p.download.phase !== lastDownload?.phase;
+        if (p.download) lastDownload = p.download;
+        if (phaseChanged && p.download) {
+          broadcastBinaryDownloadProgress({
+            progress: lastBarProgress,
+            speed: p.download.phase === 'downloading' ? lastSpeed : undefined,
+            downloaded: lastReceived > 0 ? formatBytes(lastReceived) : undefined,
+            total: lastTotal > 0 ? formatBytes(lastTotal) : undefined,
+            step,
+            totalSteps,
+            vendor: cfg.vendorTag,
+            download: p.download,
+          });
+        }
+        if (p.downloadProgress) {
+          lastReceived = p.downloadProgress.received;
+          lastTotal = p.downloadProgress.total;
+          lastSpeed = p.downloadProgress.speedBps > 0
+            ? `${formatBytes(p.downloadProgress.speedBps)}/s`
+            : undefined;
+          normalizer.handle({
+            loaded: lastReceived,
+            total: lastTotal > 0 ? lastTotal : null,
+            percent: lastTotal > 0 ? (lastReceived / lastTotal) * 100 : null,
+            speedBps: p.downloadProgress.speedBps,
+          });
+        }
+        if (p.status === 'downloading' && lastReceived === 0) {
+          broadcastBinaryDownloadProgress({
+            progress: 0,
+            total: lastTotal > 0 ? formatBytes(lastTotal) : undefined,
+            step,
+            totalSteps,
+            vendor: cfg.vendorTag,
+          });
+        }
+      },
+    });
+
+    if (result.ready) {
+      if (didDownload) {
+        normalizer.flush();
+        broadcastBinaryDownloadProgress({
+          progress: 100,
+          downloaded: lastReceived > 0 ? formatBytes(lastReceived) : undefined,
+          total: lastTotal > 0 ? formatBytes(lastTotal) : undefined,
+          step,
+          totalSteps,
+          vendor: cfg.vendorTag,
+          ...(lastDownload
+            ? {
+                download: {
+                  ...lastDownload,
+                  phase: 'completed' as const,
+                  loaded: lastDownload.total ?? lastDownload.loaded,
+                  percent: 100,
+                  speedBps: 0,
+                  etaSeconds: null,
+                  retryReason: undefined,
+                },
+              }
+            : {}),
+        });
+      }
+      lastReadyPath.set(kind, result.binaryPath);
+      return { ready: true, path: result.binaryPath, downloaded: didDownload };
+    }
+
+    if (broadcastFailure) {
+      broadcastBinaryDownloadProgress({
+        progress: normalizer.getCurrent(),
+        failed: true,
+        error: result.error ?? 'unknown',
+        step,
+        totalSteps,
+        vendor: cfg.vendorTag,
+      });
+    }
+    return { ready: false, error: result.error ?? 'unknown', downloaded: didDownload };
+  } finally {
+    if (budgetTimer) clearTimeout(budgetTimer);
+  }
+}
+
+export async function peekNeedsDownload(
+  kind: AgentBinaryKind,
+  opts: Pick<PrepareOpts, 'checkForUpdates'> = {},
+): Promise<boolean> {
+  if (!app.isPackaged) return false;
+  opts = { ...opts, checkForUpdates: resolveUpdateCheck(kind, opts.checkForUpdates) };
+  if (process.platform === 'linux' && kind !== 'pi') {
+    let manifest = getCachedManifest();
+    if (manifest) {
+      skipCdnUntilNextProbeSuccess = false;
+    } else {
+      manifest = await probeManifestForPeek();
+    }
+    if (manifest && getVendorAsset(manifest, CONFIG[kind].manifestField)) {
+      const needsDownload = await getBase(kind).peekNeedsDownload(opts);
+      if (!needsDownload || opts.checkForUpdates) return needsDownload;
+    }
+    if (opts.checkForUpdates === false) return await findUsableLinuxRuntimeFallbackBinary(kind) === null;
+    return findCachedLinuxRuntimeFallbackBinary(kind) === null;
+  }
+  return getBase(kind).peekNeedsDownload(opts);
+}
+
+export async function getInstallState(kind: AgentBinaryKind): Promise<VendorRuntimeState> {
+  return getBase(kind).getState();
+}
+
+export function broadcastResetForStep(
+  kind: AgentBinaryKind,
+  step: 1 | 2 | 3,
+  totalSteps: 2 | 3,
+): void {
+  broadcastBinaryDownloadProgress({
+    progress: 0,
+    step,
+    totalSteps,
+    reset: true,
+    vendor: CONFIG[kind].vendorTag,
+  });
+}
+
+export function getBaseProvisioner(kind: AgentBinaryKind): BinaryProvisioner {
+  return getBase(kind);
+}
+
+export type {
+  BinaryProvisioner,
+  BinaryDownloadProgressPayload,
+  CachedBinaryStatus,
+  HotUpdateResult,
+  PrepareOpts,
+  PrepareResult,
+  ReadyBinaryChangeEvent,
+};

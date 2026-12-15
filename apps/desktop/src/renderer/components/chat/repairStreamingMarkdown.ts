@@ -1,0 +1,117 @@
+const FENCE_LINE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
+
+function scanFences(md: string): { open: boolean; outside: string; fenceMarker: string } {
+  let open = false;
+  let fenceMarker = '';
+  const outside: string[] = [];
+  for (const line of md.split(/\r?\n/)) {
+    const m = FENCE_LINE.exec(line);
+    if (m) {
+      const marker = m[1][0];
+      if (!open) {
+        open = true;
+        fenceMarker = m[1];
+        continue;
+      }
+      if (
+        marker === fenceMarker[0] &&
+        m[1].length >= fenceMarker.length &&
+        /^[ \t]*$/.test(m[2])
+      ) {
+        open = false;
+        fenceMarker = '';
+        continue;
+      }
+      continue;
+    }
+    if (!open) outside.push(line);
+  }
+  return { open, outside: outside.join('\n'), fenceMarker };
+}
+
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+function isBulletMarker(text: string, index: number): boolean {
+  const next = text[index + 1];
+  if (next !== ' ' && next !== '\t') return false;
+  for (let i = index - 1; i >= 0; i--) {
+    const c = text[i];
+    if (c === '\n') return true;
+    if (c !== ' ' && c !== '\t') return false;
+  }
+  return true;
+}
+
+function scanDelim(
+  text: string,
+  delim: '**' | '*',
+): { count: number; last: number; mixed: boolean } {
+  let count = 0;
+  let last = -1;
+  let mixed = false;
+  for (let i = 0; i < text.length; ) {
+    if (text[i] !== '*' || isEscaped(text, i)) {
+      i++;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < text.length && text[runEnd] === '*') runEnd++;
+    const runLen = runEnd - i;
+    if (runLen >= 3) mixed = true;
+    else if (delim === '**' && runLen === 2) {
+      count += 1;
+      last = i;
+    } else if (delim === '*' && runLen === 1 && !isBulletMarker(text, i)) {
+      count += 1;
+      last = i;
+    }
+    i = runEnd;
+  }
+  return { count, last, mixed };
+}
+
+function balanceEmphasis(md: string, delim: '**' | '*'): string {
+  if (!md.includes(delim === '**' ? '**' : '*')) return md;
+  const { count, last, mixed } = scanDelim(md, delim);
+  if (mixed || count % 2 === 0 || last < 0) return md;
+  const rest = md.slice(last + delim.length);
+  if (rest.length === 0) return md;
+  if (!rest.trim()) return md;
+  if (rest.includes('\n')) return md;
+  if (rest.includes('`')) return md;
+  if (/^\s/.test(rest)) return md;
+  return md + delim;
+}
+
+function repairTrailingImage(md: string): string {
+  return md
+    .replace(/!\[([^\]\n]*)\]\([^)\n]*$/, '$1')
+    .replace(/!\[([^\]\n]*)$/, '$1');
+}
+
+function repairTrailingLink(md: string): string {
+  return md.replace(/(^|[^!\\])\[([^\]\n]*)\]\([^)\n]*$/, '$1$2');
+}
+
+export function repairStreamingMarkdown(md: string): string {
+  if (md.length === 0) return md;
+  const { open, outside, fenceMarker } = scanFences(md);
+  if (open) {
+    return md.endsWith('\n') ? `${md}${fenceMarker}` : `${md}\n${fenceMarker}`;
+  }
+  let backticks = 0;
+  for (let i = 0; i < outside.length; i++) {
+    if (outside[i] === '`' && !isEscaped(outside, i)) backticks++;
+  }
+  if (backticks % 2 === 1) return md;
+  let t = md;
+  if (t.includes('![')) t = repairTrailingImage(t);
+  if (t.includes('](')) t = repairTrailingLink(t);
+  t = balanceEmphasis(t, '**');
+  t = balanceEmphasis(t, '*');
+  return t;
+}

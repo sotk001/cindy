@@ -1,0 +1,411 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { i18n } from '@/i18n';
+import { ChatSessionFileProvider } from '@/components/chat/ChatSessionFileContext';
+import { AttachmentCollectionPreview } from '@/components/chat/AttachmentCollection';
+import { galleryImagePreviewItem } from '@/components/chat/ImageGalleryContext';
+import { ImageLightbox } from '@/components/chat/ImageLightbox';
+import { ConfirmDialogProvider } from '@/components/ui/confirm-dialog-provider';
+
+const SRC = 'cindy-media://blobs/source.png';
+
+type Stroke = { points: Array<{ x: number; y: number }> };
+
+function label(key: string): string {
+  return i18n.t(key);
+}
+
+function loadImage(img: HTMLImageElement) {
+  Object.defineProperty(img, 'naturalWidth', { configurable: true, value: 200 });
+  Object.defineProperty(img, 'naturalHeight', { configurable: true, value: 100 });
+  vi.spyOn(img, 'getBoundingClientRect').mockReturnValue({
+    left: 0,
+    top: 0,
+    width: 200,
+    height: 100,
+    right: 200,
+    bottom: 100,
+    x: 0,
+    y: 0,
+    toJSON: () => ({}),
+  } as DOMRect);
+  fireEvent.load(img);
+}
+
+function lightboxImage(): HTMLImageElement {
+  const img = document.body.querySelector<HTMLImageElement>('img');
+  if (!img) throw new Error('lightbox image not rendered');
+  return img;
+}
+
+function surface(): HTMLElement {
+  const parent = lightboxImage().parentElement;
+  if (!parent) throw new Error('transform container missing');
+  return parent;
+}
+
+function drawStroke(
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  pointerId = 1,
+  button = 0,
+) {
+  const el = surface();
+  fireEvent.pointerDown(el, { pointerId, button, clientX: from.x, clientY: from.y });
+  fireEvent.pointerMove(el, { pointerId, clientX: to.x, clientY: to.y });
+  fireEvent.pointerUp(el, { pointerId, button, clientX: to.x, clientY: to.y });
+}
+
+function committedPaths(layer: 'outline' | 'stroke'): Element[] {
+  return Array.from(
+    document.body.querySelectorAll(
+      `[data-annotation-layer="${layer}"] path:not([data-annotation-draft])`,
+    ),
+  );
+}
+
+function openAnnotate() {
+  fireEvent.click(screen.getByRole('button', { name: label('chat.media.annotate') }));
+}
+
+function pressKey(init: KeyboardEventInit & { key: string }) {
+  fireEvent.keyDown(document.activeElement ?? document.body, init);
+}
+
+beforeEach(() => {
+  vi.useRealTimers();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe('ImageLightbox annotate mode', () => {
+  it('keeps image clicks open and closes once for repeated background clicks', () => {
+    vi.useFakeTimers();
+    const onClose = vi.fn();
+    render(<ImageLightbox src={SRC} onClose={onClose} />);
+    const image = lightboxImage();
+    loadImage(image);
+    expect(image.style.width).toBe('200px');
+    expect(image.style.height).toBe('100px');
+    act(() => vi.advanceTimersByTime(200));
+    const overlay = document.activeElement!;
+    expect(overlay.contains(image)).toBe(true);
+    fireEvent.click(image);
+    act(() => vi.advanceTimersByTime(250));
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(overlay);
+    fireEvent.click(overlay);
+    act(() => vi.advanceTimersByTime(250));
+    expect(onClose).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it('keeps unsaved strokes and the lightbox open after a background click', () => {
+    vi.useFakeTimers();
+    const onClose = vi.fn();
+    render(<ImageLightbox src={SRC} onClose={onClose} annotationEdit={{ onSave: vi.fn() }} />);
+    loadImage(lightboxImage());
+    openAnnotate();
+    drawStroke({ x: 10, y: 10 }, { x: 90, y: 50 });
+    act(() => vi.advanceTimersByTime(200));
+    fireEvent.click(document.activeElement!);
+    act(() => vi.advanceTimersByTime(250));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(committedPaths('stroke')).toHaveLength(1);
+  });
+
+  it('draws with pointer events and saves normalized strokes', async () => {
+    const onSave = vi.fn();
+    render(
+      <ImageLightbox src={SRC} onClose={vi.fn()} annotationEdit={{ onSave }} />,
+    );
+    loadImage(lightboxImage());
+    openAnnotate();
+
+    drawStroke({ x: 20, y: 20 }, { x: 100, y: 50 });
+
+    expect(committedPaths('stroke')).toHaveLength(1);
+    expect(surface().style.touchAction).toBe('none');
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: label('chat.media.annotateSave') }));
+    });
+    expect(onSave).toHaveBeenCalledWith({
+      strokes: [
+        {
+          points: [
+            { x: 0.1, y: 0.2 },
+            { x: 0.5, y: 0.5 },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('renders all white outlines before all red strokes (burn-in parity)', () => {
+    render(<ImageLightbox src={SRC} onClose={vi.fn()} annotationEdit={{ onSave: vi.fn() }} />);
+    loadImage(lightboxImage());
+    openAnnotate();
+    drawStroke({ x: 10, y: 10 }, { x: 190, y: 90 });
+    drawStroke({ x: 190, y: 10 }, { x: 10, y: 90 });
+
+    const layers = Array.from(document.body.querySelectorAll('[data-annotation-layer]')).map(
+      (el) => el.getAttribute('data-annotation-layer'),
+    );
+    expect(layers).toEqual(['outline', 'stroke']);
+    expect(committedPaths('outline')).toHaveLength(2);
+    expect(committedPaths('stroke')).toHaveLength(2);
+    const outlineWidth = Number(
+      document.body.querySelector('[data-annotation-layer="outline"]')?.getAttribute('stroke-width'),
+    );
+    const strokeWidth = Number(
+      document.body.querySelector('[data-annotation-layer="stroke"]')?.getAttribute('stroke-width'),
+    );
+    expect(outlineWidth).toBe(Math.round(strokeWidth * 1.8));
+  });
+
+  it('undoes and redoes via toolbar and shortcuts; a new stroke clears redo', () => {
+    render(<ImageLightbox src={SRC} onClose={vi.fn()} annotationEdit={{ onSave: vi.fn() }} />);
+    loadImage(lightboxImage());
+    openAnnotate();
+    drawStroke({ x: 10, y: 10 }, { x: 50, y: 50 });
+    drawStroke({ x: 60, y: 10 }, { x: 90, y: 50 });
+    expect(committedPaths('stroke')).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole('button', { name: label('chat.media.annotateUndo') }));
+    expect(committedPaths('stroke')).toHaveLength(1);
+    pressKey({ key: 'z', ctrlKey: true });
+    expect(committedPaths('stroke')).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: label('chat.media.annotateRedo') }));
+    expect(committedPaths('stroke')).toHaveLength(1);
+    pressKey({ key: 'Z', ctrlKey: true, shiftKey: true });
+    expect(committedPaths('stroke')).toHaveLength(2);
+
+    pressKey({ key: 'z', metaKey: true });
+    expect(committedPaths('stroke')).toHaveLength(1);
+    drawStroke({ x: 100, y: 10 }, { x: 150, y: 50 });
+    expect(committedPaths('stroke')).toHaveLength(2);
+    pressKey({ key: 'y', ctrlKey: true });
+    expect(committedPaths('stroke')).toHaveLength(2);
+  });
+
+  it('pointercancel drops a tiny interrupted stroke but keeps a real one', () => {
+    render(<ImageLightbox src={SRC} onClose={vi.fn()} annotationEdit={{ onSave: vi.fn() }} />);
+    loadImage(lightboxImage());
+    openAnnotate();
+    const el = surface();
+    fireEvent.pointerDown(el, { pointerId: 7, button: 0, clientX: 20, clientY: 20 });
+    fireEvent.pointerMove(el, { pointerId: 7, clientX: 24, clientY: 22 });
+    fireEvent.pointerCancel(el, { pointerId: 7, clientX: 24, clientY: 22 });
+    expect(committedPaths('stroke')).toHaveLength(0);
+    fireEvent.pointerDown(el, { pointerId: 8, button: 0, clientX: 20, clientY: 20 });
+    fireEvent.pointerMove(el, { pointerId: 8, clientX: 120, clientY: 60 });
+    fireEvent.pointerCancel(el, { pointerId: 8, clientX: 120, clientY: 60 });
+    expect(committedPaths('stroke')).toHaveLength(1);
+  });
+
+  it('greys out undo / redo when there is nothing to undo or redo', () => {
+    render(<ImageLightbox src={SRC} onClose={vi.fn()} annotationEdit={{ onSave: vi.fn() }} />);
+    loadImage(lightboxImage());
+    openAnnotate();
+    const undo = () => screen.getByRole('button', { name: label('chat.media.annotateUndo') });
+    const redo = () => screen.getByRole('button', { name: label('chat.media.annotateRedo') });
+    expect(undo().getAttribute('aria-disabled')).toBe('true');
+    expect(redo().getAttribute('aria-disabled')).toBe('true');
+
+    drawStroke({ x: 10, y: 10 }, { x: 50, y: 50 });
+    expect(undo().getAttribute('aria-disabled')).toBeNull();
+    expect(redo().getAttribute('aria-disabled')).toBe('true');
+
+    pressKey({ key: 'z', ctrlKey: true });
+    expect(undo().getAttribute('aria-disabled')).toBe('true');
+    expect(redo().getAttribute('aria-disabled')).toBeNull();
+    fireEvent.click(undo());
+    expect(committedPaths('stroke')).toHaveLength(0);
+
+    fireEvent.click(redo());
+    expect(committedPaths('stroke')).toHaveLength(1);
+    expect(redo().getAttribute('aria-disabled')).toBe('true');
+
+    pressKey({ key: 'z', ctrlKey: true });
+    drawStroke({ x: 60, y: 10 }, { x: 90, y: 50 });
+    expect(redo().getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('Esc without changes exits annotate mode immediately (no confirm)', () => {
+    const baseline: Stroke[] = [{ points: [{ x: 0.5, y: 0.5 }] }];
+    render(
+      <ConfirmDialogProvider>
+        <ImageLightbox
+          src={SRC}
+          onClose={vi.fn()}
+          annotationEdit={{ initialStrokes: baseline, onSave: vi.fn() }}
+        />
+      </ConfirmDialogProvider>,
+    );
+    loadImage(lightboxImage());
+    openAnnotate();
+    pressKey({ key: 'z', ctrlKey: true });
+    pressKey({ key: 'z', ctrlKey: true, shiftKey: true });
+
+    pressKey({ key: 'Escape' });
+
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByRole('button', { name: label('chat.media.annotate') })).toBeTruthy();
+    expect(committedPaths('stroke')).toHaveLength(1);
+  });
+
+  it('Esc with changes asks first; the Esc that closes the dialog does not discard', async () => {
+    render(
+      <ConfirmDialogProvider>
+        <ImageLightbox src={SRC} onClose={vi.fn()} annotationEdit={{ onSave: vi.fn() }} />
+      </ConfirmDialogProvider>,
+    );
+    loadImage(lightboxImage());
+    openAnnotate();
+    drawStroke({ x: 10, y: 10 }, { x: 50, y: 50 });
+
+    await act(async () => {
+      pressKey({ key: 'Escape' });
+    });
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toBeTruthy();
+    expect(committedPaths('stroke')).toHaveLength(1);
+
+    await act(async () => {
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(committedPaths('stroke')).toHaveLength(1);
+    expect(
+      screen.getByRole('button', { name: label('chat.media.annotateUndo') }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      // real-wait: verify the production confirmation-exit animation has completed.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: label('chat.media.annotateDiscard') }));
+    });
+    const confirmButton = await screen.findByRole('button', {
+      name: label('chat.media.annotateDiscardConfirmAction'),
+    });
+    await act(async () => {
+      fireEvent.click(confirmButton);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(committedPaths('stroke')).toHaveLength(0);
+    expect(screen.getByRole('button', { name: label('chat.media.annotate') })).toBeTruthy();
+  });
+
+  it('autoAnnotate: Esc without changes closes the lightbox as before', () => {
+    vi.useFakeTimers();
+    const onClose = vi.fn();
+    render(
+      <ConfirmDialogProvider>
+        <ImageLightbox src={SRC} onClose={onClose} sessionId="s1" autoAnnotate />
+      </ConfirmDialogProvider>,
+    );
+    loadImage(lightboxImage());
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    pressKey({ key: 'Escape' });
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('does not draw while panning with Space held or the middle button', () => {
+    render(<ImageLightbox src={SRC} onClose={vi.fn()} annotationEdit={{ onSave: vi.fn() }} />);
+    loadImage(lightboxImage());
+    openAnnotate();
+    expect(surface().style.cursor).toBe('crosshair');
+
+    drawStroke({ x: 10, y: 10 }, { x: 50, y: 50 }, 1, 1);
+    expect(committedPaths('stroke')).toHaveLength(0);
+
+    pressKey({ key: '+' });
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: ' ', code: 'Space' });
+    expect(surface().style.cursor).toBe('grab');
+    drawStroke({ x: 10, y: 10 }, { x: 50, y: 50 });
+    expect(committedPaths('stroke')).toHaveLength(0);
+    fireEvent.keyUp(document.activeElement ?? document.body, { key: ' ', code: 'Space' });
+    expect(surface().style.cursor).toBe('crosshair');
+
+    drawStroke({ x: 10, y: 10 }, { x: 50, y: 50 });
+    expect(committedPaths('stroke')).toHaveLength(1);
+  });
+
+  it('falls back to the burned image when the unburned source is missing', () => {
+    const onClose = vi.fn();
+    render(
+      <ImageLightbox
+        src={SRC}
+        onClose={onClose}
+        initialStrokes={[{ points: [{ x: 0.2, y: 0.2 }, { x: 0.4, y: 0.4 }] }]}
+        annotationFallbackSrc="cindy-media://blobs/burned.png"
+      />,
+    );
+    expect(lightboxImage().getAttribute('src')).toBe(SRC);
+
+    fireEvent.error(lightboxImage());
+
+    expect(lightboxImage().getAttribute('src')).toBe('cindy-media://blobs/burned.png');
+    loadImage(lightboxImage());
+    expect(committedPaths('stroke')).toHaveLength(0);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('keeps the close and retry controls available when the original image is missing', () => {
+    vi.useFakeTimers();
+    const onClose = vi.fn();
+    render(
+      <ImageLightbox
+        src={SRC}
+        onClose={onClose}
+        initialStrokes={[{ points: [{ x: 0.2, y: 0.2 }] }]}
+      />,
+    );
+    fireEvent.error(lightboxImage());
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: label('attachmentPreview.retry') })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: label('chat.lightbox.close') }));
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('keeps persisted strokes editable after switching collection items', () => {
+  const burned = 'cindy-media://blobs/burned.png';
+  render(<ChatSessionFileProvider value={{ sessionId: 'task', workingDir: '/repo', origin: { kind: 'local' } }}><AttachmentCollectionPreview
+    items={[
+      galleryImagePreviewItem({ src: burned, annotationSourceUrl: SRC, annotationStrokes: [{ points: [{ x: 0.2, y: 0.2 }, { x: 0.4, y: 0.4 }] }] }, 'annotated'),
+      galleryImagePreviewItem({ src: 'cindy-media://blobs/other.png' }, 'other'),
+    ]}
+    source="cindy-media://blobs/other.png" onClose={vi.fn()}
+  /></ChatSessionFileProvider>);
+  fireEvent.click(screen.getByRole('button', { name: label('attachmentPreview.previous') }));
+  expect(lightboxImage().getAttribute('src')).toBe(SRC);
+  loadImage(lightboxImage());
+  openAnnotate();
+  expect(committedPaths('stroke')).toHaveLength(1);
+  pressKey({ key: 'z', ctrlKey: true });
+  expect(committedPaths('stroke')).toHaveLength(0);
+  expect(lightboxImage().getAttribute('src')).toBe(SRC);
+});

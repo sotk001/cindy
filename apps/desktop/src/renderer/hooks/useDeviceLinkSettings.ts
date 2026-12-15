@@ -1,0 +1,781 @@
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { showMemberConfirmation } from './memberConfirmationToast';
+import { useTranslation } from 'react-i18next';
+
+import {
+  getDataOwnerGeneration,
+  isDataOwnerGenerationCurrent,
+  subscribeDataOwnerGeneration,
+  type DataOwnerGeneration,
+} from '@/contexts/dataOwnerGeneration';
+import { toast } from '@/lib/toast';
+import { createLogger } from '@/lib/logger';
+import { extractIpcError } from '@/utils/ipcError';
+import { remoteProjectsStore } from '@/features/device-link/remoteProjectsStore';
+import {
+  isDeviceLinkDirectoryStopped,
+  isDeviceLinkPermissionDeniedError,
+} from '@/features/device-link/deviceLinkDirectoryGuard';
+import {
+  getCachedDeviceLinkDeviceList,
+  renameDeviceLinkDevice,
+  removeDeviceLinkDevice,
+} from '@/features/device-link/useDeviceLinkDeviceList';
+
+const log = createLogger('useDeviceLinkSettings');
+
+export type DeviceLinkLinkStatus = 'stopped' | 'connecting' | 'online';
+
+export interface ActiveController {
+  deviceId: string;
+  name: string;
+  activity?: 'viewing' | 'executing';
+}
+
+export interface DeviceLinkSettings {
+  enabled: boolean;
+  linkStatus: DeviceLinkLinkStatus;
+  connectionIssue: DeviceLinkConnectionIssuePayload | null;
+  standby: boolean;
+  devices: DeviceLinkDeviceView[] | null;
+  controlledBy: ActiveController[];
+  revokedControllers: string[];
+  disabledControlDeviceIds: string[];
+  listError: string | null;
+  refreshing: boolean;
+  refresh: (showSpinner?: boolean) => Promise<void>;
+  setEnabled: (next: boolean) => Promise<void>;
+  rename: (deviceId: string, name: string | null) => Promise<void>;
+  remove: (deviceId: string) => Promise<boolean>;
+  disconnectAll: () => Promise<void>;
+  revoke: (deviceId: string) => Promise<void>;
+  restore: (deviceId: string) => Promise<void>;
+  setDeviceControlEnabled: (deviceId: string, enabled: boolean) => Promise<void>;
+  rejoining: boolean;
+  rejoin: () => Promise<void>;
+}
+
+const POLL_INTERVAL_MS = 30_000;
+const REJECTED_DELETE_REFRESH_TIMEOUT_MS = 5_000;
+
+interface CachedDeviceLinkStateFields {
+  enabled: boolean;
+  linkStatus: DeviceLinkLinkStatus;
+  connectionIssue: DeviceLinkConnectionIssuePayload | null;
+  standby: boolean;
+  controlledBy: ActiveController[];
+  revokedControllers: string[];
+  disabledControlDeviceIds: string[];
+}
+
+interface CachedDeviceLinkSettings {
+  owner: DataOwnerGeneration;
+  state?: CachedDeviceLinkStateFields;
+  devices: DeviceLinkDeviceView[] | null;
+  devicesUpdatedAt: number;
+  devicesAuthoritative: boolean;
+}
+
+interface HydratedDeviceLinkSettings {
+  state?: CachedDeviceLinkStateFields;
+  seedEnabled?: boolean;
+  seedLinkStatus?: DeviceLinkLinkStatus;
+  seedDisabledControlDeviceIds?: string[];
+  devices: DeviceLinkDeviceView[] | null;
+}
+
+let settingsCacheByApi = new WeakMap<object, CachedDeviceLinkSettings>();
+subscribeDataOwnerGeneration(() => {
+  settingsCacheByApi = new WeakMap<object, CachedDeviceLinkSettings>();
+});
+
+function currentDeviceLinkApi(): object | null {
+  return typeof window !== 'undefined' ? (window.electronAPI?.deviceLink ?? null) : null;
+}
+
+function readCachedSettings(api: object | null): HydratedDeviceLinkSettings | null {
+  if (!api) return null;
+  const cached = settingsCacheByApi.get(api);
+  const liveList = getCachedDeviceLinkDeviceList(api);
+  if (cached && isDataOwnerGenerationCurrent(cached.owner)) {
+    const canAdoptLiveList =
+      liveList !== null
+      && liveList.updatedAt > cached.devicesUpdatedAt
+      && (liveList.authoritative || !cached.devicesAuthoritative);
+    const devices = canAdoptLiveList ? liveList.devices : cached.devices;
+    if (cached.state) {
+      return { state: cached.state, devices };
+    }
+    if (devices) {
+      const self = devices.find((d) => d.isSelf);
+      return {
+        devices,
+        seedEnabled: self?.remoteControlEnabled,
+        seedLinkStatus: self ? (self.online ? 'online' : 'connecting') : undefined,
+        seedDisabledControlDeviceIds: devices
+          .filter((d) => !d.isSelf && !d.controlEnabled)
+          .map((d) => d.deviceId),
+      };
+    }
+    return null;
+  }
+  if (!liveList) return null;
+  const self = liveList.devices.find((d) => d.isSelf);
+  return {
+    devices: liveList.devices,
+    seedEnabled: self?.remoteControlEnabled,
+    seedLinkStatus: self ? (self.online ? 'online' : 'connecting') : undefined,
+    seedDisabledControlDeviceIds: liveList.devices
+      .filter((d) => !d.isSelf && !d.controlEnabled)
+      .map((d) => d.deviceId),
+  };
+}
+
+function writeCachedStateFull(
+  api: object | null,
+  owner: DataOwnerGeneration,
+  nextState: CachedDeviceLinkStateFields,
+): void {
+  if (!api || !isDataOwnerGenerationCurrent(owner)) return;
+  const existing = settingsCacheByApi.get(api);
+  const base = existing && isDataOwnerGenerationCurrent(existing.owner) ? existing : null;
+  settingsCacheByApi.set(api, {
+    owner,
+    state: nextState,
+    devices: base?.devices ?? null,
+    devicesUpdatedAt: base?.devicesUpdatedAt ?? 0,
+    devicesAuthoritative: base?.devicesAuthoritative ?? false,
+  });
+}
+
+function writeCachedStatePatch(
+  api: object | null,
+  owner: DataOwnerGeneration,
+  patch: Partial<CachedDeviceLinkStateFields>,
+): void {
+  if (!api || !isDataOwnerGenerationCurrent(owner)) return;
+  const existing = settingsCacheByApi.get(api);
+  if (!existing || !isDataOwnerGenerationCurrent(existing.owner) || !existing.state) return;
+  settingsCacheByApi.set(api, {
+    ...existing,
+    owner,
+    state: { ...existing.state, ...patch },
+  });
+}
+
+function writeCachedDevices(
+  api: object | null,
+  owner: DataOwnerGeneration,
+  devices: DeviceLinkDeviceView[] | null,
+  authoritative = true,
+): void {
+  if (!api || !isDataOwnerGenerationCurrent(owner)) return;
+  const existing = settingsCacheByApi.get(api);
+  const base = existing && isDataOwnerGenerationCurrent(existing.owner) ? existing : null;
+  settingsCacheByApi.set(api, {
+    owner,
+    ...(base?.state ? { state: base.state } : {}),
+    devices,
+    devicesUpdatedAt: devices !== null ? Date.now() : 0,
+    devicesAuthoritative: devices !== null && authoritative,
+  });
+}
+
+export function useDeviceLinkSettings(active = true): DeviceLinkSettings {
+  const { t } = useTranslation();
+  const ownerGeneration = useSyncExternalStore(
+    subscribeDataOwnerGeneration,
+    getDataOwnerGeneration,
+    getDataOwnerGeneration,
+  );
+  const initialCache = readCachedSettings(currentDeviceLinkApi());
+  const [enabled, setEnabledState] = useState(
+    initialCache?.state?.enabled ?? initialCache?.seedEnabled ?? false,
+  );
+  const [linkStatus, setLinkStatus] = useState<DeviceLinkLinkStatus>(
+    initialCache?.state?.linkStatus ?? initialCache?.seedLinkStatus ?? 'stopped',
+  );
+  const [connectionIssue, setConnectionIssue] = useState<DeviceLinkConnectionIssuePayload | null>(
+    initialCache?.state?.connectionIssue ?? null,
+  );
+  const [standby, setStandby] = useState(initialCache?.state?.standby ?? false);
+  const [devices, setDevices] = useState<DeviceLinkDeviceView[] | null>(initialCache?.devices ?? null);
+  const [controlledBy, setControlledBy] = useState<ActiveController[]>(
+    initialCache?.state?.controlledBy ?? [],
+  );
+  const [revokedControllers, setRevokedControllers] = useState<string[]>(
+    initialCache?.state?.revokedControllers ?? [],
+  );
+  const initialDisabledIds =
+    initialCache?.state?.disabledControlDeviceIds ?? initialCache?.seedDisabledControlDeviceIds ?? [];
+  const [disabledControlDeviceIds, setDisabledControlDeviceIds] = useState<string[]>(initialDisabledIds);
+  const [listError, setListError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [rejoining, setRejoining] = useState(false);
+  const mounted = useRef(true);
+  const refreshGeneration = useRef(0);
+  const settledRefreshGeneration = useRef(0);
+  const statusEventVersionRef = useRef(0);
+  const listBlockedByStoppedRef = useRef(initialCache?.state?.linkStatus === 'stopped');
+  const listBlockedByPermissionRef = useRef(false);
+  const disabledControlDeviceIdsRef = useRef<string[]>(initialDisabledIds);
+  const ownershipEventVersion = useRef(0);
+  const enabledEventVersion = useRef(0);
+  const latestList = useRef<{ devices: DeviceLinkDeviceView[] | null; ok: boolean }>({
+    devices: initialCache?.devices ?? null,
+    ok: initialCache?.devices !== null && initialCache?.devices !== undefined,
+  });
+
+  const seenOwnerRef = useRef<DataOwnerGeneration>(ownerGeneration);
+  useEffect(() => {
+    if (seenOwnerRef.current === ownerGeneration) return;
+    seenOwnerRef.current = ownerGeneration;
+    refreshGeneration.current += 1;
+    statusEventVersionRef.current += 1;
+    listBlockedByStoppedRef.current = false;
+    listBlockedByPermissionRef.current = false;
+    latestList.current = { devices: null, ok: false };
+    disabledControlDeviceIdsRef.current = [];
+    setEnabledState(false);
+    setLinkStatus('stopped');
+    setConnectionIssue(null);
+    setStandby(false);
+    setDevices(null);
+    setControlledBy([]);
+    setRevokedControllers([]);
+    setDisabledControlDeviceIds([]);
+    setListError(null);
+  }, [ownerGeneration]);
+
+  const applyDisabledControlDeviceIds = useCallback((ids: string[]) => {
+    disabledControlDeviceIdsRef.current = ids;
+    setDisabledControlDeviceIds(ids);
+    const disabled = new Set(ids);
+    const owner = getDataOwnerGeneration();
+    const api = currentDeviceLinkApi();
+    writeCachedStatePatch(api, owner, { disabledControlDeviceIds: ids });
+    setDevices(
+      (current) => {
+        const next = current?.map((device) => ({
+          ...device,
+          controlEnabled: !disabled.has(device.deviceId),
+        })) ?? current;
+        if (next !== null) writeCachedDevices(api, owner, next, true);
+        return next;
+      },
+    );
+  }, []);
+
+  const refresh = useCallback(
+    async (showSpinner = false) => {
+      if (!active) return;
+      if (!showSpinner && (listBlockedByStoppedRef.current || listBlockedByPermissionRef.current)) return;
+      const generation = ++refreshGeneration.current;
+      const statusVersionAtStart = statusEventVersionRef.current;
+      const owner = getDataOwnerGeneration();
+      const api = currentDeviceLinkApi();
+      const isCurrentRefresh = () =>
+        mounted.current &&
+        generation === refreshGeneration.current &&
+        statusVersionAtStart === statusEventVersionRef.current &&
+        isDataOwnerGenerationCurrent(owner);
+      if (showSpinner) setRefreshing(true);
+      try {
+        if (showSpinner && (listBlockedByStoppedRef.current || listBlockedByPermissionRef.current)) {
+          const stopped = await isDeviceLinkDirectoryStopped();
+          if (!isCurrentRefresh()) return;
+          if (stopped) {
+            listBlockedByStoppedRef.current = true;
+            return;
+          }
+          listBlockedByStoppedRef.current = false;
+          listBlockedByPermissionRef.current = false;
+        }
+        const { devices: list } = await window.electronAPI.deviceLink.listDevices();
+        if (!isCurrentRefresh() || listBlockedByStoppedRef.current) return;
+        listBlockedByPermissionRef.current = false;
+        settledRefreshGeneration.current = generation;
+        latestList.current = { devices: list, ok: true };
+        writeCachedDevices(api, owner, list, true);
+        setDevices(list);
+        setListError(null);
+      } catch (err) {
+        log.warn('listDevices failed', err);
+        if (!isCurrentRefresh()) return;
+        settledRefreshGeneration.current = generation;
+        if (isDeviceLinkPermissionDeniedError(err)) {
+          listBlockedByPermissionRef.current = true;
+          latestList.current = { devices: null, ok: false };
+          writeCachedDevices(api, owner, null, false);
+          setDevices(null);
+          setListError(null);
+          return;
+        }
+        latestList.current = { ...latestList.current, ok: false };
+        const ipcErr = extractIpcError(err);
+        setListError(
+          ipcErr?.code === 'DEVICE_LINK_UNAVAILABLE'
+            ? t('settings.devices.error.unavailable')
+            : t('settings.devices.error.listFailed'),
+        );
+      } finally {
+        if (mounted.current && showSpinner) setRefreshing(false);
+      }
+    },
+    [active, t],
+  );
+
+  useEffect(() => {
+    mounted.current = true;
+    if (!active) {
+      return () => {
+        mounted.current = false;
+      };
+    }
+    const api = currentDeviceLinkApi();
+    const owner = ownerGeneration;
+    const warm = readCachedSettings(api);
+    if (warm) {
+      if (warm.state) {
+        setEnabledState(warm.state.enabled);
+        setLinkStatus(warm.state.linkStatus);
+        setConnectionIssue(warm.state.connectionIssue);
+        setStandby(warm.state.standby);
+        setControlledBy(warm.state.controlledBy);
+        setRevokedControllers(warm.state.revokedControllers);
+        disabledControlDeviceIdsRef.current = warm.state.disabledControlDeviceIds;
+        setDisabledControlDeviceIds(warm.state.disabledControlDeviceIds);
+      } else {
+        if (warm.seedEnabled !== undefined) setEnabledState(warm.seedEnabled);
+        if (warm.seedLinkStatus !== undefined) setLinkStatus(warm.seedLinkStatus);
+        if (warm.seedDisabledControlDeviceIds !== undefined) {
+          disabledControlDeviceIdsRef.current = warm.seedDisabledControlDeviceIds;
+          setDisabledControlDeviceIds(warm.seedDisabledControlDeviceIds);
+        }
+      }
+      if (warm.devices !== null) {
+        latestList.current = { devices: warm.devices, ok: true };
+        setDevices(warm.devices);
+        setListError(null);
+      }
+    }
+
+    const initiallyStopped = warm?.state?.linkStatus === 'stopped';
+    listBlockedByStoppedRef.current = initiallyStopped;
+    listBlockedByPermissionRef.current = false;
+
+    let controllerRevision = 0;
+    let disposed = false;
+    let latestEnabled = warm?.state?.enabled ?? warm?.seedEnabled ?? false;
+    let latestLinkStatus: DeviceLinkLinkStatus =
+      warm?.state?.linkStatus ?? warm?.seedLinkStatus ?? 'stopped';
+    let latestStandby = warm?.state?.standby ?? false;
+    let latestControlledBy = warm?.state?.controlledBy ?? [];
+
+    const offOwnership = window.electronAPI.deviceLink.onOwnershipChanged((p) => {
+      if (disposed || !isDataOwnerGenerationCurrent(owner)) return;
+      ownershipEventVersion.current += 1;
+      const nextStandby = p.standby === true;
+      latestStandby = nextStandby;
+      writeCachedStatePatch(api, owner, { standby: nextStandby });
+      setStandby(nextStandby);
+    });
+    const offEnabled = window.electronAPI.deviceLink.onControlEnabledChanged?.((p) => {
+      if (disposed || !isDataOwnerGenerationCurrent(owner)) return;
+      enabledEventVersion.current++;
+      latestEnabled = p.remoteControlEnabled;
+      writeCachedStatePatch(api, owner, { enabled: p.remoteControlEnabled });
+      setEnabledState(p.remoteControlEnabled);
+    });
+    const offControlled = window.electronAPI.deviceLink.onControlledState((p) => {
+      if (disposed || !isDataOwnerGenerationCurrent(owner)) return;
+      controllerRevision++;
+      const nextControllers = p.controllers ?? [];
+      latestControlledBy = nextControllers;
+      writeCachedStatePatch(api, owner, { controlledBy: nextControllers });
+      setControlledBy(nextControllers);
+    });
+    const loadState = () => {
+      const ownershipVersionAtGetState = ownershipEventVersion.current;
+      const enabledVersionAtGetState = enabledEventVersion.current;
+      const statusVersionAtGetState = statusEventVersionRef.current;
+      const controllerRevisionAtGetState = controllerRevision;
+      void window.electronAPI.deviceLink
+        .getState()
+        .then((s) => {
+          if (disposed || !mounted.current || !isDataOwnerGenerationCurrent(owner)) return;
+          const nextEnabled =
+            enabledEventVersion.current === enabledVersionAtGetState ? s.remoteControlEnabled : latestEnabled;
+          const statusIsFresh = statusEventVersionRef.current === statusVersionAtGetState;
+          const nextLinkStatus = statusIsFresh ? s.linkStatus : latestLinkStatus;
+          const nextStandby =
+            ownershipEventVersion.current === ownershipVersionAtGetState ? s.standby === true : latestStandby;
+          const nextControllers =
+            controllerRevision === controllerRevisionAtGetState ? (s.controlledBy ?? []) : latestControlledBy;
+          latestEnabled = nextEnabled;
+          latestLinkStatus = nextLinkStatus;
+          latestStandby = nextStandby;
+          latestControlledBy = nextControllers;
+          if (enabledEventVersion.current === enabledVersionAtGetState) setEnabledState(nextEnabled);
+          if (statusIsFresh) {
+            setLinkStatus(s.linkStatus);
+            if (s.linkStatus === 'stopped') {
+              listBlockedByStoppedRef.current = true;
+              refreshGeneration.current += 1;
+              latestList.current = { devices: null, ok: false };
+              writeCachedDevices(api, owner, null, false);
+              setDevices(null);
+              setListError(null);
+            } else {
+              const wasBlocked = listBlockedByStoppedRef.current || listBlockedByPermissionRef.current;
+              listBlockedByStoppedRef.current = false;
+              listBlockedByPermissionRef.current = false;
+              if (wasBlocked) void refresh();
+            }
+          }
+          setConnectionIssue(s.connectionIssue ?? null);
+          if (ownershipEventVersion.current === ownershipVersionAtGetState) setStandby(nextStandby);
+          if (controllerRevision === controllerRevisionAtGetState) setControlledBy(nextControllers);
+          const nextRevoked = s.revokedControllers ?? [];
+          const nextDisabled = s.disabledControlDeviceIds ?? [];
+          setRevokedControllers(nextRevoked);
+          writeCachedStateFull(api, owner, {
+            enabled: nextEnabled,
+            linkStatus: nextLinkStatus,
+            connectionIssue: s.connectionIssue ?? null,
+            standby: nextStandby,
+            controlledBy: nextControllers,
+            revokedControllers: nextRevoked,
+            disabledControlDeviceIds: nextDisabled,
+          });
+          applyDisabledControlDeviceIds(nextDisabled);
+        })
+        .catch((err) => log.warn('getState failed', err));
+    };
+    loadState();
+    if (!initiallyStopped) void refresh();
+
+    const offPresence = window.electronAPI.deviceLink.onPresenceChanged(() => {
+      if (
+        disposed ||
+        !isDataOwnerGenerationCurrent(owner) ||
+        listBlockedByStoppedRef.current ||
+        listBlockedByPermissionRef.current
+      )
+        return;
+      void refresh();
+    });
+    const offStatus = window.electronAPI.deviceLink.onStatusChanged((p) => {
+      if (disposed || !isDataOwnerGenerationCurrent(owner)) return;
+      if (p.dataPathChangedDeviceId && p.status === latestLinkStatus) return;
+      statusEventVersionRef.current += 1;
+      latestLinkStatus = p.status;
+      setLinkStatus(p.status);
+      if (p.status === 'stopped') {
+        listBlockedByStoppedRef.current = true;
+        refreshGeneration.current += 1;
+        latestList.current = { devices: null, ok: false };
+        setDevices(null);
+        setListError(null);
+        writeCachedStatePatch(api, owner, { linkStatus: 'stopped', controlledBy: [] });
+        writeCachedDevices(api, owner, null, false);
+      } else {
+        const wasBlocked = listBlockedByStoppedRef.current || listBlockedByPermissionRef.current;
+        listBlockedByStoppedRef.current = false;
+        listBlockedByPermissionRef.current = false;
+        writeCachedStatePatch(api, owner, { linkStatus: p.status });
+        if (p.status === 'online') {
+          loadState();
+          void refresh();
+        } else if (wasBlocked) {
+          void refresh();
+        }
+      }
+    });
+    const offIssue = window.electronAPI.deviceLink.onConnectionIssue((p) => {
+      if (disposed || !isDataOwnerGenerationCurrent(owner)) return;
+      writeCachedStatePatch(api, owner, { connectionIssue: p.issue });
+      setConnectionIssue(p.issue);
+    });
+    const offControlTarget = window.electronAPI.deviceLink.onControlTargetChanged((p) => {
+      if (disposed || !isDataOwnerGenerationCurrent(owner)) return;
+      applyDisabledControlDeviceIds(p.disabledControlDeviceIds ?? []);
+    });
+    const timer = setInterval(() => {
+      if (!listBlockedByStoppedRef.current && !listBlockedByPermissionRef.current) void refresh();
+    }, POLL_INTERVAL_MS);
+    return () => {
+      disposed = true;
+      mounted.current = false;
+      offPresence();
+      offStatus();
+      offIssue();
+      offOwnership();
+      offEnabled?.();
+      offControlled();
+      offControlTarget();
+      clearInterval(timer);
+    };
+  }, [active, applyDisabledControlDeviceIds, ownerGeneration, refresh]);
+
+  const setEnabled = useCallback(
+    async (next: boolean) => {
+      const prev = enabled;
+      const version = ++enabledEventVersion.current;
+      const owner = getDataOwnerGeneration();
+      const api = currentDeviceLinkApi();
+      const pending = next ? undefined : toast.loading(t('localAgent.revoking'));
+      setEnabledState(next);
+      writeCachedStatePatch(api, owner, { enabled: next });
+      try {
+        const state = await window.electronAPI.deviceLink.setEnabled(next);
+        showMemberConfirmation(state, t, t(next ? 'settings.devices.toast.enabled' : 'settings.devices.toast.disabled'), owner);
+      } catch (err) {
+        log.warn('setEnabled failed', err);
+        if (version === enabledEventVersion.current && !String(err).includes('[MEMBER_POLICY_PUBLISHED]')) {
+          setEnabledState(prev);
+          writeCachedStatePatch(api, owner, { enabled: prev });
+        }
+        toast.error(t('settings.devices.toast.toggleFailed'));
+      } finally { if (pending) toast.dismiss(pending); }
+    },
+    [enabled, t],
+  );
+
+  const rename = useCallback(
+    async (deviceId: string, name: string | null) => {
+      const nextName = typeof name === 'string' ? name.trim() : null;
+      if (typeof name === 'string' && !nextName) return;
+      try {
+        const result = await window.electronAPI.deviceLink.renameDevice(deviceId, nextName);
+        remoteProjectsStore.renameDevice(deviceId, result.name);
+        renameDeviceLinkDevice(deviceId, result.name);
+        void refresh();
+      } catch (err) {
+        log.warn('renameDevice failed', err);
+        toast.error(t('settings.devices.toast.renameFailed'));
+        if (mounted.current) void refresh();
+      }
+    },
+    [refresh, t],
+  );
+
+  const remove = useCallback(
+    async (deviceId: string): Promise<boolean> => {
+      try {
+        const result = await window.electronAPI.deviceLink.deleteDevice(deviceId);
+        if (!result.deleted || result.deviceId !== deviceId) {
+          toast.error(t('settings.devices.toast.deleteFailed'));
+          return false;
+        }
+        refreshGeneration.current += 1;
+        const owner = getDataOwnerGeneration();
+        const api = currentDeviceLinkApi();
+        setDevices((current) => {
+          const next = current?.filter((device) => device.deviceId !== deviceId) ?? current;
+          if (next !== null) {
+            latestList.current = { devices: next, ok: true };
+            writeCachedDevices(api, owner, next, true);
+          }
+          return next;
+        });
+        remoteProjectsStore.removeDevice(deviceId);
+        removeDeviceLinkDevice(deviceId);
+        void refresh();
+        toast.success(t('settings.devices.toast.deleted'));
+        return true;
+      } catch (err) {
+        log.warn('deleteDevice failed', err);
+        const ipcErr = extractIpcError(err);
+        if (ipcErr?.code !== 'ALREADY_EXISTS') {
+          toast.error(t('settings.devices.toast.deleteFailed'));
+          if (mounted.current) void refresh();
+          return false;
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        const refreshing = refresh();
+        const rejectedRefreshGeneration = refreshGeneration.current;
+        await Promise.race([
+          refreshing,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, REJECTED_DELETE_REFRESH_TIMEOUT_MS);
+          }),
+        ]);
+        clearTimeout(timer);
+        const newerPending =
+          timedOut &&
+          refreshGeneration.current !== rejectedRefreshGeneration &&
+          refreshGeneration.current !== settledRefreshGeneration.current;
+        if (timedOut && refreshGeneration.current === rejectedRefreshGeneration) {
+          refreshGeneration.current += 1;
+        }
+        const { devices: listed, ok } = latestList.current;
+        const target = ok ? listed?.find((device) => device.deviceId === deviceId) : undefined;
+        toast.error(
+          t(
+            newerPending || (ok && listed && !target)
+              ? 'settings.devices.toast.deleteFailed'
+              : target && !target.online
+                ? 'settings.devices.toast.deleteRejectedWhileOffline'
+                : 'settings.devices.toast.deleteOnline',
+          ),
+        );
+        return false;
+      }
+    },
+    [refresh, t],
+  );
+
+  const disconnectAll = useCallback(async () => {
+    try {
+      await window.electronAPI.deviceLink.disconnectAll();
+      toast.success(t('settings.devices.toast.disconnected'));
+    } catch (err) {
+      log.warn('disconnectAll failed', err);
+      toast.error(t('settings.devices.toast.disconnectFailed'));
+    }
+  }, [t]);
+
+  const revoke = useCallback(
+    async (deviceId: string) => {
+      const prev = revokedControllers;
+      const owner = getDataOwnerGeneration();
+      const api = currentDeviceLinkApi();
+      const optimistic = prev.includes(deviceId) ? prev : [...prev, deviceId];
+      setRevokedControllers(optimistic);
+      writeCachedStatePatch(api, owner, { revokedControllers: optimistic });
+      const pending = toast.loading(t('localAgent.revoking'));
+      try {
+        const state = await window.electronAPI.deviceLink.revoke(deviceId);
+        showMemberConfirmation(state, t, t('settings.remoteControl.toast.revoked'), owner);
+      } catch (err) {
+        log.warn('revoke failed', err);
+        if (!String(err).includes('[MEMBER_POLICY_PUBLISHED]')) {
+          setRevokedControllers(prev);
+          writeCachedStatePatch(api, owner, { revokedControllers: prev });
+        }
+        toast.error(t('settings.remoteControl.toast.revokeFailed'));
+      } finally { toast.dismiss(pending); }
+    },
+    [revokedControllers, t],
+  );
+
+  const restore = useCallback(
+    async (deviceId: string) => {
+      const prev = revokedControllers;
+      const owner = getDataOwnerGeneration();
+      const api = currentDeviceLinkApi();
+      const optimistic = prev.filter((id) => id !== deviceId);
+      setRevokedControllers(optimistic);
+      writeCachedStatePatch(api, owner, { revokedControllers: optimistic });
+      try {
+        const state = await window.electronAPI.deviceLink.restore(deviceId);
+        showMemberConfirmation(state, t, t('settings.remoteControl.toast.restored'), owner);
+      } catch (err) {
+        log.warn('restore failed', err);
+        if (!String(err).includes('[MEMBER_POLICY_PUBLISHED]')) {
+          setRevokedControllers(prev);
+          writeCachedStatePatch(api, owner, { revokedControllers: prev });
+        }
+        toast.error(t('settings.remoteControl.toast.restoreFailed'));
+      }
+    },
+    [revokedControllers, t],
+  );
+
+  const setDeviceControlEnabled = useCallback(
+    async (deviceId: string, next: boolean) => {
+      const prev = disabledControlDeviceIdsRef.current;
+      applyDisabledControlDeviceIds(
+        next
+          ? prev.filter((id) => id !== deviceId)
+          : prev.includes(deviceId)
+            ? prev
+            : [...prev, deviceId],
+      );
+      try {
+        const result = await window.electronAPI.deviceLink.setDeviceControlEnabled(deviceId, next);
+        applyDisabledControlDeviceIds(result.disabledControlDeviceIds);
+        toast.success(
+          t(
+            next
+              ? 'settings.devices.toast.controlEnabled'
+              : 'settings.devices.toast.controlDisabled',
+          ),
+        );
+      } catch (err) {
+        log.warn('setDeviceControlEnabled failed', err);
+        const current = disabledControlDeviceIdsRef.current;
+        applyDisabledControlDeviceIds(
+          next
+            ? current.includes(deviceId)
+              ? current
+              : [...current, deviceId]
+            : current.filter((id) => id !== deviceId),
+        );
+        toast.error(t('settings.devices.toast.controlToggleFailed'));
+      }
+    },
+    [applyDisabledControlDeviceIds, t],
+  );
+
+  const rejoinInFlight = useRef(false);
+  const rejoin = useCallback(async () => {
+    if (rejoinInFlight.current) return;
+    rejoinInFlight.current = true;
+    setRejoining(true);
+    try {
+      const result = await window.electronAPI.deviceLink.rejoin();
+      if (result.agentNet === 'requires-approval') {
+        toast.error(t('settings.remoteControl.v2.refusedRejoinRequiresRemoval'));
+      } else {
+        toast.success(
+          t(result.agentNet === 'failed' ? 'settings.devices.rejoin.doneWithoutAgentNet' : 'settings.devices.rejoin.done'),
+        );
+      }
+      if (mounted.current) void refresh();
+    } catch (err) {
+      log.warn('rejoin failed', err);
+      const code = extractIpcError(err)?.code;
+      toast.error(
+        t(
+          code === 'NOT_FOUND'
+            ? 'settings.devices.rejoin.unsupported'
+            : code === 'PRECONDITION_FAILED'
+              ? 'settings.devices.rejoin.agentNetFailed'
+              : 'settings.devices.rejoin.failed',
+        ),
+      );
+    } finally {
+      rejoinInFlight.current = false;
+      if (mounted.current) setRejoining(false);
+    }
+  }, [refresh, t]);
+
+  return {
+    enabled,
+    linkStatus,
+    connectionIssue,
+    standby,
+    devices,
+    controlledBy,
+    revokedControllers,
+    disabledControlDeviceIds,
+    listError,
+    refreshing,
+    refresh,
+    setEnabled,
+    rename,
+    remove,
+    disconnectAll,
+    revoke,
+    restore,
+    setDeviceControlEnabled,
+    rejoining,
+    rejoin,
+  };
+}

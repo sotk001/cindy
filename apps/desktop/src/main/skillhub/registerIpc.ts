@@ -1,0 +1,1219 @@
+import { projectSkillList } from './customizationScanHost';
+import { inspectSkillListGrants } from './customizationScanHost';
+import { createRemoteSkillsHost } from './remoteManagementHost';
+import { joinSharedSkillPreparation } from './sharedSkillPreparation';
+import { remoteResourceRegistry } from '../device-link/remoteResourceRegistry';
+import { REMOTE_RESOURCE_CHANGED_CHANNEL } from '@cindy/device-link';
+import { tapWindowBroadcast, getSafeDataOwnerPushStamp } from '../device-link/broadcast-tap';
+import fs from 'node:fs';
+import { t } from '../i18n.desktop.js';
+import { confirmInWindow } from '../mainConfirmation.js';
+import { throwIpcError } from '../utils/ipcValidate';
+import { isCindyLearnSkillEnabledForListing, setCindySkillEnabled } from './activationPreferences';
+import { isLocalSkillTargetCurrent, isPluginManagedSkillPath, type LocalSkillTarget } from './localSkillTarget';
+import { tryAcquireSkillInstallLock } from './installLock';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import type { Maker } from '@cindy/maker-core';
+import type { BuiltInSkillDescriptor } from '../maker-host/built-in-skills';
+import { BrowserWindow, dialog, ipcMain } from 'electron';
+import { getCurrentDataOwnerId } from '../authManager';
+import { activeOwnerScopeKey, getActiveDataOwnerPushStamp, isAppSessionBoundaryPending } from '../appSessionState';
+import { ensureReady as ensureLocalDbReady } from '../localDb';
+import {
+  getCurrentDbClientSnapshot,
+  type CurrentDbClientSnapshot,
+} from '../localDb/client/current.js';
+import { createLogger } from '../logger';
+import { assertTrustedAppRendererEvent, isTrustedAppRendererWindow } from '../security/trustedAppRenderer.js';
+import { physicalIdentity, projectRootKey, validateRequestedProjects } from './skillScanGrants';
+import { reviewReadParams } from './reviewReadParams';
+import { isSkillhubCatalogScope } from '../../shared/skillhubCatalog.js';
+import { computeFolderHashDetailed } from './folderHash';
+import { comparePublishedSkill } from './publishedComparison';
+import type { SkillhubPublishComparisonParams, SkillhubPublishComparison } from '../../shared/skillhubPublishComparison';
+import { type MdKind, parseAndValidateFrontmatter } from './frontmatterValidation';
+import * as importLocalSkill from './importLocalSkill.desktop';
+import * as installService from './installService.desktop';
+import { runNativeSkillDestinationPicker } from './nativeLocalPick.js';
+import { ServerApiError } from '../serverApiClient.desktop';
+import { type SkillhubMarketService, skillhubIpcError } from './marketService';
+import { createDesktopSkillhubMarketService } from './marketService.desktop';
+import type { PublishParams, PublishProgressEvent } from './publishService';
+import { SkillPublishService } from './publishService.desktop';
+import { configureSkillhubAgentServices } from './agentTools';
+import { currentSkillhubIdentityPolicy } from './identityPolicy';
+import { getAppCapabilities } from '../appCapabilities';
+import { reconcileMineRegistry } from './reconcileMineRegistry';
+import { registryService } from './registry';
+import {
+  isExistingSkillPathGranted,
+  listSkillFolderChildren,
+  readSkillContent,
+  readSkillRawFile,
+  readSkillSiblingFile,
+  renameLocalSkill,
+  resolveExistingSkillPathForGrant,
+  scanAllSkills,
+  writeSkillFile,
+} from './scanner';
+import { computeSnapshotDiff, snapshotExists } from './snapshot';
+import {
+  getLocalSkillUsageDiagnosisContext,
+  getLocalSkillUsageSummary,
+  requestLocalSkillUsageAnalyticsRefresh,
+} from './usageIndexer';
+
+const log = createLogger('skillhub');
+const LOCAL_IMPORT_GRANT_TTL_MS = 10 * 60 * 1_000;
+const MAX_LOCAL_IMPORT_GRANTS = 32;
+
+interface LocalImportGrant {
+  filePath: string;
+  senderId: number;
+  expiresAt: number;
+}
+
+interface ScannedSkillGrantEntry {
+  root: string;
+  projectRootKey?: string;
+  builtIn?: boolean;
+}
+
+interface ScannedSkillGrant {
+  ownerId: string;
+  entries: ScannedSkillGrantEntry[];
+}
+
+function assertReviewOwnerCurrent(ownerScope: string): void {
+  if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== ownerScope) {
+    throwIpcError('PRECONDITION_FAILED', 'Skill review request belongs to an inactive account');
+  }
+}
+
+export interface RegisterSkillhubIpcOptions {
+  remoteIsRelayOnline?: () => boolean;
+  getMaker: () => Maker;
+  getManagedSkillRoots: () => readonly string[];
+  getBuiltInSkills?: () => readonly BuiltInSkillDescriptor[];
+  prepareSharedSkills?: () => Promise<void>;
+  getAllowedProjectRoots: (requestedAliases?: Map<string, string>) => Promise<readonly string[]>;
+  marketService?: SkillhubMarketService;
+  publishService?: SkillPublishService;
+}
+
+export function registerSkillhubIpc(options: RegisterSkillhubIpcOptions): void {
+  const marketService = options.marketService ?? createDesktopSkillhubMarketService();
+  const localImportGrants = new Map<string, LocalImportGrant>();
+  const uninstallConfirmations = new Set<number>();
+  const cleanupGrantKey = (senderId: number, token: string) => `${senderId}:${token}`;
+  const cleanupGrants = new Map<string, { ownerId: string | null; senderId: number }>();
+  const scannedSkillRootsBySender = new Map<number, ScannedSkillGrant>();
+  const localSkillsBySender = new Map<number, Array<{
+    skill: import('./scanner').Skill;
+    target: LocalSkillTarget | null;
+    physicalIdentity: string;
+  }>>();
+  const broadcastLocalChange = () => {
+    if (options.remoteIsRelayOnline && !isAppSessionBoundaryPending()) tapWindowBroadcast(REMOTE_RESOURCE_CHANGED_CHANNEL, { collectionId: 'skills' }, getSafeDataOwnerPushStamp());
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        try { win.webContents.send('skillhub:local-state-changed'); } catch { }
+      }
+    }
+  };
+  const requireLocalSkill = async (event: Electron.IpcMainInvokeEvent, source: string, skillId?: string) => {
+    assertTrustedAppRendererEvent(event);
+    if (typeof source !== 'string' || !path.isAbsolute(source)) throwIpcError('INVALID_PARAMS', 'Invalid Skill');
+    if (skillId !== undefined && (typeof skillId !== 'string' || !skillId)) throwIpcError('INVALID_PARAMS', 'Invalid Skill identity');
+    const ownerId = getCurrentDataOwnerId();
+    const grant = scannedSkillRootsBySender.get(event.sender.id);
+    const record = localSkillsBySender.get(event.sender.id)?.find(({ skill }) =>
+      skill.absolutePath === source && (skillId === undefined || skill.id === skillId));
+    if (!record || !ownerId || grant?.ownerId !== ownerId || isAppSessionBoundaryPending()) {
+      throwIpcError('PRECONDITION_FAILED', 'Refresh the Skill list and retry');
+    }
+    if (record.skill.scope === 'project') {
+      const roots = await options.getAllowedProjectRoots();
+      if (!roots.some((root) => projectRootKey(root) === projectRootKey(record.skill.projectRoot))) {
+        throwIpcError('PERMISSION_DENIED', 'Project is no longer available');
+      }
+    }
+    if (getCurrentDataOwnerId() !== ownerId || isAppSessionBoundaryPending()) {
+      throwIpcError('PRECONDITION_FAILED', 'Account changed; refresh and retry');
+    }
+    try {
+      if (physicalIdentity(source) !== record.physicalIdentity) throw new Error('changed');
+      for (const alias of record.skill.discoveryPaths ?? [record.skill.discoveredPath]) {
+        if (physicalIdentity(alias) !== record.physicalIdentity) throw new Error('changed');
+      }
+    } catch { throwIpcError('PRECONDITION_FAILED', 'Skill source changed; refresh and retry'); }
+    return record;
+  };
+  const scanGenerationBySender = new Map<number, number>();
+  const scanGrantCleanupRegistered = new WeakSet<object>();
+  const cleanupGenerationBySender = new WeakMap<object, number>();
+
+  const ensureScanGrantCleanup = (event: Electron.IpcMainInvokeEvent) => {
+    if (scanGrantCleanupRegistered.has(event.sender)) return;
+    scanGrantCleanupRegistered.add(event.sender);
+    const revokeWindowGrants = () => {
+      cleanupGenerationBySender.set(event.sender, (cleanupGenerationBySender.get(event.sender) ?? 0) + 1);
+      for (const [token, grant] of cleanupGrants) {
+        if (grant.senderId !== event.sender.id) continue;
+        cleanupGrants.delete(token);
+      }
+      scannedSkillRootsBySender.delete(event.sender.id);
+      localSkillsBySender.delete(event.sender.id);
+      scanGenerationBySender.set(event.sender.id, (scanGenerationBySender.get(event.sender.id) ?? 0) + 1);
+    };
+    event.sender.once('destroyed', () => {
+      revokeWindowGrants();
+      scanGenerationBySender.delete(event.sender.id);
+    });
+    event.sender.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) revokeWindowGrants();
+    });
+  };
+
+  const rememberScannedSkillRoots = async (
+    event: Electron.IpcMainInvokeEvent,
+    ownerId: string,
+    generation: number,
+    skills: import('./scanner').Skill[],
+  ) => {
+    const snapshot = await inspectSkillListGrants({ skills,
+      managedSkillRoots: options.getManagedSkillRoots(), builtInSkills: options.getBuiltInSkills?.() ?? [] });
+    if (scanGenerationBySender.get(event.sender.id) !== generation
+      || isAppSessionBoundaryPending() || getCurrentDataOwnerId() !== ownerId) return;
+    scannedSkillRootsBySender.set(event.sender.id, { ownerId, entries: snapshot.entries });
+    localSkillsBySender.set(event.sender.id, snapshot.records);
+  };
+
+  const findScannedSkillGrant = async (
+    event: Electron.IpcMainInvokeEvent,
+    targetPath: string,
+  ): Promise<ScannedSkillGrantEntry | null> => {
+    assertTrustedAppRendererEvent(event);
+    const grant = scannedSkillRootsBySender.get(event.sender.id);
+    const ownerId = getCurrentDataOwnerId();
+    if (
+      !grant
+      || !ownerId
+      || isAppSessionBoundaryPending()
+      || grant.ownerId !== ownerId
+    ) {
+      if (grant) scannedSkillRootsBySender.delete(event.sender.id);
+      return null;
+    }
+    const matchingEntries = grant.entries.filter(({ root, builtIn }) => (
+      builtIn
+        ? isSameOrInside(realPathOrResolved(targetPath), root)
+        : isExistingSkillPathGranted(targetPath, new Set([root]))
+    ));
+    const globalEntry = matchingEntries.find(({ projectRootKey: key }) => !key);
+    if (globalEntry) return globalEntry;
+
+    try {
+      const roots = await options.getAllowedProjectRoots();
+      const allowedKeys = new Set(
+        roots.map(projectRootKey).filter((key): key is string => key !== null),
+      );
+      return matchingEntries.find(({ projectRootKey: key }) => (
+        key !== undefined && allowedKeys.has(key)
+      )) ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const scanGrantDenied = () => ({
+    success: false as const,
+    error: 'path was not granted by this renderer\'s latest SkillHub scan',
+  });
+  const readScannedSkillRawContent = async (
+    event: Electron.IpcMainInvokeEvent,
+    filePath: string,
+  ): Promise<string | null> => {
+    const grant = await findScannedSkillGrant(event, filePath);
+    if (!grant) return null;
+    const raw = await readSkillRawFile({
+      filePath,
+      ...(grant.builtIn ? { attestedRoot: grant.root } : {}),
+    });
+    return raw.success ? raw.content ?? null : null;
+  };
+  const normalizePathForCompare = (value: string): string => {
+    const withoutWindowsNamespace = process.platform === 'win32'
+      ? value.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+      : value;
+    const normalized = path.resolve(withoutWindowsNamespace);
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  };
+  const realPathOrResolved = (value: string): string => {
+    try { return normalizePathForCompare(fs.realpathSync.native(value)); }
+    catch { return normalizePathForCompare(value); }
+  };
+  const isSameOrInside = (candidate: string, root: string): boolean => {
+    const relative = path.relative(root, candidate);
+    return relative === '' || (
+      relative !== '..'
+      && !relative.startsWith(`..${path.sep}`)
+      && !path.isAbsolute(relative)
+    );
+  };
+  const isBuiltInSkillPath = (targetPath: string): boolean => (
+    (options.getBuiltInSkills?.() ?? []).some((skill) => {
+      const root = realPathOrResolved(skill.absolutePath);
+      return isSameOrInside(normalizePathForCompare(targetPath), normalizePathForCompare(skill.absolutePath))
+        || isSameOrInside(realPathOrResolved(targetPath), root);
+    })
+  );
+
+  const sweepLocalImportGrants = () => {
+    const now = Date.now();
+    for (const [token, grant] of localImportGrants) {
+      if (grant.expiresAt <= now) localImportGrants.delete(token);
+    }
+  };
+  const makeRoomForLocalImportGrant = () => {
+    while (localImportGrants.size >= MAX_LOCAL_IMPORT_GRANTS) {
+      const oldestToken = localImportGrants.keys().next().value as string | undefined;
+      if (!oldestToken) break;
+      localImportGrants.delete(oldestToken);
+    }
+  };
+
+  const refreshCodexProjectSkillCache = async (workingDir?: string): Promise<void> => {
+    if (!workingDir) return;
+    try {
+      await options.getMaker().listAgentSkills('codex', {
+        workingDir,
+        forceReload: true,
+      });
+    } catch (err) {
+      log.warn('[skillhub:project-skill-cache] Codex refresh failed:', {
+        workingDir,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const broadcastPublishProgress = (payload: PublishProgressEvent) => {
+    if (isAppSessionBoundaryPending()) return;
+    const stampedPayload = { ...payload, ownerStamp: getActiveDataOwnerPushStamp() };
+    for (const win of BrowserWindow.getAllWindows()) {
+      try {
+        if (isTrustedAppRendererWindow(win)) win.webContents.send('skillhub:publish-progress', stampedPayload);
+      } catch {
+      }
+    }
+  };
+  const broadcastUsageAnalyticsRefreshed = () => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      try {
+        if (!win.isDestroyed()) win.webContents.send('skillhub:usage-analytics-refreshed', {});
+      } catch {
+      }
+    }
+  };
+  const publishService = options.publishService ?? new SkillPublishService({
+    onProgress: broadcastPublishProgress,
+  });
+  if (options.remoteIsRelayOnline) {
+    remoteResourceRegistry.register(createRemoteSkillsHost(options, marketService, broadcastLocalChange, refreshCodexProjectSkillCache).provider());
+  }
+  configureSkillhubAgentServices({
+    market: marketService,
+    publisher: publishService,
+    ownerScope: () => !isAppSessionBoundaryPending() && getCurrentDataOwnerId()
+      && getAppCapabilities().canUseSkillHubCloud && currentSkillhubIdentityPolicy().canWrite
+      ? activeOwnerScopeKey() : null,
+    policy: currentSkillhubIdentityPolicy,
+    isManagedPath: (absolutePath) => isBuiltInSkillPath(absolutePath)
+      || isPluginManagedSkillPath(absolutePath, options.getManagedSkillRoots()),
+    errorCode: (error) => error instanceof ServerApiError ? error.code : 'INTERNAL',
+  });
+  let usageRefreshBroadcastPromise: Promise<void> | null = null;
+  const captureUsageDbSnapshot = (): CurrentDbClientSnapshot => {
+    if (isAppSessionBoundaryPending()) {
+      throw new Error('localDb not ready: app session is switching');
+    }
+    const snapshot = getCurrentDbClientSnapshot();
+    if (!snapshot) throw new Error('DbClient not ready');
+    return snapshot;
+  };
+  const assertUsageDbSnapshotCurrent = (snapshot: CurrentDbClientSnapshot): void => {
+    const current = getCurrentDbClientSnapshot();
+    if (
+      isAppSessionBoundaryPending()
+      || !current
+      || current.client !== snapshot.client
+      || current.clientEpoch !== snapshot.clientEpoch
+      || current.userId !== snapshot.userId
+    ) {
+      throw new Error('localDb not ready: app session switched during Skill usage query');
+    }
+  };
+  const scheduleUsageAnalyticsRefresh = (snapshot: CurrentDbClientSnapshot) => {
+    const promise = requestLocalSkillUsageAnalyticsRefresh(snapshot.client);
+    if (!promise || usageRefreshBroadcastPromise === promise) return;
+    usageRefreshBroadcastPromise = promise;
+    void promise
+      .catch((err) => {
+        log.warn('[skillhub:usage-refresh] failed:', err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        const current = getCurrentDbClientSnapshot();
+        if (
+          !isAppSessionBoundaryPending()
+          && current?.client === snapshot.client
+          && current.clientEpoch === snapshot.clientEpoch
+          && current.userId === snapshot.userId
+        ) {
+          broadcastUsageAnalyticsRefreshed();
+        }
+        if (usageRefreshBroadcastPromise === promise) usageRefreshBroadcastPromise = null;
+      });
+  };
+
+  ipcMain.handle(
+    'skillhub:scan',
+    async (
+      event,
+      params: { projects?: import('./scanner').ProjectInput[] },
+    ) => {
+      assertTrustedAppRendererEvent(event);
+      ensureScanGrantCleanup(event);
+      const scanGeneration = (scanGenerationBySender.get(event.sender.id) ?? 0) + 1;
+      scanGenerationBySender.set(event.sender.id, scanGeneration);
+      scannedSkillRootsBySender.delete(event.sender.id);
+      localSkillsBySender.delete(event.sender.id);
+      try {
+        const scanOwnerId = getCurrentDataOwnerId();
+        const scanOwnerScope = activeOwnerScopeKey();
+        const assertScanCurrent = () => {
+          if (scanGenerationBySender.get(event.sender.id) !== scanGeneration
+            || isAppSessionBoundaryPending() || getCurrentDataOwnerId() !== scanOwnerId
+            || activeOwnerScopeKey() !== scanOwnerScope) {
+            throwIpcError('PRECONDITION_FAILED', 'Skill scan belongs to an inactive account or request');
+          }
+        };
+        if (!scanOwnerId || isAppSessionBoundaryPending()) {
+          throw new Error('active data owner is unavailable');
+        }
+        await joinSharedSkillPreparation(options.prepareSharedSkills, 'scan');
+        assertScanCurrent();
+        const validated = await validateRequestedProjects(
+          params?.projects,
+          options.getAllowedProjectRoots,
+        );
+        assertScanCurrent();
+        const scanned = await scanAllSkills(
+          { projects: validated.projects },
+          options.getMaker(),
+          options.getManagedSkillRoots(),
+          options.getBuiltInSkills?.() ?? [],
+          projectSkillList,
+        );
+        const result = { ...scanned, sources: [...scanned.sources, ...validated.sources] };
+        assertScanCurrent();
+        await rememberScannedSkillRoots(event, scanOwnerId, scanGeneration, result.skills);
+        assertScanCurrent();
+        const pendingCleanups = installService.listPendingUninstallCleanups();
+        for (const { token } of pendingCleanups) {
+          cleanupGrants.set(cleanupGrantKey(event.sender.id, token), { ownerId: scanOwnerId, senderId: event.sender.id });
+        }
+        return {
+          success: true,
+          ...result,
+          pendingCleanups,
+          learnSkillEnabled: result.learnSkillEnabled ?? isCindyLearnSkillEnabledForListing(options.getBuiltInSkills?.() ?? []),
+        };
+      } catch (err) {
+        if (scanGenerationBySender.get(event.sender.id) === scanGeneration) {
+          scannedSkillRootsBySender.delete(event.sender.id);
+          localSkillsBySender.delete(event.sender.id);
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        log.error('[skillhub:scan] failed:', err);
+        return {
+          success: false,
+          error: message,
+          learnSkillEnabled: isCindyLearnSkillEnabledForListing(options.getBuiltInSkills?.() ?? []),
+        };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:read-skill',
+    async (event, params: { mdPath: string }) => {
+      const grant = await findScannedSkillGrant(event, params.mdPath);
+      if (!grant) return scanGrantDenied();
+      return readSkillContent({
+        mdPath: params.mdPath,
+        ...(grant.builtIn ? { attestedRoot: grant.root } : {}),
+      });
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:list-children',
+    async (event, params: { dirPath: string }) => {
+      const grant = await findScannedSkillGrant(event, params.dirPath);
+      if (!grant) return scanGrantDenied();
+      return listSkillFolderChildren({
+        dirPath: params.dirPath,
+        ...(grant.builtIn ? { attestedRoot: grant.root } : {}),
+      });
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:read-sibling-file',
+    async (event, params: { filePath: string }) => {
+      const grant = await findScannedSkillGrant(event, params.filePath);
+      if (!grant) return scanGrantDenied();
+      return readSkillSiblingFile({
+        filePath: params.filePath,
+        ...(grant.builtIn ? { attestedRoot: grant.root } : {}),
+      });
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:read-raw',
+    async (event, params: { filePath: string }) => {
+      const grant = await findScannedSkillGrant(event, params.filePath);
+      if (!grant) return scanGrantDenied();
+      return readSkillRawFile({
+        filePath: params.filePath,
+        ...(grant.builtIn ? { attestedRoot: grant.root } : {}),
+      });
+    },
+  );
+  ipcMain.handle(
+    'skillhub:write-file',
+    async (event, params: { filePath: string; content: string }) => {
+      const grant = await findScannedSkillGrant(event, params.filePath);
+      if (!grant) return scanGrantDenied();
+      if (grant.builtIn || isBuiltInSkillPath(params.filePath)) {
+        return { success: false, error: 'Cindy built-in Skills are read-only' };
+      }
+      return writeSkillFile(params);
+    },
+  );
+  ipcMain.handle(
+    'skillhub:validate-frontmatter',
+    async (_event, params: { content: string; kind: MdKind }) => {
+      try {
+        return { success: true, ...parseAndValidateFrontmatter(params.content, params.kind) };
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+  ipcMain.handle(
+    'skillhub:rename-local',
+    async (event, params: { absolutePath: string; newName: string }) => {
+      const ownerScope = activeOwnerScopeKey();
+      const canMutate = () => ownerScope === activeOwnerScopeKey() && !isAppSessionBoundaryPending();
+      const grant = await findScannedSkillGrant(event, params.absolutePath);
+      if (!grant) return scanGrantDenied();
+      if (grant.builtIn || isBuiltInSkillPath(params.absolutePath)) {
+        return { success: false, error: 'Cindy built-in Skills are read-only' };
+      }
+      if (!canMutate()) return { success: false, error: 'Skill mutation context changed' };
+      const result = await renameLocalSkill(params, canMutate);
+      if (result.success) {
+        const renamedRoot = resolveExistingSkillPathForGrant(result.newAbsolutePath);
+        if (!renamedRoot) {
+          return { success: false, error: 'Skill was renamed; refresh the Skill list and retry' };
+        }
+        grant.root = renamedRoot;
+        broadcastLocalChange();
+      }
+      return result;
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:sync',
+    async (event, params: { skills?: unknown; slugs?: string[] } | undefined) => {
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      event.sender.once('destroyed', cancel);
+      try {
+        return await marketService.sync(params, { signal: controller.signal });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.error('[skillhub:sync] failed:', err);
+        return { success: false, error: message };
+      } finally {
+        event.sender.removeListener('destroyed', cancel);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:list-market',
+    async (_event, params: Parameters<SkillhubMarketService['listMarket']>[0]) => {
+      try {
+        return await marketService.listMarket(params);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.error('[skillhub:list-market] failed:', err);
+        return { success: false, error: message };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:info',
+    async (_event, { name, catalogScope }: { name: string; catalogScope?: unknown }) => {
+      try {
+        return await marketService.info(name, isSkillhubCatalogScope(catalogScope) ? catalogScope : undefined);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const code = (err as { code?: string }).code;
+        if ((err as { statusCode?: number }).statusCode === 404) {
+          return { success: true, deleted: true };
+        }
+        return { success: false, error: message, errorCode: code };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:get-published-files',
+    async (_event, params: { name: string; version?: string; catalogScope?: unknown }) => {
+      try {
+        return await marketService.getPublishedFiles({
+          name: params.name,
+          ...(params.version !== undefined ? { version: params.version } : {}),
+          ...(isSkillhubCatalogScope(params.catalogScope) ? { catalogScope: params.catalogScope } : {}),
+        });
+      } catch (err) {
+        return skillhubIpcError(err);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:read-published-file',
+    async (_event, params: { name: string; path: string; version?: string; catalogScope?: unknown }) => {
+      try {
+        return await marketService.readPublishedFile({
+          name: params.name,
+          path: params.path,
+          ...(params.version !== undefined ? { version: params.version } : {}),
+          ...(isSkillhubCatalogScope(params.catalogScope) ? { catalogScope: params.catalogScope } : {}),
+        });
+      } catch (err) {
+        return skillhubIpcError(err);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:list-published-versions',
+    async (event, params: unknown) => {
+      assertTrustedAppRendererEvent(event);
+      const { slug, catalogScope } = reviewReadParams(params, 'name');
+      const ownerScope = activeOwnerScopeKey();
+      try {
+        assertReviewOwnerCurrent(ownerScope);
+        const result = await marketService.listPublishedVersions(slug, catalogScope);
+        assertReviewOwnerCurrent(ownerScope);
+        return result;
+      } catch (err) {
+        return skillhubIpcError(err);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:update-published',
+    async (_event, { name, fields }: {
+      name: string;
+      fields: Parameters<SkillhubMarketService['updatePublished']>[1];
+    }) => {
+      try {
+        return await marketService.updatePublished(name, fields);
+      } catch (err) {
+        return skillhubIpcError(err);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:delete-published',
+    async (_event, { name }: { name: string }) => {
+      try {
+        return await marketService.deletePublished(name);
+      } catch (err) {
+        return skillhubIpcError(err);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:unpublish-published',
+    async (_event, { name }: { name: string }) => {
+      try {
+        return await marketService.unpublishPublished(name);
+      } catch (err) {
+        return skillhubIpcError(err);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:set-published-visibility',
+    async (_event, params: Omit<Parameters<SkillhubMarketService['setPublishedVisibility']>[0], 'previousCatalogScope'> & { previousCatalogScope?: unknown }) => {
+      try {
+        const { previousCatalogScope, ...fields } = params;
+        return await marketService.setPublishedVisibility({
+          ...fields,
+          ...(isSkillhubCatalogScope(previousCatalogScope) ? { previousCatalogScope } : {}),
+        });
+      } catch (err) {
+        return skillhubIpcError(err);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:get-published-visibility',
+    async (_event, { name }: { name: string }) => {
+      try {
+        return await marketService.getPublishedVisibility(name);
+      } catch (err) {
+        return skillhubIpcError(err);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:get-my-depts',
+    async () => {
+      log.debug('get-my-depts requested');
+      try {
+        const result = await marketService.getMyDepts();
+        log.debug('get-my-depts succeeded', {
+          deptCount: result.ids.length,
+          hasNames: result.names.length > 0,
+        });
+        return result;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn('get-my-depts failed', message);
+        return { success: false, error: message, ids: [], names: [] };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:list-categories',
+    async (_event, params?: { scope?: 'market' | 'team'; includeEmpty?: boolean }) => {
+      try {
+        const scope = params?.scope === 'team' ? 'team' : 'market';
+        return await marketService.listCategories(scope, params?.includeEmpty !== false);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn('list-categories failed', message);
+        return { success: true, categories: [], totalCount: 0, myTotalCount: 0 };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:list-user-teams',
+    async () => {
+      try {
+        return await marketService.listUserTeams();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn('list-user-teams failed', message);
+        return { success: false, error: message, teams: [] };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:get-scan-status',
+    async (event, params: unknown) => {
+      assertTrustedAppRendererEvent(event);
+      const request = reviewReadParams(params, 'slug');
+      const ownerScope = activeOwnerScopeKey();
+      try {
+        assertReviewOwnerCurrent(ownerScope);
+        const result = await marketService.getScanStatus(request);
+        assertReviewOwnerCurrent(ownerScope);
+        return result;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { success: false, error: message, status: 'unknown' };
+      }
+    },
+  );
+
+  ipcMain.handle('skillhub:stop-scan-poll', () => {
+    publishService.stopScanPoll();
+    return { success: true };
+  });
+
+  ipcMain.handle(
+    'skillhub:start-scan-poll',
+    (_event, { slug, version }: { slug: string; version: string }) => {
+      publishService.startScanPoll(slug, version);
+      return { success: true };
+    },
+  );
+
+  ipcMain.handle('skillhub:compare-published', async (event, params: SkillhubPublishComparisonParams): Promise<SkillhubPublishComparison> => {
+    assertTrustedAppRendererEvent(event);
+    if (!params || typeof params !== 'object' || typeof params.absolutePath !== 'string'
+      || params.absolutePath.length > 32768 || (params.skillId !== undefined && (typeof params.skillId !== 'string' || params.skillId.length > 512))
+      || (params.includeDiff !== undefined && typeof params.includeDiff !== 'boolean')) {
+      throwIpcError('INVALID_PARAMS', 'Invalid Skill comparison request');
+    }
+    const owner = activeOwnerScopeKey();
+    const record = await requireLocalSkill(event, params.absolutePath, params.skillId);
+    assertReviewOwnerCurrent(owner);
+    if (record.skill.kind !== 'skill' || record.skill.builtIn) return { status: 'not-owner' };
+    let result: SkillhubPublishComparison;
+    try {
+      result = await comparePublishedSkill(record.skill, marketService, params.includeDiff);
+    } catch (error) {
+      const serviceFailure = error instanceof ServerApiError
+        && (error.statusCode === 0 || error.statusCode === 408 || error.statusCode === 429 || error.statusCode >= 500);
+      result = { status: 'unavailable', ...(serviceFailure ? { reason: 'service' as const } : {}) };
+    }
+    assertReviewOwnerCurrent(owner);
+    const current = await requireLocalSkill(event, params.absolutePath, params.skillId);
+    assertReviewOwnerCurrent(owner);
+    if (current.physicalIdentity !== record.physicalIdentity
+      || current.skill.kind !== record.skill.kind || current.skill.builtIn !== record.skill.builtIn
+      || (current.skill.registrySkillName ?? current.skill.name) !== (record.skill.registrySkillName ?? record.skill.name)
+      || current.skill.registryEntry?.catalogScope !== record.skill.registryEntry?.catalogScope) {
+      return { status: 'unavailable' };
+    }
+    return result;
+  });
+
+  ipcMain.handle(
+    'skillhub:get-folder-hash',
+    async (_event, { absolutePath }: { absolutePath: string }) => {
+      try {
+        const { hash, manifest } = await computeFolderHashDetailed(absolutePath);
+        return { success: true, folderHash: hash, manifest };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { success: false, error: message };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:get-snapshot-diff',
+    async (_event, { absolutePath, name }: { absolutePath: string; name: string }) => {
+      try {
+        const result = await computeSnapshotDiff(absolutePath, name, getCurrentDataOwnerId());
+        return { success: true, ...result };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { success: false, error: message };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:has-snapshot',
+    (_event, { name }: { name: string }) => {
+      return { success: true, exists: snapshotExists(name, getCurrentDataOwnerId()) };
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:get-usage-summary',
+    async (event, { name, mdPath }: { name: string; mdPath?: string }) => {
+      try {
+        const currentSkillContent = mdPath
+          ? await readScannedSkillRawContent(event, mdPath)
+          : null;
+        const readSummary = async () => {
+          const snapshot = captureUsageDbSnapshot();
+          scheduleUsageAnalyticsRefresh(snapshot);
+          const result = await getLocalSkillUsageSummary({
+            skillName: name,
+            currentSkillContent,
+            client: snapshot.client,
+          });
+          assertUsageDbSnapshotCurrent(snapshot);
+          return result;
+        };
+        try {
+          return await readSummary();
+        } catch (err) {
+          if (!isLocalDbNotReady(err)) throw err;
+          const ready = await ensureSkillUsageLocalDbReady();
+          if (!ready.success) return ready;
+          return await readSummary();
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn('[skillhub:get-usage-summary] failed:', message);
+        return { success: false, error: message };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:get-usage-diagnosis-context',
+    async (event, { name, mdPath }: { name: string; mdPath?: string }) => {
+      try {
+        const currentSkillContent = mdPath
+          ? await readScannedSkillRawContent(event, mdPath)
+          : null;
+        const readDiagnosisContext = async () => {
+          const snapshot = captureUsageDbSnapshot();
+          const result = await getLocalSkillUsageDiagnosisContext({
+            skillName: name,
+            currentSkillContent,
+            skillPath: mdPath ?? null,
+            client: snapshot.client,
+          });
+          assertUsageDbSnapshotCurrent(snapshot);
+          return result;
+        };
+        try {
+          return await readDiagnosisContext();
+        } catch (err) {
+          if (!isLocalDbNotReady(err)) throw err;
+          const ready = await ensureSkillUsageLocalDbReady();
+          if (!ready.success) return ready;
+          return await readDiagnosisContext();
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn('[skillhub:get-usage-diagnosis-context] failed:', message);
+        return { success: false, error: message };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:publish',
+    async (event, params: PublishParams) => {
+      const grant = await findScannedSkillGrant(event, params.absolutePath);
+      if (!grant) {
+        const message = 'Refresh the Skill list before publishing';
+        return {
+          success: false as const,
+          errorCode: 'INTERNAL' as const,
+          error: message,
+          message,
+        };
+      }
+      if (grant.builtIn || isBuiltInSkillPath(params.absolutePath)) {
+        const message = 'Cindy built-in Skills cannot be published';
+        return {
+          success: false as const,
+          errorCode: 'INTERNAL' as const,
+          error: message,
+          message,
+        };
+      }
+      return publishService.publish(params);
+    },
+  );
+
+  ipcMain.handle('skillhub:cancel-publish', () => {
+    publishService.cancel();
+    return { success: true };
+  });
+
+  ipcMain.handle('skillhub:pick-destination', async (event, ...args) => {
+    assertTrustedAppRendererEvent(event);
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    const ownerScope = activeOwnerScopeKey();
+    return runNativeSkillDestinationPicker(args, {
+      check() {
+        assertTrustedAppRendererEvent(event);
+        assertReviewOwnerCurrent(ownerScope);
+        if (!parent || parent.isDestroyed()) throwIpcError('PRECONDITION_FAILED', 'Skill picker expired');
+      },
+      pick: () => dialog.showOpenDialog(parent!, { properties: ['openDirectory', 'createDirectory'] }),
+      authorize: async ({ directory, name }) => ({ success: true, installPath: path.join(directory, '.agents', 'skills', name) }),
+    });
+  });
+
+  ipcMain.handle(
+    'skillhub:pick-local',
+    async (event) => {
+      assertTrustedAppRendererEvent(event);
+      const owner = BrowserWindow.fromWebContents(event.sender);
+      if (!owner || owner.isDestroyed()) {
+        return { success: false, errorCode: 'INTERNAL', message: '无法打开文件选择器' };
+      }
+      const picked = await dialog.showOpenDialog(owner, {
+        properties: ['openFile'],
+        filters: [{ name: 'Skill package', extensions: ['zip', 'md'] }],
+      });
+      const filePath = picked.filePaths[0];
+      if (picked.canceled || !filePath) {
+        return { success: true, canceled: true };
+      }
+
+      const inspected = await importLocalSkill.inspectLocalSkill({ filePath });
+      if (!inspected.success) return inspected;
+
+      sweepLocalImportGrants();
+      makeRoomForLocalImportGrant();
+      const grantToken = randomUUID();
+      localImportGrants.set(grantToken, {
+        filePath,
+        senderId: event.sender.id,
+        expiresAt: Date.now() + LOCAL_IMPORT_GRANT_TTL_MS,
+      });
+      return {
+        success: true,
+        canceled: false,
+        grantToken,
+        name: inspected.name,
+        description: inspected.description,
+        version: inspected.version,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:import-local',
+    async (
+      event,
+      params: { grantToken?: unknown; installPath?: unknown; force?: unknown },
+    ) => {
+      assertTrustedAppRendererEvent(event);
+      sweepLocalImportGrants();
+      if (
+        typeof params?.grantToken !== 'string' ||
+        !params.grantToken ||
+        params.grantToken.length > 128
+      ) {
+        return { success: false, errorCode: 'PERMISSION_DENIED', message: '本地导入授权无效' };
+      }
+      const grant = localImportGrants.get(params.grantToken);
+      if (!grant || grant.senderId !== event.sender.id) {
+        return {
+          success: false,
+          errorCode: 'PERMISSION_DENIED',
+          message: '本地导入授权不存在、已过期或不属于当前窗口',
+        };
+      }
+      const result = await importLocalSkill.importLocalSkill({
+        filePath: grant.filePath,
+        ...(typeof params.installPath === 'string' && params.installPath
+          ? { installPath: params.installPath }
+          : {}),
+        ...(params.force === true ? { force: true } : {}),
+      });
+      if (!result.success) return result;
+      localImportGrants.delete(params.grantToken);
+      await refreshCodexProjectSkillCache(result.projectWorkingDir);
+      return {
+        success: true,
+        name: result.name,
+        description: result.description,
+        version: result.version,
+        absolutePath: result.absolutePath,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:install',
+    async (event, params: import('./installService.desktop').InstallParams) => {
+      const publicParams: import('./installService.desktop').InstallParams = {
+        name: params.name,
+        ...(params.version !== undefined ? { version: params.version } : {}),
+        ...(isSkillhubCatalogScope(params.catalogScope) ? { catalogScope: params.catalogScope } : {}),
+        ...(params.force !== undefined ? { force: params.force } : {}),
+        ...(params.installPath !== undefined ? { installPath: params.installPath } : {}),
+        ...(params.skipBackup !== undefined ? { skipBackup: params.skipBackup } : {}),
+      };
+      const result = await installService.install(publicParams, (e) => {
+        event.sender.send('skillhub:install-progress', e);
+      });
+      if (!result.success) return result;
+      await refreshCodexProjectSkillCache(result.projectWorkingDir);
+      return {
+        success: true,
+        name: result.name,
+        version: result.version,
+        absolutePath: result.absolutePath,
+        ...(result.replacedBackupPath ? { replacedBackupPath: result.replacedBackupPath } : {}),
+      };
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:cancel-install',
+    (_event, { name }: { name: string }) => {
+      const ok = installService.cancelInstall(name);
+      return { success: ok };
+    },
+  );
+
+  ipcMain.handle('skillhub:set-enabled', async (event, params: { absolutePath: string; skillId?: string; enabled: boolean }) => {
+    if (typeof params?.enabled !== 'boolean') throwIpcError('INVALID_PARAMS', 'Invalid Skill state');
+    const record = await requireLocalSkill(event, params.absolutePath, params.skillId);
+    const { skill } = record;
+    if (skill.managedByPlugin || isPluginManagedSkillPath(skill.absolutePath, options.getManagedSkillRoots())) {
+      throwIpcError('PRECONDITION_FAILED', 'Manage this Skill in its plugin');
+    }
+    const discoveryPaths = (localSkillsBySender.get(event.sender.id) ?? [])
+      .filter((item) => item.physicalIdentity === record.physicalIdentity)
+      .flatMap((item) => item.skill.discoveryPaths ?? [item.skill.discoveredPath]);
+    const ownerId = getCurrentDataOwnerId();
+    const canMutate = () => {
+      if (ownerId !== getCurrentDataOwnerId() || isAppSessionBoundaryPending()
+        || isPluginManagedSkillPath(skill.absolutePath, options.getManagedSkillRoots())) return false;
+      try {
+        return physicalIdentity(skill.absolutePath) === record.physicalIdentity
+          && (skill.discoveryPaths ?? [skill.discoveredPath]).every((alias) => physicalIdentity(alias) === record.physicalIdentity);
+      } catch { return false; }
+    };
+    const release = tryAcquireSkillInstallLock(skill.name, 'market-uninstall');
+    if (!release) throwIpcError('PRECONDITION_FAILED', 'Skill is being changed; retry shortly');
+    try {
+      await setCindySkillEnabled(skill.absolutePath, params.enabled, canMutate, discoveryPaths);
+    } catch { throwIpcError('INTERNAL', 'Could not save Skill state; retry'); }
+    finally { release(); }
+    broadcastLocalChange();
+    return { cindyEnabled: params.enabled };
+  });
+
+  ipcMain.handle(
+    'skillhub:uninstall',
+    async (event, { absolutePath, skillId }: { absolutePath: string; skillId?: string }) => {
+      const { target, skill } = await requireLocalSkill(event, absolutePath, skillId);
+      if (skill.builtIn || !target || !isLocalSkillTargetCurrent(target) || isPluginManagedSkillPath(target.sourcePath, options.getManagedSkillRoots())) {
+        throwIpcError('PRECONDITION_FAILED', 'Skill cannot be uninstalled; refresh and retry');
+      }
+      const ownerId = getCurrentDataOwnerId();
+      const cleanupGeneration = cleanupGenerationBySender.get(event.sender) ?? 0;
+      const parent = BrowserWindow.fromWebContents(event.sender);
+      if (!parent || parent.isDestroyed() || uninstallConfirmations.has(event.sender.id)) {
+        throwIpcError('PRECONDITION_FAILED', 'Skill confirmation is unavailable');
+      }
+      uninstallConfirmations.add(event.sender.id);
+      let confirmed: boolean;
+      try {
+        const title = t('skillhub.detail.uninstallDialog.title').replace('{{name}}', () => skill.name);
+        confirmed = await confirmInWindow(parent, {
+          title,
+          message: title,
+          detail: [
+            t(target.linkOnly ? 'skillhub.management.unlinkDescription' : 'skillhub.management.trashDescription'),
+            t(skill.scope === 'project' ? 'skillhub.management.projectScope' : 'skillhub.management.globalScope')
+              .replace('{{project}}', () => skill.projectRoot ?? ''),
+            t('skillhub.management.sharedImpact'), target.operationPath,
+          ].join('\n\n'),
+          confirmText: t('skillhub.detail.uninstallDialog.confirm'),
+          cancelText: t('skillhub.detail.uninstallDialog.cancel'),
+          confirmVariant: 'destructive',
+        });
+      } catch { throwIpcError('INTERNAL', 'Could not confirm Skill uninstall; retry'); }
+      finally { uninstallConfirmations.delete(event.sender.id); }
+      if (!confirmed) return { success: false, errorCode: 'CANCELLED', message: '' };
+      const current = await requireLocalSkill(event, absolutePath, skillId);
+      const approvalCurrent = () => !parent.isDestroyed()
+        && cleanupGeneration === (cleanupGenerationBySender.get(event.sender) ?? 0)
+        && ownerId === getCurrentDataOwnerId() && !isAppSessionBoundaryPending();
+      if (!approvalCurrent() || current.target?.identity !== target.identity
+        || JSON.stringify(current.target.aliases) !== JSON.stringify(target.aliases)) {
+        throwIpcError('PRECONDITION_FAILED', 'Skill confirmation expired; refresh and retry');
+      }
+      const result = await installService.uninstall(absolutePath, target,
+        () => approvalCurrent()
+          && !isPluginManagedSkillPath(target.sourcePath, options.getManagedSkillRoots()));
+      if (!result.success) {
+        broadcastLocalChange();
+        throwIpcError('INTERNAL', 'Could not move Skill to the trash; retry');
+      }
+      await refreshCodexProjectSkillCache(result.projectWorkingDir);
+      broadcastLocalChange();
+      if (result.cleanupToken) {
+        if (!approvalCurrent()) {
+          return { success: true };
+        }
+        cleanupGrants.set(cleanupGrantKey(event.sender.id, result.cleanupToken), { ownerId, senderId: event.sender.id });
+      }
+      return { success: true, ...(result.cleanupToken ? { cleanupToken: result.cleanupToken } : {}) };
+    },
+  );
+
+  ipcMain.handle('skillhub:retry-uninstall-cleanup', async (event, token: string) => {
+    assertTrustedAppRendererEvent(event);
+    const key = cleanupGrantKey(event.sender.id, token);
+    const grant = cleanupGrants.get(key);
+    const canMutate = () => !!grant && grant.ownerId === getCurrentDataOwnerId()
+      && cleanupGrants.get(key) === grant
+      && grant.senderId === event.sender.id && !isAppSessionBoundaryPending();
+    if (!canMutate()) throwIpcError('PRECONDITION_FAILED', 'Cleanup is no longer available');
+    const complete = await installService.retryUninstallCleanup(token, canMutate);
+    if (complete) cleanupGrants.delete(key);
+    broadcastLocalChange();
+    return { complete };
+  });
+
+  ipcMain.handle(
+    'skillhub:reconcile-mine-registry',
+    async (
+      _event,
+      {
+        items,
+      }: {
+        items: Array<{ name: string; absolutePath: string; version: string; authorId: string; folderHash?: string }>;
+      },
+    ) => {
+      return reconcileMineRegistry(items);
+    },
+  );
+
+  ipcMain.handle(
+    'skillhub:registry:get-by-name',
+    async (_event, { name }: { name: string }) => {
+      try {
+        const manifest = await registryService.readManifest(name);
+        return { success: true, manifest };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.error('[skillhub:registry:get-by-name] failed:', err);
+        return { success: false, error: message };
+      }
+    },
+  );
+}
+
+function isLocalDbNotReady(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /localDb not ready/i.test(message);
+}
+
+async function ensureSkillUsageLocalDbReady(): Promise<{ success: true } | { success: false; error: string }> {
+  if (isAppSessionBoundaryPending()) {
+    return { success: false, error: 'localDb not ready: app session is switching' };
+  }
+  const ownerId = getCurrentDataOwnerId();
+  if (!ownerId) {
+    return { success: false, error: 'localDb not ready: active data owner missing' };
+  }
+  const result = await ensureLocalDbReady(ownerId);
+  if (!result.ready) {
+    return { success: false, error: result.error.message };
+  }
+  return { success: true };
+}

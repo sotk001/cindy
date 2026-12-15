@@ -1,0 +1,420 @@
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { Logger, McpProvider, McpProviderContext } from '@cindy/maker-core';
+import { getLiziMcpSessionContext, type LiziMcpSessionContext } from '@cindy/mcps';
+import { pluginIdForKnownProviderName } from '../maker-host/plugins/builtin-plugins.js';
+import {
+  CODEX_ALLOWED_BUILTIN_PLUGIN_IDS_KEY,
+  CODEX_DISABLED_BUILTIN_PLUGIN_IDS_KEY,
+  isFrozenMcpServerAllowed,
+} from './codexBuiltinToolPolicy.js';
+import {
+  CINDY_MAKE_MCP_SERVER_NAME,
+  isCindyMakeVendorOptions,
+} from '../../shared/cindyMakeSession.js';
+import type { CodexHttpBridge } from './codexHttpBridge.js';
+import { hasImChannelVendorOptions } from '../../shared/botImConnection.js';
+import {
+  isOrcaWorkerVendorOptions,
+  isSlackSessionEnabled,
+  ORCA_WORKER_BRIDGE_MCP_SERVER_NAME,
+  SLACK_MCP_SERVER_NAME,
+} from './sessionMcpGating.js';
+
+
+
+export interface CodexExtraSpawnConfig {
+  extraArgs: string[];
+  extraEnv: Record<string, string>;
+  bridge: CodexHttpBridge | null;
+  bridgeServerNames: string[];
+  buildSessionMcpConfig?: (
+    sessionInstanceId: string,
+    session?: { vendorOptions?: Record<string, unknown>; workingDir?: string },
+  ) => Record<string, unknown>;
+}
+
+export interface GetCodexExtraSpawnConfigOptions {
+  mcpProviders: McpProvider[];
+  logger: Logger;
+}
+
+export function createCodexEnvironment(ports: { startCodexHttpBridge: ReturnType<typeof import('./codexHttpBridge.js').createCodexHttpBridgeRuntime>['startCodexHttpBridge']; withMcpRouteIdentity: ReturnType<typeof import('./codexHttpBridge.js').createCodexHttpBridgeRuntime>['withMcpRouteIdentity']; getRemoteMcpBridgeToken: () => string | null; appServerIds: () => string[]; }) {
+const { startCodexHttpBridge, withMcpRouteIdentity, getRemoteMcpBridgeToken, appServerIds } = ports;
+
+
+const TOKEN_ENV = 'LIZI_MCP_TOKEN';
+const MCP_TIMEOUT_SEC = 10 * 60;
+
+function tomlDottedKeySegment(key: string): string {
+  if (/^[A-Za-z0-9_-]+$/.test(key)) return key;
+  return `"${key.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+let cached: Promise<CodexExtraSpawnConfig> | null = null;
+let activeBridge: CodexHttpBridge | null = null;
+let activeBridgeServerNames: string[] | null = null;
+const disabledPluginPolicyByThread = new Map<
+  string,
+  { sessionInstanceId?: string; disabledPolicy: unknown; allowedPolicy: unknown }
+>();
+const callerProvenanceByThread = new Map<
+  string,
+  {
+    sessionInstanceId: string;
+    mcpCallerKind?: LiziMcpSessionContext['mcpCallerKind'];
+    mcpCallerAttested?: boolean;
+  }
+>();
+
+function getCodexExtraSpawnConfig(
+  opts: GetCodexExtraSpawnConfigOptions,
+): Promise<CodexExtraSpawnConfig> {
+  if (cached) return cached;
+  cached = doStart(opts).catch((err) => {
+    cached = null;
+    throw err;
+  });
+  return cached;
+}
+
+let shutdownHook: (() => void) | null = null;
+
+function setCodexEnvironmentShutdownHook(fn: (() => void) | null): void {
+  shutdownHook = fn;
+}
+
+function getActiveCodexBridgeInstanceId(): string | null {
+  return activeBridge?.instanceId ?? null;
+}
+
+function getActiveCodexBridgeServerNames(): string[] | null {
+  return activeBridgeServerNames ? [...activeBridgeServerNames] : null;
+}
+
+async function shutdownCodexEnvironment(): Promise<void> {
+  const cur = cached;
+  if (!cur) return;
+  cached = null;
+  let bridge: CodexHttpBridge | null = null;
+  try {
+    const cfg = await cur;
+    bridge = cfg.bridge;
+    await bridge?.shutdown();
+  } catch {
+  } finally {
+    if (!bridge || activeBridge === bridge) {
+      activeBridge = null;
+      activeBridgeServerNames = null;
+    }
+    disabledPluginPolicyByThread.clear();
+    callerProvenanceByThread.clear();
+  }
+  try {
+    shutdownHook?.();
+  } catch {
+  }
+}
+
+function registerCodexMcpThreadContext(
+  threadId: string,
+  ctx: LiziMcpSessionContext,
+  opts?: { refreshDisabledPolicy?: boolean },
+): void {
+  const requestedPolicy = ctx.vendorOptions?.[CODEX_DISABLED_BUILTIN_PLUGIN_IDS_KEY];
+  const requestedAllowedPolicy = ctx.vendorOptions?.[CODEX_ALLOWED_BUILTIN_PLUGIN_IDS_KEY];
+  const frozen = disabledPluginPolicyByThread.get(threadId);
+  if (
+    !frozen
+    || frozen.sessionInstanceId !== ctx.sessionInstanceId
+    || (opts?.refreshDisabledPolicy === true && frozen.allowedPolicy === undefined && requestedAllowedPolicy === undefined)
+  ) {
+    disabledPluginPolicyByThread.set(threadId, {
+      ...(ctx.sessionInstanceId ? { sessionInstanceId: ctx.sessionInstanceId } : {}),
+      disabledPolicy: requestedPolicy,
+      allowedPolicy: requestedAllowedPolicy,
+    });
+  }
+  const effectivePolicy = disabledPluginPolicyByThread.get(threadId)?.disabledPolicy;
+  const effectiveAllowedPolicy = disabledPluginPolicyByThread.get(threadId)?.allowedPolicy;
+  const previousProvenance = callerProvenanceByThread.get(threadId);
+  const sameSessionInstance =
+    ctx.sessionInstanceId !== undefined &&
+    previousProvenance?.sessionInstanceId === ctx.sessionInstanceId;
+  if (ctx.sessionInstanceId !== undefined) {
+    callerProvenanceByThread.set(threadId, {
+      sessionInstanceId: ctx.sessionInstanceId,
+      ...(sameSessionInstance && ctx.mcpCallerKind === undefined
+        ? previousProvenance?.mcpCallerKind !== undefined
+          ? { mcpCallerKind: previousProvenance.mcpCallerKind }
+          : {}
+        : ctx.mcpCallerKind !== undefined
+          ? { mcpCallerKind: ctx.mcpCallerKind }
+          : {}),
+      ...(sameSessionInstance && ctx.mcpCallerAttested === undefined
+        ? previousProvenance?.mcpCallerAttested !== undefined
+          ? { mcpCallerAttested: previousProvenance.mcpCallerAttested }
+          : {}
+        : ctx.mcpCallerAttested !== undefined
+          ? { mcpCallerAttested: ctx.mcpCallerAttested }
+          : {}),
+    });
+  } else {
+    callerProvenanceByThread.delete(threadId);
+  }
+  const effectiveProvenance = callerProvenanceByThread.get(threadId);
+  activeBridge?.registerThreadContext(threadId, {
+    ...ctx,
+    ...(effectiveProvenance?.mcpCallerKind !== undefined
+      ? { mcpCallerKind: effectiveProvenance.mcpCallerKind }
+      : { mcpCallerKind: undefined }),
+    ...(effectiveProvenance?.mcpCallerAttested !== undefined
+      ? { mcpCallerAttested: effectiveProvenance.mcpCallerAttested }
+      : { mcpCallerAttested: undefined }),
+    vendorOptions: {
+      ...ctx.vendorOptions,
+      [CODEX_DISABLED_BUILTIN_PLUGIN_IDS_KEY]: effectivePolicy,
+      [CODEX_ALLOWED_BUILTIN_PLUGIN_IDS_KEY]: effectiveAllowedPolicy,
+    },
+  });
+}
+
+function prepareCodexMcpToolCancellation(identity: {
+  sessionId: string; sessionInstanceId: string; threadId: string;
+}): () => void {
+  const bridge = activeBridge;
+  const cancel = bridge?.prepareToolCancellation(identity);
+  return () => { if (activeBridge === bridge) cancel?.(); };
+}
+
+function unregisterCodexMcpThreadContext(
+  threadId: string,
+  expectedSessionInstanceId?: string,
+): void {
+  const frozen = disabledPluginPolicyByThread.get(threadId);
+  const provenance = callerProvenanceByThread.get(threadId);
+  if (
+    expectedSessionInstanceId !== undefined &&
+    ((frozen !== undefined && frozen.sessionInstanceId !== expectedSessionInstanceId) ||
+      (provenance !== undefined && provenance.sessionInstanceId !== expectedSessionInstanceId))
+  ) {
+    return;
+  }
+  disabledPluginPolicyByThread.delete(threadId);
+  callerProvenanceByThread.delete(threadId);
+  activeBridge?.unregisterThreadContext(threadId, expectedSessionInstanceId);
+}
+
+function closeCodexMcpSessionInstance(sessionInstanceId: string): void {
+  activeBridge?.closeSessionInstance(sessionInstanceId);
+}
+
+const TELEGRAM_BOT_MCP_SERVER_NAME = 'cindy_telegram_bot';
+
+async function doStart(
+  opts: GetCodexExtraSpawnConfigOptions,
+): Promise<CodexExtraSpawnConfig> {
+  const log = opts.logger.child('codex-environment');
+
+  const ctx: McpProviderContext = {
+    agentKind: 'codex',
+    workingDir: '',
+    vendorOptions: {},
+    getSessionContext: () => {
+      const active = getLiziMcpSessionContext();
+      if (active?.agentKind !== 'codex' && active?.agentKind !== 'claude-code') return undefined;
+      return {
+        agentKind: active.agentKind,
+        workingDir: active.workingDir,
+        ...(active.memoryScopeKey ? { memoryScopeKey: active.memoryScopeKey } : {}),
+        ...(active.remoteHostId ? { remoteHostId: active.remoteHostId } : {}),
+        vendorOptions: active.vendorOptions,
+        sessionId: active.sessionId,
+        ...(active.mcpCallerKind ? { mcpCallerKind: active.mcpCallerKind } : {}),
+        ...(active.mcpCallerAttested ? { mcpCallerAttested: true } : {}),
+        ...(active.sessionInstanceId
+          ? { sessionInstanceId: active.sessionInstanceId }
+          : {}),
+        getSessionContext: ctx.getSessionContext,
+      };
+    },
+  };
+  const serverFactories: Parameters<typeof startCodexHttpBridge>[0]['serverFactories'] = Object.create(null);
+  const pluginIdByServerName: Record<string, string> = Object.create(null);
+  const remoteHttpServers: Record<
+    string,
+    { url: string; bearerTokenEnvVar?: string; envHttpHeaders?: Record<string, string> }
+  > = Object.create(null);
+  const extraEnv: Record<string, string> = {};
+  for (const provider of opts.mcpProviders) {
+    if (provider.isEnabled && !provider.isEnabled(ctx)) continue;
+
+    const providerEnv = await provider.getExtraEnv?.(ctx);
+    if (providerEnv) Object.assign(extraEnv, providerEnv);
+
+    const codexConfig = provider.toCodexMcpConfig?.(ctx);
+    if (codexConfig?.type === 'http') {
+      if (codexConfig.bearerTokenEnvVar && !extraEnv[codexConfig.bearerTokenEnvVar]) {
+        log.warn('skipping remote HTTP MCP provider - missing bearer token env', {
+          providerName: provider.name,
+          envVar: codexConfig.bearerTokenEnvVar,
+        });
+      } else {
+        remoteHttpServers[provider.name] = {
+          url: codexConfig.url,
+          ...(codexConfig.bearerTokenEnvVar ? { bearerTokenEnvVar: codexConfig.bearerTokenEnvVar } : {}),
+          ...(codexConfig.envHttpHeaders && Object.keys(codexConfig.envHttpHeaders).length > 0
+            ? { envHttpHeaders: codexConfig.envHttpHeaders }
+            : {}),
+        };
+      }
+      continue;
+    }
+
+    const toClaudeSdkConfig = provider.toClaudeSdkConfig;
+    if (!toClaudeSdkConfig) continue;
+
+    const createServer = (startup?: LiziMcpSessionContext): McpServer => {
+      const cfg = toClaudeSdkConfig.call(provider, startup
+        ? { ...ctx, ...startup, agentKind: ctx.agentKind, getSessionContext: ctx.getSessionContext }
+        : ctx) as
+        | { type?: string; name?: string; instance?: unknown }
+        | null;
+      if (cfg?.type !== 'sdk' || !cfg.instance) {
+        throw new Error(
+          `provider ${provider.name} did not return an SDK McpServer instance`,
+        );
+      }
+      return cfg.instance as McpServer;
+    };
+
+    let firstInstance: McpServer | null;
+    try {
+      firstInstance = createServer();
+    } catch (err) {
+      log.warn('skipping provider - toClaudeSdkConfig did not return SDK instance', {
+        providerName: provider.name,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
+
+    serverFactories[provider.name] = (startup) => {
+      if (startup) return createServer(startup);
+      if (firstInstance) {
+        const instance = firstInstance;
+        firstInstance = null;
+        return instance;
+      }
+      return createServer();
+    };
+    const pluginId = pluginIdForKnownProviderName(provider.name);
+    if (pluginId) pluginIdByServerName[provider.name] = pluginId;
+  }
+
+  if (Object.keys(serverFactories).length === 0 && Object.keys(remoteHttpServers).length === 0) {
+    throw new Error('codexEnvironment: no MCP server instances available from providers');
+  }
+
+  const bridge = Object.keys(serverFactories).length > 0
+    ? await startCodexHttpBridge({
+        serverFactories,
+        appServerNames: Object.keys(serverFactories).filter(name => appServerIds().includes(name)),
+        pluginIdByServerName,
+        additionalBearerTokens: () => {
+          const t = getRemoteMcpBridgeToken();
+          return t ? [t] : [];
+        },
+        logger: opts.logger,
+      })
+    : null;
+  const bridgeServerNames = Object.keys(serverFactories);
+  activeBridge = bridge;
+  activeBridgeServerNames = bridge ? bridgeServerNames : null;
+
+  const extraArgs: string[] = [];
+  for (const [name, cfg] of Object.entries(remoteHttpServers)) {
+    extraArgs.push('-c', `mcp_servers.${name}.url="${cfg.url}"`);
+    if (cfg.bearerTokenEnvVar) {
+      extraArgs.push('-c', `mcp_servers.${name}.bearer_token_env_var="${cfg.bearerTokenEnvVar}"`);
+    }
+    for (const [headerName, envVar] of Object.entries(cfg.envHttpHeaders ?? {})) {
+      extraArgs.push(
+        '-c',
+        `mcp_servers.${name}.env_http_headers.${tomlDottedKeySegment(headerName)}="${envVar}"`,
+      );
+    }
+    extraArgs.push('-c', `mcp_servers.${name}.startup_timeout_sec=${MCP_TIMEOUT_SEC}`);
+    extraArgs.push('-c', `mcp_servers.${name}.tool_timeout_sec=${MCP_TIMEOUT_SEC}`);
+  }
+  for (const name of bridgeServerNames) {
+    const url = bridge!.url(name);
+    extraArgs.push('-c', `mcp_servers.${name}.url="${url}"`);
+    extraArgs.push('-c', `mcp_servers.${name}.bearer_token_env_var="${TOKEN_ENV}"`);
+    if (appServerIds().includes(name)) extraArgs.push('-c', `mcp_servers.${name}.enabled=false`);
+    extraArgs.push('-c', `mcp_servers.${name}.startup_timeout_sec=${MCP_TIMEOUT_SEC}`);
+    const toolTimeoutSec = name === 'cindy_helper' ? 62 * 60 : MCP_TIMEOUT_SEC;
+    extraArgs.push('-c', `mcp_servers.${name}.tool_timeout_sec=${toolTimeoutSec}`);
+  }
+
+  log.info('codex MCP bridge wired', {
+    port: bridge?.port ?? null,
+    servers: [...bridgeServerNames, ...Object.keys(remoteHttpServers)],
+    remoteHttpServers: Object.keys(remoteHttpServers),
+    extraArgsCount: extraArgs.length,
+  });
+
+  return {
+    extraArgs,
+    extraEnv: {
+      ...extraEnv,
+      ...(bridge ? { [TOKEN_ENV]: bridge.token } : {}),
+    },
+    bridge,
+    bridgeServerNames,
+    ...(bridge
+      ? {
+          buildSessionMcpConfig: (
+            sessionInstanceId: string,
+            session?: { vendorOptions?: Record<string, unknown>; workingDir?: string },
+          ) => ({
+            ...Object.fromEntries(
+              bridgeServerNames.map((name) => [
+                `mcp_servers.${name}.url`,
+                withMcpRouteIdentity(bridge.url(name), { sessionInstanceId }),
+              ]),
+            ),
+            ...Object.fromEntries(bridgeServerNames.filter((name) => appServerIds().includes(name))
+              .map((name) => [`mcp_servers.${name}.enabled`, isFrozenMcpServerAllowed(session?.vendorOptions, name)])),
+            ...(bridgeServerNames.includes(CINDY_MAKE_MCP_SERVER_NAME)
+              && !isCindyMakeVendorOptions(session?.vendorOptions)
+              ? { [`mcp_servers.${CINDY_MAKE_MCP_SERVER_NAME}.enabled`]: false }
+              : {}),
+            ...(bridgeServerNames.includes('cindy_imessage')
+              && !hasImChannelVendorOptions(session?.vendorOptions, 'imessage')
+              ? { 'mcp_servers.cindy_imessage.enabled': false } : {}),
+            ...(bridgeServerNames.includes(TELEGRAM_BOT_MCP_SERVER_NAME)
+              && !hasImChannelVendorOptions(session?.vendorOptions, 'telegram')
+              ? { [`mcp_servers.${TELEGRAM_BOT_MCP_SERVER_NAME}.enabled`]: false }
+              : {}),
+            ...(bridgeServerNames.includes(ORCA_WORKER_BRIDGE_MCP_SERVER_NAME)
+              && !isOrcaWorkerVendorOptions(session?.vendorOptions)
+              ? { [`mcp_servers.${ORCA_WORKER_BRIDGE_MCP_SERVER_NAME}.enabled`]: false }
+              : {}),
+            ...(bridgeServerNames.includes(SLACK_MCP_SERVER_NAME)
+              && !isSlackSessionEnabled(opts.mcpProviders, 'codex', session)
+              ? { [`mcp_servers.${SLACK_MCP_SERVER_NAME}.enabled`]: false }
+              : {}),
+          }),
+        }
+      : {}),
+  };
+}
+
+function withCodexMcpDiscoveryContext<T>(
+  ctx: LiziMcpSessionContext,
+  run: () => Promise<T>,
+): Promise<T> {
+  return activeBridge ? activeBridge.withDiscoveryContext(ctx, run) : run();
+}
+return { getCodexExtraSpawnConfig, setCodexEnvironmentShutdownHook, getActiveCodexBridgeInstanceId, getActiveCodexBridgeServerNames, shutdownCodexEnvironment, registerCodexMcpThreadContext, prepareCodexMcpToolCancellation, unregisterCodexMcpThreadContext, closeCodexMcpSessionInstance, withCodexMcpDiscoveryContext };
+}

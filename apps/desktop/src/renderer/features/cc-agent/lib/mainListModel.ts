@@ -1,0 +1,745 @@
+import { projectKeyComparisonKey, type ProjectKeyComparisonScope } from '../../../../shared/projectKeys';
+import type { Session } from '@/lib/ccAgent.types';
+import { withProjectSessions } from './projectGrouping';
+import { CINDY_MAKE_ENABLED } from '@cindy/maker-shared/cindy-make-feature';
+import { belongsInImSidebarGroup, isImSidebarSession } from '@cindy/maker-shared/session-list';
+import { isTeammateProjectPath } from '@cindy/maker-shared/teammate-project';
+import { sessionRowKey } from '../sidebar/sessionRowKey';
+import { isCindyMakeFamilySource } from '../../../../shared/cindyMakeMerge';
+import {
+  MACHINE_ALL,
+  MACHINE_LOCAL,
+  type MachineSelection,
+} from '@/features/device-link/selectedMachineStore';
+
+import { LIVE_TASK_PRIORITY, liveTaskPriorityRank } from '../../../../shared/liveTaskPriority';
+import type { FilterProjectOrder, FilterSortBy } from '../hooks/helpers/sidebarFilterCore';
+import { normalizeManualProjectOrder } from '../hooks/helpers/sidebarFilterCore';
+import {
+  getAutomationSidebarGroupInfo,
+  groupAutomationSidebarEntries,
+  type AutomationScheduleSessionInfo,
+  type SidebarSessionEntry,
+} from './automationSidebarGrouping';
+import { sessionActivityMs, sessionCreatedMs } from './dateSessionGrouping';
+import type { ProjectNode } from './projectGrouping';
+
+export type MainListEntry =
+  | { kind: 'project'; project: ProjectNode }
+  | { kind: 'dialogue-group'; sessions: Session[] }
+  | { kind: 'plugin-group'; sessions: Session[] }
+  | { kind: 'cindy-make-group'; sessions: Session[] }
+  | { kind: 'automations-group'; sessions: Session[] }
+  | { kind: 'im-group'; sessions: Session[] }
+  | SidebarSessionEntry;
+
+export interface MainListPriorityContext {
+  runningSessionIds: ReadonlySet<string>;
+  remotePriorityByRow?: ReadonlyMap<string, number>;
+  remoteUnreadScheduleRows?: ReadonlySet<string>;
+  remoteWaitingRows?: ReadonlySet<string>;
+  attentionSessionIds: ReadonlySet<string>;
+  waitingSessionIds?: ReadonlySet<string>;
+  heldPriorityRanks?: ReadonlyMap<string, number>;
+  recentlyViewedAtMs?: ReadonlyMap<string, number>;
+}
+
+const EMPTY_PRIORITY_CONTEXT: MainListPriorityContext = {
+  runningSessionIds: new Set<string>(),
+  attentionSessionIds: new Set<string>(),
+};
+
+export function naturalPriorityRankForId(
+  sessionId: string,
+  ctx: Pick<
+    MainListPriorityContext,
+    'runningSessionIds' | 'attentionSessionIds' | 'waitingSessionIds'
+  >,
+): number {
+  const waiting = ctx.waitingSessionIds?.has(sessionId) === true;
+  const unread = ctx.attentionSessionIds.has(sessionId) && !waiting;
+  return liveTaskPriorityRank({
+    waiting,
+    unread,
+    running: ctx.runningSessionIds.has(sessionId),
+  });
+}
+
+export function sessionNaturalPriorityRank(session: Session, ctx: MainListPriorityContext): number {
+  const remotePriority = session.deviceLinkDeviceId ? ctx.remotePriorityByRow?.get(sessionRowKey(session)) : undefined;
+  return remotePriority ?? naturalPriorityRankForId(session.id, ctx);
+}
+
+function viewedPriorityRank(natural: number, held: number | undefined): number {
+  if (natural === LIVE_TASK_PRIORITY.running) return natural;
+  return held === undefined ? natural : Math.min(natural, held);
+}
+
+export function sessionPriorityRank(session: Session, ctx: MainListPriorityContext): number {
+  const natural = sessionNaturalPriorityRank(session, ctx);
+  const held = ctx.heldPriorityRanks?.get(session.id);
+  return viewedPriorityRank(natural, held);
+}
+
+export interface ViewedPriorityHoldState {
+  prevViewedId?: string;
+  heldPriorityRanks: Map<string, number>;
+  recentlyViewedAtMs: Map<string, number>;
+}
+
+export function advanceViewedPriorityHold(
+  state: ViewedPriorityHoldState,
+  viewedSessionId: string | undefined,
+  ctx: Pick<
+    MainListPriorityContext,
+    'runningSessionIds' | 'attentionSessionIds' | 'waitingSessionIds'
+  >,
+  nowMs: number,
+): ViewedPriorityHoldState {
+  if (state.prevViewedId && state.prevViewedId !== viewedSessionId) {
+    if (state.heldPriorityRanks.get(state.prevViewedId) === LIVE_TASK_PRIORITY.unread) {
+      state.recentlyViewedAtMs.set(state.prevViewedId, nowMs);
+    }
+    state.heldPriorityRanks.delete(state.prevViewedId);
+  }
+  if (viewedSessionId) {
+    const natural = naturalPriorityRankForId(viewedSessionId, ctx);
+    const held = state.heldPriorityRanks.get(viewedSessionId);
+    state.heldPriorityRanks.set(viewedSessionId, viewedPriorityRank(natural, held));
+  }
+  state.prevViewedId = viewedSessionId;
+  return state;
+}
+
+export function holdViewedPriorityRank(
+  state: ViewedPriorityHoldState,
+  sessionId: string,
+  ctx: Pick<
+    MainListPriorityContext,
+    'runningSessionIds' | 'attentionSessionIds' | 'waitingSessionIds'
+  >,
+): void {
+  const natural = naturalPriorityRankForId(sessionId, ctx);
+  const held = state.heldPriorityRanks.get(sessionId);
+  state.heldPriorityRanks.set(sessionId, viewedPriorityRank(natural, held));
+}
+
+export function sessionPriorityRecencyMs(session: Session, ctx: MainListPriorityContext): number {
+  if (sessionPriorityRank(session, ctx) !== LIVE_TASK_PRIORITY.rest) {
+    return sessionActivityMs(session);
+  }
+  const viewedAt = ctx.recentlyViewedAtMs?.get(session.id) ?? 0;
+  return Math.max(sessionActivityMs(session), viewedAt);
+}
+
+export function getMainListEntrySessions(entry: MainListEntry): readonly Session[] {
+  if (entry.kind === 'project') return entry.project.sessions;
+  if (
+    entry.kind === 'dialogue-group' ||
+    entry.kind === 'plugin-group' ||
+    entry.kind === 'cindy-make-group' ||
+    entry.kind === 'automations-group' ||
+    entry.kind === 'im-group'
+  ) {
+    return entry.sessions;
+  }
+  if (entry.kind === 'automation-group') return entry.group.sessions;
+  return [entry.session];
+}
+
+function entryTimeMs(entry: MainListEntry, sortBy: FilterSortBy = 'recency'): number {
+  const sessions = getMainListEntrySessions(entry);
+  let max = 0;
+  for (const s of sessions) {
+    const ms = sortBy === 'created' ? sessionCreatedMs(s) : sessionActivityMs(s);
+    if (ms > max) max = ms;
+  }
+  return max;
+}
+
+function sessionGroupPriorityRecencyMs(
+  sessions: readonly Session[],
+  ctx: MainListPriorityContext,
+): number {
+  let max = 0;
+  for (const s of sessions) {
+    const ms = sessionPriorityRecencyMs(s, ctx);
+    if (ms > max) max = ms;
+  }
+  return max;
+}
+
+function sessionGroupPriorityRank(
+  sessions: readonly Session[],
+  ctx: MainListPriorityContext,
+): number {
+  let min: number = LIVE_TASK_PRIORITY.rest;
+  for (const s of sessions) {
+    const rank = sessionPriorityRank(s, ctx);
+    if (rank < min) min = rank;
+    if (min === LIVE_TASK_PRIORITY.waiting) break;
+  }
+  return min;
+}
+
+export function compareSessionGroupsByPriority(
+  a: readonly Session[],
+  b: readonly Session[],
+  ctx: MainListPriorityContext,
+): number {
+  return (
+    sessionGroupPriorityRank(a, ctx) - sessionGroupPriorityRank(b, ctx) ||
+    sessionGroupPriorityRecencyMs(b, ctx) - sessionGroupPriorityRecencyMs(a, ctx)
+  );
+}
+
+export function sortSessionsForMainList(
+  sessions: readonly Session[],
+  sortBy: FilterSortBy,
+  ctx: MainListPriorityContext = EMPTY_PRIORITY_CONTEXT,
+): Session[] {
+  if (sortBy === 'priority') {
+    return sessions
+      .slice()
+      .sort(
+        (a, b) =>
+          sessionPriorityRank(a, ctx) - sessionPriorityRank(b, ctx) ||
+          sessionPriorityRecencyMs(b, ctx) - sessionPriorityRecencyMs(a, ctx),
+      );
+  }
+  if (sortBy === 'created') {
+    return sessions
+      .map((session, index) => ({ session, index, createdAt: sessionCreatedMs(session) }))
+      .sort(
+        (a, b) =>
+          b.createdAt - a.createdAt ||
+          a.session.id.localeCompare(b.session.id) ||
+          a.index - b.index,
+      )
+      .map(({ session }) => session);
+  }
+  return sessions
+    .map((session, index) => ({ session, index, activityAt: sessionActivityMs(session) }))
+    .sort((a, b) => b.activityAt - a.activityAt || a.index - b.index)
+    .map(({ session }) => session);
+}
+
+export interface BuildMainListEntriesInput {
+  projects: readonly ProjectNode[];
+  dialogues: readonly Session[];
+  unclassified?: readonly Session[];
+  groupBy: 'project' | 'flat';
+  groupDialogue: boolean;
+  groupAutomation?: boolean;
+  groupIm?: boolean;
+  groupPlugin?: boolean;
+  sortBy: FilterSortBy;
+  projectOrder?: FilterProjectOrder;
+  manualProjectOrder: readonly string[];
+  projectKeyScope?: ProjectKeyComparisonScope;
+  priorityContext?: MainListPriorityContext;
+  notifications?: ReadonlySet<string>;
+  scheduleSessionIndex?: ReadonlyMap<string, AutomationScheduleSessionInfo>;
+}
+
+const EMPTY_SESSION_ID_SET: ReadonlySet<string> = new Set<string>();
+
+export const CINDY_MAKE_GROUP_KEY = 'cindy-make';
+export const PLUGINS_GROUP_KEY = 'plugins';
+export const AUTOMATIONS_GROUP_KEY = 'automations';
+export const IM_GROUP_KEY = 'im';
+
+export function partitionCindyMakeSessions({
+  projects,
+  dialogues,
+  unclassified,
+}: {
+  projects: readonly ProjectNode[];
+  dialogues: readonly Session[];
+  unclassified: readonly Session[];
+}): {
+  projects: ProjectNode[];
+  dialogues: Session[];
+  unclassified: Session[];
+  cindyMake: Session[];
+} {
+  const cindyMake = new Map<string, Session>();
+  const regular = (sessions: readonly Session[]) =>
+    sessions.filter((session) => {
+      if (!isCindyMakeFamilySource(session.source)) return true;
+      cindyMake.set(session.id, session);
+      return false;
+    });
+  const regularProjects = projects.flatMap((project) => {
+    const sessions = regular(project.sessions);
+    if (sessions.length === project.sessions.length) return [project];
+    return sessions.length ? [{ ...project, sessions }] : [];
+  });
+  const regularDialogues = regular(dialogues);
+  const regularUnclassified = regular(unclassified);
+  return {
+    projects: regularProjects,
+    dialogues: regularDialogues,
+    unclassified: regularUnclassified,
+    cindyMake: [...cindyMake.values()],
+  };
+}
+
+export function partitionAutomationSessions({
+  projects,
+  dialogues,
+  unclassified,
+  scheduleSessionIndex,
+}: {
+  projects: readonly ProjectNode[];
+  dialogues: readonly Session[];
+  unclassified: readonly Session[];
+  scheduleSessionIndex?: ReadonlyMap<string, AutomationScheduleSessionInfo>;
+}): {
+  projects: ProjectNode[];
+  dialogues: Session[];
+  unclassified: Session[];
+  automations: Session[];
+} {
+  const automations = new Map<string, Session>();
+  const regular = (sessions: readonly Session[]) =>
+    sessions.filter((session) => {
+      if (!getAutomationSidebarGroupInfo(session, scheduleSessionIndex)) return true;
+      automations.set(sessionRowKey(session), session);
+      return false;
+    });
+  const regularProjects = projects.flatMap((project) => {
+    const sessions = regular(project.sessions);
+    if (sessions.length === project.sessions.length) return [project];
+    return sessions.length || project.isPersistentLocal || project.isPersistentRemote ? [{ ...project, sessions }] : [];
+  });
+  return {
+    projects: regularProjects,
+    dialogues: regular(dialogues),
+    unclassified: regular(unclassified),
+    automations: [...automations.values()],
+  };
+}
+
+export function partitionImSessions({
+  groupByProject,
+  projects,
+  dialogues,
+  unclassified,
+}: {
+  groupByProject: boolean;
+  projects: readonly ProjectNode[];
+  dialogues: readonly Session[];
+  unclassified: readonly Session[];
+}): {
+  projects: ProjectNode[];
+  dialogues: Session[];
+  unclassified: Session[];
+  im: Session[];
+} {
+  const im = new Map<string, Session>();
+  const regular = (sessions: readonly Session[], inProjectGroup = false) =>
+    sessions.filter((session) => {
+      if (!belongsInImSidebarGroup(session, inProjectGroup)) return true;
+      im.set(sessionRowKey(session), session);
+      return false;
+    });
+  const regularProjects = projects.flatMap((project) => {
+    const sessions = regular(project.sessions, groupByProject);
+    if (sessions.length === project.sessions.length) return [project];
+    return sessions.length || project.isPersistentLocal || project.isPersistentRemote ? [{ ...project, sessions }] : [];
+  });
+  return {
+    projects: regularProjects,
+    dialogues: regular(dialogues),
+    unclassified: regular(unclassified),
+    im: [...im.values()],
+  };
+}
+
+export function dialogueGroupActionSessions(
+  sessions: readonly Session[],
+  {
+    groupAutomation = false,
+    groupIm = false,
+    scheduleSessionIndex,
+  }: {
+    groupAutomation?: boolean;
+    groupIm?: boolean;
+    scheduleSessionIndex?: ReadonlyMap<string, AutomationScheduleSessionInfo>;
+  } = {},
+): Session[] {
+  return sessions.filter(
+    (session) =>
+      session.source !== 'plugin-page' &&
+      !isCindyMakeFamilySource(session.source) &&
+      !(groupAutomation && getAutomationSidebarGroupInfo(session, scheduleSessionIndex)) &&
+      !(groupIm && isImSidebarSession(session)),
+  );
+}
+
+function isHiddenEmptyTeammateProject(project: ProjectNode): boolean {
+  return project.sessions.length === 0 && isTeammateProjectPath(project.workingDir);
+}
+
+function buildFlatSessionEntries(
+  sessions: readonly Session[],
+  sortBy: FilterSortBy,
+  priorityContext: MainListPriorityContext,
+  notifications: ReadonlySet<string>,
+  scheduleSessionIndex?: ReadonlyMap<string, AutomationScheduleSessionInfo>,
+): SidebarSessionEntry[] {
+  const sortedSessions = sortSessionsForMainList(sessions, sortBy, priorityContext);
+  return groupAutomationSidebarEntries(sortedSessions, { notifications, scheduleSessionIndex });
+}
+
+export function buildMainListEntries({
+  projects,
+  dialogues,
+  unclassified = [],
+  groupBy,
+  groupDialogue,
+  groupAutomation = false,
+  groupIm = false,
+  groupPlugin = false,
+  sortBy,
+  projectOrder = 'activity',
+  manualProjectOrder,
+  projectKeyScope = '',
+  priorityContext = EMPTY_PRIORITY_CONTEXT,
+  notifications = EMPTY_SESSION_ID_SET,
+  scheduleSessionIndex,
+}: BuildMainListEntriesInput): MainListEntry[] {
+  const ctx = priorityContext;
+  if (!CINDY_MAKE_ENABLED) {
+    const keep = (session: Session) => !isCindyMakeFamilySource(session.source);
+    projects = projects.flatMap((project) => {
+      const sessions = project.sessions.filter(keep);
+      if (sessions.length === project.sessions.length) return [project];
+      return sessions.length ? [{ ...project, sessions }] : [];
+    });
+    dialogues = dialogues.filter(keep);
+    unclassified = unclassified.filter(keep);
+  }
+  const entries: MainListEntry[] = [];
+  const partitioned = partitionCindyMakeSessions({ projects, dialogues, unclassified });
+  projects = partitioned.projects;
+  dialogues = partitioned.dialogues;
+  unclassified = partitioned.unclassified;
+  if (partitioned.cindyMake.length) {
+    entries.push({
+      kind: 'cindy-make-group',
+      sessions: sortSessionsForMainList(partitioned.cindyMake, sortBy, ctx),
+    });
+  }
+  if (groupPlugin || groupDialogue) {
+    const pluginPages: Session[] = [];
+    dialogues = dialogues.filter((session) => {
+      if (session.source !== 'plugin-page') return true;
+      pluginPages.push(session);
+      return false;
+    });
+    if (pluginPages.length > 0) {
+      if (groupPlugin) {
+        entries.push({ kind: 'plugin-group', sessions: sortSessionsForMainList(pluginPages, sortBy, ctx) });
+      } else {
+        unclassified = [...pluginPages, ...unclassified];
+      }
+    }
+  }
+  if (groupAutomation) {
+    const automationPartition = partitionAutomationSessions({
+      projects,
+      dialogues,
+      unclassified,
+      scheduleSessionIndex,
+    });
+    projects = automationPartition.projects;
+    dialogues = automationPartition.dialogues;
+    unclassified = automationPartition.unclassified;
+    if (automationPartition.automations.length) {
+      entries.push({
+        kind: 'automations-group',
+        sessions: sortSessionsForMainList(automationPartition.automations, sortBy, ctx),
+      });
+    }
+  }
+  if (groupIm) {
+    const imPartition = partitionImSessions({
+      groupByProject: groupBy === 'project',
+      projects,
+      dialogues,
+      unclassified,
+    });
+    projects = imPartition.projects;
+    dialogues = imPartition.dialogues;
+    unclassified = imPartition.unclassified;
+    if (imPartition.im.length) {
+      entries.push({
+        kind: 'im-group',
+        sessions: sortSessionsForMainList(imPartition.im, sortBy, ctx),
+      });
+    }
+  }
+
+  if (groupBy === 'flat') {
+    const flatEntries = buildFlatSessionEntries(
+      [
+        ...projects.flatMap((project) => project.sessions),
+        ...dialogues,
+        ...unclassified,
+      ],
+      sortBy,
+      ctx,
+      notifications,
+      scheduleSessionIndex,
+    );
+    if (!groupDialogue) {
+      entries.push(...flatEntries);
+    } else {
+      const dialogueRowKeys = new Set(dialogues.map(sessionRowKey));
+      const groupedDialogues: Session[] = [];
+      for (const entry of flatEntries) {
+        const sessions = getMainListEntrySessions(entry);
+        if (sessions.every((session) => dialogueRowKeys.has(sessionRowKey(session)))) {
+          groupedDialogues.push(...sessions);
+        } else {
+          entries.push(entry);
+        }
+      }
+      if (groupedDialogues.length > 0) {
+        entries.push({
+          kind: 'dialogue-group',
+          sessions: sortSessionsForMainList(groupedDialogues, sortBy, ctx),
+        });
+      }
+    }
+    return sortMainListEntries(entries, sortBy, projectOrder, manualProjectOrder, projectKeyScope, ctx);
+  }
+
+  for (const project of projects) {
+    if (isHiddenEmptyTeammateProject(project)) continue;
+    entries.push({
+      kind: 'project',
+      project: withProjectSessions(project, sortSessionsForMainList(project.sessions, sortBy, ctx)),
+    });
+  }
+
+  if (groupDialogue) {
+    if (dialogues.length > 0) {
+      entries.push({
+        kind: 'dialogue-group',
+        sessions: sortSessionsForMainList(dialogues, sortBy, ctx),
+      });
+    }
+  } else {
+    entries.push(
+      ...buildFlatSessionEntries(dialogues, sortBy, ctx, notifications, scheduleSessionIndex),
+    );
+  }
+
+  entries.push(
+    ...buildFlatSessionEntries(unclassified, sortBy, ctx, notifications, scheduleSessionIndex),
+  );
+
+  return sortMainListEntries(entries, sortBy, projectOrder, manualProjectOrder, projectKeyScope, ctx);
+}
+
+function createEntryComparator(
+  sortBy: FilterSortBy,
+  ctx: MainListPriorityContext,
+): (a: MainListEntry, b: MainListEntry) => number {
+  if (sortBy === 'priority') {
+    return (a, b) => compareSessionGroupsByPriority(
+      getMainListEntrySessions(a),
+      getMainListEntrySessions(b),
+      ctx,
+    );
+  }
+  const times = new Map<MainListEntry, number>();
+  const timeFor = (entry: MainListEntry) => {
+    const cached = times.get(entry);
+    if (cached !== undefined) return cached;
+    const time = entryTimeMs(entry, sortBy);
+    times.set(entry, time);
+    return time;
+  };
+  return (a, b) => {
+    const timeDifference = timeFor(b) - timeFor(a);
+    if (timeDifference !== 0 || sortBy !== 'created') return timeDifference;
+    return (getMainListEntrySessions(a)[0]?.id ?? '').localeCompare(
+      getMainListEntrySessions(b)[0]?.id ?? '',
+    );
+  };
+}
+
+function sortMainListEntries(
+  entries: readonly MainListEntry[],
+  sortBy: FilterSortBy,
+  projectOrder: FilterProjectOrder,
+  manualProjectOrder: readonly string[],
+  projectKeyScope: ProjectKeyComparisonScope,
+  ctx: MainListPriorityContext,
+): MainListEntry[] {
+  if (entries.length < 2) return entries.slice();
+  const compare = createEntryComparator(sortBy, ctx);
+  const makeGroups = entries.filter((entry) => entry.kind === 'cindy-make-group');
+  entries = entries.filter((entry) => entry.kind !== 'cindy-make-group');
+  if (projectOrder === 'custom') {
+    const projectKeys = entries
+      .filter(
+        (entry): entry is Extract<MainListEntry, { kind: 'project' }> => entry.kind === 'project',
+      )
+      .map((entry) => entry.project.projectKey);
+    const identity = (key: string) => projectKeyComparisonKey(key, projectKeyScope) ?? key;
+    const normalized = normalizeManualProjectOrder(manualProjectOrder, projectKeys, projectKeyScope);
+    const rank = new Map(normalized.map((key, index) => [identity(key), index]));
+    const sorted = entries.slice().sort((a, b) => {
+      const aProject = a.kind === 'project';
+      const bProject = b.kind === 'project';
+      if (aProject !== bProject) return aProject ? -1 : 1;
+      if (aProject && bProject) {
+        return (
+          (rank.get(identity((a as Extract<MainListEntry, { kind: 'project' }>).project.projectKey)) ??
+            Number.MAX_SAFE_INTEGER) -
+          (rank.get(identity((b as Extract<MainListEntry, { kind: 'project' }>).project.projectKey)) ??
+            Number.MAX_SAFE_INTEGER)
+        );
+      }
+      return compare(a, b);
+    });
+    return [...makeGroups, ...sorted];
+  }
+
+  return [...makeGroups, ...entries.slice().sort(compare)];
+}
+
+export interface MainListDeviceSection {
+  deviceId: string | null;
+  entries: MainListEntry[];
+}
+
+export function onlineDeviceSectionIds(
+  devices: ReadonlyMap<string, { online: boolean }> | null | undefined,
+  selection: MachineSelection,
+): Array<string | null> {
+  const ids: Array<string | null> = [];
+  if (selection === MACHINE_ALL || selection.includes(MACHINE_LOCAL)) ids.push(null);
+  for (const [id, device] of devices ?? []) {
+    if (device.online && (selection === MACHINE_ALL || selection.includes(id))) ids.push(id);
+  }
+  return ids;
+}
+
+export function hasSettledOnlineDeviceSection(
+  devices: ReadonlyMap<string, { online: boolean }> | null | undefined,
+  selection: MachineSelection,
+  unsettledDeviceIds: ReadonlySet<string>,
+): boolean {
+  return onlineDeviceSectionIds(devices, selection).some(
+    (id) => id === null || !unsettledDeviceIds.has(id),
+  );
+}
+
+function entryDeviceId(entry: MainListEntry): string | null {
+  if (entry.kind === 'project') return entry.project.deviceLinkDeviceId ?? null;
+  if (entry.kind === 'session') return entry.session.deviceLinkDeviceId ?? null;
+  if (entry.kind === 'automation-group') {
+    return entry.group.sessions[0]?.deviceLinkDeviceId ?? null;
+  }
+  return entry.sessions[0]?.deviceLinkDeviceId ?? null;
+}
+
+export function splitEntriesByDevice(
+  entries: readonly MainListEntry[],
+  deviceOrder: readonly string[],
+  options: {
+    onlineDeviceIds?: readonly (string | null)[];
+    sortBy?: FilterSortBy;
+    projectOrder?: FilterProjectOrder;
+    manualProjectOrder?: readonly string[];
+    projectKeyScope?: ProjectKeyComparisonScope;
+    priorityContext?: MainListPriorityContext;
+  } = {},
+): MainListDeviceSection[] {
+  const flattened: MainListEntry[] = [];
+  for (const entry of entries) {
+    if (
+      entry.kind !== 'dialogue-group' &&
+      entry.kind !== 'plugin-group' &&
+      entry.kind !== 'cindy-make-group' &&
+      entry.kind !== 'automations-group' &&
+      entry.kind !== 'im-group'
+    ) {
+      flattened.push(entry);
+      continue;
+    }
+    const byDevice = new Map<string | null, Session[]>();
+    for (const s of getMainListEntrySessions(entry)) {
+      const key = s.deviceLinkDeviceId ?? null;
+      const list = byDevice.get(key);
+      if (list) list.push(s);
+      else byDevice.set(key, [s]);
+    }
+    for (const sessions of byDevice.values()) {
+      flattened.push({ kind: entry.kind, sessions });
+    }
+  }
+
+  const sections = new Map<string | null, MainListEntry[]>(
+    (options.onlineDeviceIds ?? []).map((id) => [id, []]),
+  );
+  for (const entry of flattened) {
+    const key = entryDeviceId(entry);
+    const list = sections.get(key);
+    if (list) list.push(entry);
+    else sections.set(key, [entry]);
+  }
+
+  const orderedIds: Array<string | null> = [null, ...deviceOrder];
+  const result: MainListDeviceSection[] = [];
+  for (const id of orderedIds) {
+    const sectionEntries = sections.get(id);
+    if (sectionEntries) {
+      result.push({
+        deviceId: id,
+        entries: sortSectionEntries(sectionEntries, options),
+      });
+      sections.delete(id);
+    }
+  }
+  const rest = [...sections.entries()]
+    .filter(([, sectionEntries]) => sectionEntries.length > 0)
+    .map(([deviceId, sectionEntries]) => ({
+      deviceId,
+      entries: sortSectionEntries(sectionEntries, options),
+    }))
+    .sort(
+      (a, b) =>
+        Math.max(...b.entries.map((entry) => entryTimeMs(entry, options.sortBy))) -
+        Math.max(...a.entries.map((entry) => entryTimeMs(entry, options.sortBy))),
+    );
+  result.push(...rest);
+  return result;
+}
+
+function sortSectionEntries(
+  entries: readonly MainListEntry[],
+  options: {
+    sortBy?: FilterSortBy;
+    projectOrder?: FilterProjectOrder;
+    manualProjectOrder?: readonly string[];
+    projectKeyScope?: ProjectKeyComparisonScope;
+    priorityContext?: MainListPriorityContext;
+  },
+): MainListEntry[] {
+  if (!options.sortBy) return [...entries];
+  return sortMainListEntries(
+    entries,
+    options.sortBy,
+    options.projectOrder ?? 'activity',
+    options.manualProjectOrder ?? [],
+    options.projectKeyScope ?? '',
+    options.priorityContext ?? EMPTY_PRIORITY_CONTEXT,
+  );
+}

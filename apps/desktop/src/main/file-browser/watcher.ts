@@ -1,0 +1,278 @@
+import path from 'node:path';
+import type { BrowserWindow } from 'electron';
+
+import {
+  loadIgnoreMatcher,
+  WATCH_ALWAYS_IGNORE,
+  XDT_TMP_SUFFIX,
+  type Matcher,
+} from '@cindy/file-browser-core';
+
+import { createLogger } from '../logger.js';
+import type { WatchedFsEvent } from '../watcher-host/protocol.js';
+import type {
+  WatcherHostSubscription,
+  WatcherHostErrorHandler,
+  WatcherHostEventsHandler,
+} from '../watcher-host/WatcherHostClient.js';
+
+const log = createLogger('file-browser/watcher');
+
+export type FileTreeEventType =
+  | 'add'
+  | 'change'
+  | 'unlink'
+  | 'addDir'
+  | 'unlinkDir';
+
+export interface FileTreeEvent {
+  workdir: string;
+  type: FileTreeEventType;
+  relPath: string;
+}
+
+export type WatcherSubscribeFn = (
+  dir: string,
+  ignore: string[],
+  onEvents: WatcherHostEventsHandler,
+  onError: WatcherHostErrorHandler,
+) => Promise<WatcherHostSubscription>;
+
+const defaultSubscribeFn: WatcherSubscribeFn = async (dir, ignore, onEvents, onError) => {
+  const { watcherHostClient } = await import('../watcher-host/index.js');
+  return watcherHostClient.subscribe(dir, ignore, onEvents, onError);
+};
+
+const STOP_GRACE_MS = 1500;
+
+interface WatcherEntry {
+  offClosed: () => void;
+  handle: WatcherHostSubscription | null;
+  matcher: Matcher;
+  hideMetaFiles: boolean;
+  showIgnoredDirs: boolean;
+  onEvent: (event: FileTreeEvent) => void;
+  state: 'active' | 'stop-scheduled';
+  graceTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const PREFILTER_ALWAYS: string[] = ['.git', '.svn', '.hg', ...WATCH_ALWAYS_IGNORE];
+
+const PREFILTER_REVEALABLE = [
+  'Temp',
+  'Logs',
+  'obj',
+  'bin',
+  '.vs',
+  '.idea',
+  'dist',
+  'build',
+  '.next',
+  '.turbo',
+];
+
+const caseInsensitiveName = (name: string): string =>
+  [...name]
+    .map((ch) => (/[A-Za-z]/.test(ch) ? `[${ch.toLowerCase()}${ch.toUpperCase()}]` : ch))
+    .join('');
+
+const ignoreGlobsForDirs = (names: readonly string[]): string[] =>
+  names.flatMap((name) => {
+    const dir = caseInsensitiveName(name);
+    return [`**/${dir}/*`, `**/${dir}/**/*`];
+  });
+
+function buildIgnoreList(opts: { showIgnoredDirs: boolean }): string[] {
+  const always = ignoreGlobsForDirs(PREFILTER_ALWAYS);
+  return opts.showIgnoredDirs
+    ? always
+    : [...always, ...ignoreGlobsForDirs(PREFILTER_REVEALABLE)];
+}
+
+export class WatcherManager {
+  private readonly entries = new Map<string, WatcherEntry>();
+  private readonly chains = new Map<string, Promise<void>>();
+  private readonly subscribeFn: WatcherSubscribeFn;
+
+  constructor(subscribeFn: WatcherSubscribeFn = defaultSubscribeFn) {
+    this.subscribeFn = subscribeFn;
+  }
+
+  private key(windowId: number, workdir: string): string {
+    return `${windowId}::${workdir}`;
+  }
+
+  private enqueue(k: string, op: () => Promise<void>): Promise<void> {
+    const prev = this.chains.get(k) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(op);
+    this.chains.set(k, next);
+    void next.then(
+      () => {
+        if (this.chains.get(k) === next) this.chains.delete(k);
+      },
+      () => {
+        if (this.chains.get(k) === next) this.chains.delete(k);
+      },
+    );
+    return next;
+  }
+
+  async start(
+    window: BrowserWindow,
+    workdir: string,
+    opts: { hideMetaFiles?: boolean; showIgnoredDirs?: boolean },
+    onEvent: (event: FileTreeEvent) => void,
+  ): Promise<void> {
+    const k = this.key(window.id, workdir);
+    const hideMetaFiles = opts.hideMetaFiles ?? true;
+    const showIgnoredDirs = opts.showIgnoredDirs === true;
+    await this.enqueue(k, async () => {
+      const existing = this.entries.get(k);
+      if (existing) {
+        if (existing.state === 'stop-scheduled') {
+          if (existing.graceTimer) clearTimeout(existing.graceTimer);
+          existing.graceTimer = null;
+          existing.state = 'active';
+          log.debug(`watcher revived within stop grace: ${k}`);
+        }
+        existing.onEvent = onEvent;
+        if (
+          existing.hideMetaFiles === hideMetaFiles &&
+          existing.showIgnoredDirs === showIgnoredDirs
+        ) {
+          return;
+        }
+        await this.doStop(k, { onlyIfScheduled: false });
+      }
+      await this.doStart(window, workdir, k, hideMetaFiles, showIgnoredDirs, onEvent);
+    });
+  }
+
+  async stop(windowId: number, workdir: string): Promise<void> {
+    const k = this.key(windowId, workdir);
+    await this.enqueue(k, () => this.scheduleStop(k));
+  }
+
+  private async scheduleStop(k: string): Promise<void> {
+    const entry = this.entries.get(k);
+    if (!entry || entry.state === 'stop-scheduled') return;
+    entry.state = 'stop-scheduled';
+    entry.graceTimer = setTimeout(() => {
+      entry.graceTimer = null;
+      void this.enqueue(k, () => this.doStop(k, { onlyIfScheduled: true }));
+    }, STOP_GRACE_MS);
+    entry.graceTimer.unref?.();
+  }
+
+  async stopAllForWindow(windowId: number): Promise<void> {
+    const prefix = `${windowId}::`;
+    const targets = [...this.entries.keys()].filter((k) => k.startsWith(prefix));
+    for (const k of targets) {
+      const wd = k.slice(prefix.length);
+      await this.stop(windowId, wd);
+    }
+  }
+
+  private async doStart(
+    window: BrowserWindow,
+    workdir: string,
+    k: string,
+    hideMetaFiles: boolean,
+    showIgnoredDirs: boolean,
+    onEvent: (event: FileTreeEvent) => void,
+  ): Promise<void> {
+    if (this.entries.has(k)) {
+      log.debug(`watcher already running for ${k}`);
+      return;
+    }
+    const matcher = await loadIgnoreMatcher(workdir, {
+      hideMetaFiles,
+      honorVcsIgnore: false,
+      showIgnoredDirs,
+    });
+    const ignore = buildIgnoreList({ showIgnoredDirs });
+
+    const onClosed = () => {
+      void this.enqueue(k, () => this.scheduleStop(k));
+    };
+    const entry: WatcherEntry = {
+      offClosed: () => window.removeListener('closed', onClosed),
+      handle: null,
+      matcher,
+      hideMetaFiles,
+      showIgnoredDirs,
+      onEvent,
+      state: 'active',
+      graceTimer: null,
+    };
+
+    const startedAt = Date.now();
+    let handle: WatcherHostSubscription;
+    try {
+      handle = await this.subscribeFn(
+        workdir,
+        ignore,
+        (events: WatchedFsEvent[]) => {
+          if (window.isDestroyed()) return;
+          for (const event of events) {
+            const rel = path.relative(workdir, event.path).replace(/\\/g, '/');
+            if (rel === '' || rel.startsWith('..')) continue;
+            if (rel.endsWith(XDT_TMP_SUFFIX)) continue;
+            if (entry.matcher.ignores(rel, false) && entry.matcher.ignores(rel, true)) continue;
+            let type: FileTreeEventType;
+            switch (event.type) {
+              case 'create':
+                type = 'add';
+                break;
+              case 'update':
+                type = 'change';
+                break;
+              case 'delete':
+                type = 'unlink';
+                break;
+              default:
+                continue;
+            }
+            entry.onEvent({ workdir, type, relPath: rel });
+          }
+        },
+        (message) => {
+          log.error(`watcher error for ${k}: ${message}`);
+        },
+      );
+    } catch (err) {
+      log.error(`failed to subscribe ${k}:`, err);
+      throw err;
+    }
+
+    entry.handle = handle;
+    this.entries.set(k, entry);
+
+    if (window.isDestroyed()) {
+      await this.doStop(k, { onlyIfScheduled: false });
+      return;
+    }
+    window.once('closed', onClosed);
+
+    log.info(
+      `watcher started: ${k} via=watcher-host subscribe=${Date.now() - startedAt}ms ignorePrefilter=${ignore.length}`,
+    );
+  }
+
+  private async doStop(k: string, opts: { onlyIfScheduled: boolean }): Promise<void> {
+    const entry = this.entries.get(k);
+    if (!entry) return;
+    if (opts.onlyIfScheduled && entry.state !== 'stop-scheduled') return;
+    this.entries.delete(k);
+    entry.offClosed();
+    if (entry.graceTimer) clearTimeout(entry.graceTimer);
+    try {
+      await entry.handle?.unsubscribe();
+      log.info(`watcher stopped: ${k}`);
+    } catch (err) {
+      log.warn(`watcher close failed for ${k}:`, err);
+    }
+  }
+}
+
+export const watcherManager = new WatcherManager();

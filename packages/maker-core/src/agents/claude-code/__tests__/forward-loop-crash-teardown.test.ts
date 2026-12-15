@@ -1,0 +1,522 @@
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
+
+import type { AgentDeps } from '../../base-agent.js';
+import type { AuthAdapter } from '../../../interfaces/auth-adapter.js';
+import type { AgentEvent } from '../../../types/events.js';
+import type { Logger } from '../../../interfaces/logger.js';
+import { MODEL_REQUEST_SOURCE, MODEL_SUBAGENT_USAGE } from '../../shared/tool-lifecycle.js';
+
+const sdkMock = vi.hoisted(() => ({
+  forkSession: vi.fn(),
+  query: vi.fn(),
+}));
+
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  forkSession: sdkMock.forkSession,
+  query: sdkMock.query,
+}));
+
+import { ClaudeCodeAgent } from '../index.js';
+
+const tempDirs: string[] = [];
+const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+
+function createNoopLogger(): Logger {
+  const logger: Logger = {
+    trace() {},
+    debug() {},
+    info() {},
+    warn() {},
+    error() {},
+    fatal() {},
+    child() {
+      return logger;
+    },
+  };
+  return logger;
+}
+
+function createDeps(): AgentDeps {
+  const auth: AuthAdapter = {
+    async getState() {
+      return { authenticated: true };
+    },
+    async triggerLogin() {
+      return { authenticated: true };
+    },
+    async logout() {},
+    async getAuthEnv() {
+      return {};
+    },
+  };
+
+  return {
+    auth,
+    runtimeConfig: {},
+    binaryPath: process.execPath,
+    logger: createNoopLogger(),
+  };
+}
+
+function createControlledStream() {
+  const items: unknown[] = [];
+  let waiter: { resolve: (r: IteratorResult<unknown>) => void; reject: (e: unknown) => void } | null = null;
+  let ended = false;
+  let failure: unknown = null;
+
+  function pump(): void {
+    if (!waiter) return;
+    if (items.length > 0) {
+      const w = waiter;
+      waiter = null;
+      w.resolve({ done: false, value: items.shift() });
+    } else if (failure !== null) {
+      const w = waiter;
+      waiter = null;
+      w.reject(failure);
+    } else if (ended) {
+      const w = waiter;
+      waiter = null;
+      w.resolve({ done: true, value: undefined });
+    }
+  }
+
+  return {
+    emit(msg: unknown): void {
+      items.push(msg);
+      pump();
+    },
+    fail(err: unknown): void {
+      failure = err;
+      pump();
+    },
+    end(): void {
+      ended = true;
+      pump();
+    },
+    [Symbol.asyncIterator]() {
+      return {
+        next: () =>
+          new Promise<IteratorResult<unknown>>((resolve, reject) => {
+            waiter = { resolve, reject };
+            pump();
+          }),
+      };
+    },
+  };
+}
+
+function createFakeQuery(stream: ReturnType<typeof createControlledStream>) {
+  return {
+    [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+    setPermissionMode: vi.fn(async () => {}),
+    setModel: vi.fn(async () => {}),
+    applyFlagSettings: vi.fn(async () => {}),
+    interrupt: vi.fn(async () => {}),
+    close: vi.fn(async () => {}),
+    rewindFiles: vi.fn(async () => ({ canRewind: false })),
+  };
+}
+
+async function makeTempDir(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'maker-core-claude-crash-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function startCrashableSession(opts?: { collect?: boolean }) {
+  const configDir = await makeTempDir();
+  process.env.CLAUDE_CONFIG_DIR = configDir;
+  const workingDir = await makeTempDir();
+
+  const stream = createControlledStream();
+  const fakeQuery = createFakeQuery(stream);
+  sdkMock.query.mockImplementation((options: unknown) => {
+    const prompt = (options as { prompt?: AsyncIterable<unknown> } | undefined)?.prompt;
+    if (prompt) {
+      void (async () => {
+        try {
+          for await (const _ of prompt) { }
+        } catch { }
+      })();
+    }
+    return fakeQuery;
+  });
+
+  const deps = createDeps();
+  const logError = vi.spyOn(deps.logger, 'error');
+  const agent = new ClaudeCodeAgent({ ...deps, registerLocalAgentProcess: () => {} });
+  const handle = await agent.startSession({
+    sessionId: 'session-crash',
+    model: 'claude-opus-4-6',
+    workingDir,
+    permissionMode: 'acceptEdits',
+  });
+
+  const events: AgentEvent[] = [];
+  const collected = opts?.collect === false
+    ? Promise.resolve()
+    : (async () => {
+        for await (const ev of handle.events()) {
+          events.push(ev);
+        }
+      })();
+
+  return { agent, handle, stream, fakeQuery, events, collected, logError };
+}
+
+async function withTimeout(p: Promise<void>, label: string): Promise<void> {
+  await Promise.race([
+    p,
+    new Promise<void>((_, reject) => {
+      setTimeout(() => reject(new Error(`timed out: ${label}`)), 2000);
+    }),
+  ]);
+}
+
+afterEach(async () => {
+  sdkMock.forkSession.mockReset();
+  sdkMock.query.mockReset();
+  if (originalClaudeConfigDir === undefined) {
+    delete process.env.CLAUDE_CONFIG_DIR;
+  } else {
+    process.env.CLAUDE_CONFIG_DIR = originalClaudeConfigDir;
+  }
+  await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+});
+
+describe('ClaudeCodeAgent forward loop crash teardown', () => {
+  it('joins a silent exit of the observed child to the active protocol frame exactly once', async () => {
+    const { handle, stream, events, collected, logError } = await startCrashableSession();
+    await handle.send({ type: 'user', content: 'private prompt' });
+    stream.emit({
+      type: 'stream_event', request_id: 'req_123abc', parent_tool_use_id: null,
+      event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'visible reply' } },
+    });
+    await vi.waitFor(() => expect(events.some(e => e.type === 'text')).toBe(true));
+    const { options } = sdkMock.query.mock.lastCall![0] as {
+      options: { spawnClaudeCodeProcess: (options: SpawnOptions) => SpawnedProcess };
+    };
+    const child = options.spawnClaudeCodeProcess({
+      command: process.execPath, args: ['-e', 'process.exit(1)'], cwd: process.cwd(),
+      env: {}, signal: new AbortController().signal,
+    });
+    await new Promise<void>(resolve => child.on('exit', () => resolve()));
+    stream.fail(new Error('Claude Code process exited with code 1'));
+    await collected;
+
+    const errors = events.filter(e => e.type === 'error');
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.data).toMatchObject({
+      reason: 'sdk_stream_crashed', sdkError: 'unknown', isTerminal: true,
+      message: expect.stringContaining('Cause unknown'),
+      processExit: {
+        pid: expect.any(Number), exitCode: 1, signal: null, abortRequested: false,
+        lastEventType: 'content_block_delta', lastRequestId: 'req_123abc',
+      },
+    });
+    expect(events.filter(e => e.type === 'done')).toHaveLength(1);
+    expect(JSON.stringify([errors, logError.mock.calls])).not.toMatch(/private prompt|visible reply/);
+  });
+
+  it('drops SDK stderr and previous-turn evidence when the next turn exits before its first frame', async () => {
+    const { handle, stream, events, collected, logError } = await startCrashableSession();
+    await handle.send({ type: 'user', content: 'first' });
+    stream.emit({ type: 'result', subtype: 'success', result: 'ok', request_id: 'req_previous' });
+    await vi.waitFor(() => expect(handle.isTurnRunning?.()).toBe(false));
+    await handle.send({ type: 'user', content: 'second' });
+    stream.fail(new Error('Claude Code process exited with code 401. stderr: HTTP 429 private HTTP body with bearer token'));
+    await collected;
+    const errors = events.filter(e => e.type === 'error');
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.data).toMatchObject({
+      errorStatus: 429,
+      processExit: { pid: null, exitCode: 401, signal: null, abortRequested: null, lastEventType: null, lastRequestId: null },
+    });
+    expect(events.filter(e => e.type === 'done')).toHaveLength(2);
+    expect(JSON.stringify([errors, logError.mock.calls])).not.toMatch(/req_previous|private HTTP body|bearer token/);
+  });
+
+  it('mid-turn stream crash tears the handle down with a full failure tail', async () => {
+    const { handle, stream, events, collected } = await startCrashableSession();
+
+    await handle.send({ type: 'user', content: 'hello' });
+    expect(handle.isTurnRunning?.()).toBe(true);
+
+    stream.fail(new Error('Claude Code returned an error result: No conversation found with session ID: dead-beef'));
+    await withTimeout(collected, 'event stream should end after crash teardown');
+
+    const errIdx = events.findIndex(
+      (e) => e.type === 'error' && (e.data as { reason?: string }).reason === 'sdk_stream_crashed',
+    );
+    expect(errIdx, 'crash must surface a structured terminal error').toBeGreaterThanOrEqual(0);
+    expect(events[errIdx]?.data).toMatchObject({ isTerminal: true });
+    expect((events[errIdx]?.data as { message: string }).message).toContain('No conversation found');
+
+    const doneEvents = events.filter((e) => e.type === 'done');
+    expect(doneEvents).toHaveLength(1);
+    expect(doneEvents[0]?.data).toMatchObject({ reason: 'sdk_stream_crashed' });
+    const endStatusIdx = events.findIndex(
+      (e, i) => i > errIdx && e.type === 'status' && (e.data as { isRunning?: boolean }).isRunning === false,
+    );
+    expect(endStatusIdx, 'running state must be closed out').toBeGreaterThan(errIdx);
+    expect(events.findIndex((e) => e.type === 'done')).toBeGreaterThan(endStatusIdx);
+
+    expect(handle.isTurnRunning?.()).toBe(false);
+    await expect(handle.send({ type: 'user', content: 'are you there?' })).rejects.toThrow(
+      /input queue is closed/i,
+    );
+  });
+
+  it('stream crash after a translator-finalized turn does not double-emit done (incident shape)', async () => {
+    const { handle, stream, events, collected } = await startCrashableSession();
+
+    await handle.send({ type: 'user', content: 'hello' });
+
+    stream.emit({
+      type: 'result',
+      is_error: true,
+      subtype: 'error_during_execution',
+      stop_reason: null,
+      total_cost_usd: 0,
+      usage: { input_tokens: 0, output_tokens: 0 },
+    });
+    await vi.waitFor(() => {
+      expect(handle.isTurnRunning?.()).toBe(false);
+    });
+    stream.fail(new Error('Claude Code returned an error result: No conversation found with session ID: dead-beef'));
+    await withTimeout(collected, 'event stream should end after post-turn crash teardown');
+
+    const doneEvents = events.filter((e) => e.type === 'done');
+    expect(doneEvents).toHaveLength(1);
+    expect((doneEvents[0]?.data as { reason?: string }).reason).not.toBe('sdk_stream_crashed');
+
+    expect(
+      events.some((e) => e.type === 'error' && (e.data as { reason?: string }).reason === 'sdk_stream_crashed'),
+    ).toBe(false);
+
+    await expect(handle.send({ type: 'user', content: 'follow-up' })).rejects.toThrow(/input queue is closed/i);
+  });
+
+  it('idle process kill after a completed turn emits no terminal error (#8831)', async () => {
+    const { handle, stream, events, collected } = await startCrashableSession();
+
+    await handle.send({ type: 'user', content: 'hello' });
+
+    stream.emit({
+      type: 'result',
+      is_error: false,
+      subtype: 'success',
+      result: 'ok',
+      stop_reason: 'end_turn',
+      total_cost_usd: 0,
+      usage: { input_tokens: 0, output_tokens: 0 },
+    });
+    await vi.waitFor(() => {
+      expect(handle.isTurnRunning?.()).toBe(false);
+    });
+    stream.fail(new Error('Claude Code process exited with code 1'));
+    await withTimeout(collected, 'event stream should end after idle kill teardown');
+
+    expect(events.filter((e) => e.type === 'error')).toHaveLength(0);
+    const doneEvents = events.filter((e) => e.type === 'done');
+    expect(doneEvents).toHaveLength(1);
+    expect((doneEvents[0]?.data as { reason?: string }).reason).not.toBe('sdk_stream_crashed');
+
+    expect(handle.isTurnRunning?.()).toBe(false);
+    await expect(handle.send({ type: 'user', content: 'follow-up' })).rejects.toThrow(/input queue is closed/i);
+  });
+
+  it('keeps a user stop followed by process exit out of the crash terminal path', async () => {
+    const { handle, stream, events, collected } = await startCrashableSession();
+    await handle.send({ type: 'user', content: 'hello' });
+    await handle.abort();
+    stream.fail(new Error('Claude Code process exited with code 1'));
+    await collected;
+    expect(events.some(e => e.type === 'error')).toBe(false);
+    expect(handle.isTurnRunning?.()).toBe(false);
+  });
+
+  it('does not re-emit a queued continuation terminal when the stream dies mid-dispatch', async () => {
+    const { handle, stream } = await startCrashableSession({ collect: false });
+    const iterator = handle.events()[Symbol.asyncIterator]();
+    const events: AgentEvent[] = [];
+    const pullNext = async (): Promise<boolean> => {
+      const step = await iterator.next();
+      if (step.done) return true;
+      events.push(step.value);
+      return false;
+    };
+
+    await handle.send({ type: 'user', content: 'kick off background work' });
+    stream.emit({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'bg-1',
+      task_type: 'local_agent',
+      tool_use_id: 'toolu-bg',
+      description: 'background work',
+    });
+    stream.emit({
+      type: 'result',
+      is_error: false,
+      subtype: 'success',
+      result: 'ok',
+      stop_reason: 'end_turn',
+      total_cost_usd: 0,
+      usage: { input_tokens: 0, output_tokens: 0 },
+    });
+    stream.emit({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'bg-1',
+      status: 'stopped',
+    });
+
+    while (events.filter((e) => e.type === 'done').length < 2) {
+      if (await pullNext()) throw new Error('stream ended before cancelled-continuation done');
+    }
+    expect(handle.isTurnRunning?.()).toBe(true);
+
+    stream.fail(new Error('Claude Code process exited with code 1'));
+    await new Promise((r) => setTimeout(r, 0));
+    await withTimeout(
+      (async () => {
+        while (!(await pullNext())) { }
+      })(),
+      'event stream should end after mid-dispatch crash teardown',
+    );
+
+    expect(events.filter((e) => e.type === 'done')).toHaveLength(2);
+    expect(events.filter((e) => e.type === 'error')).toHaveLength(0);
+    expect(handle.isTurnRunning?.()).toBe(false);
+    await handle.send({ type: 'user', content: 'follow-up' });
+  });
+
+  it('natural stream end without result keeps the U2 remote-daemon teardown behavior', async () => {
+    const { handle, stream, events, collected } = await startCrashableSession();
+
+    await handle.send({ type: 'user', content: 'hello' });
+    stream.end();
+    await withTimeout(collected, 'event stream should end after U2 teardown');
+
+    expect(
+      events.some((e) => e.type === 'error' && (e.data as { reason?: string }).reason === 'remote_daemon_closed'),
+    ).toBe(true);
+    const doneEvents = events.filter((e) => e.type === 'done');
+    expect(doneEvents).toHaveLength(1);
+    expect(doneEvents[0]?.data).toMatchObject({ reason: 'remote_daemon_closed' });
+    await expect(handle.send({ type: 'user', content: 'follow-up' })).rejects.toThrow(/input queue is closed/i);
+  });
+
+  it.each(['sdk_stream_crashed', 'remote_daemon_closed'] as const)(
+    'flushes unsettled usageSegments on mid-turn %s synthetic done without dropping tokens',
+    async (mode) => {
+      const { handle, stream, events, collected } = await startCrashableSession();
+
+      await handle.send({ type: 'user', content: 'hello' });
+      stream.emit({
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: {
+          type: 'message_start',
+          message: {
+            id: 'msg_in_flight',
+            model: 'claude-opus-4-6',
+            usage: { input_tokens: 500, cache_read_input_tokens: 4_000, cache_creation_input_tokens: 100 },
+          },
+        },
+      });
+      stream.emit({
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: {
+          type: 'message_delta',
+          usage: { input_tokens: 500, output_tokens: 75, cache_read_input_tokens: 4_000, cache_creation_input_tokens: 100 },
+        },
+      });
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'status' && (e.data as { tokenUsage?: number }).tokenUsage === 575)).toBe(true);
+      });
+
+      if (mode === 'sdk_stream_crashed') {
+        stream.fail(new Error('Claude Code process exited with code 1'));
+      } else {
+        stream.end();
+      }
+      await withTimeout(collected, `event stream should end after ${mode}`);
+
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents).toHaveLength(1);
+      expect(doneEvents[0]?.data).toMatchObject({
+        reason: mode,
+        usage: {
+          input_tokens: 500,
+          output_tokens: 75,
+          cache_read_input_tokens: 4_000,
+          cache_creation_input_tokens: 100,
+        },
+        usageSegmentsComplete: true,
+        usageSegments: [
+          expect.objectContaining({
+            model: 'claude-opus-4-6',
+            inputTokens: 500,
+            outputTokens: 75,
+            cacheReadTokens: 4_000,
+            cacheCreateTokens: 100,
+            complete: true,
+          }),
+        ],
+        requestUsage: {
+          models: [
+            expect.objectContaining({
+              model: 'claude-opus-4-6',
+              inputTokens: 500,
+              outputTokens: 75,
+              cacheReadTokens: 4_000,
+              cacheCreateTokens: 100,
+            }),
+          ],
+        },
+      });
+      const syntheticSegments = (doneEvents[0]?.data as {
+        usageSegments: Array<{ [MODEL_REQUEST_SOURCE]?: unknown; [MODEL_SUBAGENT_USAGE]?: unknown }>;
+      }).usageSegments;
+      expect(syntheticSegments[0]?.[MODEL_REQUEST_SOURCE]).toEqual({ agent: 'claude-code', messageId: 'msg_in_flight' });
+      expect(syntheticSegments[0]?.[MODEL_SUBAGENT_USAGE]).toBeUndefined();
+    },
+  );
+
+  it('clears continuation listeners and reuses a shared empty background-task snapshot on close', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-close-hygiene-'));
+    tempDirs.push(dir);
+    const stream = createControlledStream();
+    sdkMock.query.mockReturnValue(stream);
+
+    const agent = new ClaudeCodeAgent(createDeps());
+    const handle = await agent.startSession({
+      sessionId: 'claude-close-hygiene',
+      workingDir: dir,
+      model: 'claude-opus-4-6',
+    });
+
+    const emptyA = handle.listBackgroundTasks?.();
+    const emptyB = handle.listBackgroundTasks?.();
+    expect(emptyA).toEqual([]);
+    expect(emptyA).toBe(emptyB);
+
+    const listener = vi.fn();
+    handle.onTurnContinuationChange?.(listener);
+
+    await handle.close();
+    stream.end();
+
+    expect(handle.listBackgroundTasks?.()).toBe(emptyA);
+    expect(listener).not.toHaveBeenCalled();
+  });
+});

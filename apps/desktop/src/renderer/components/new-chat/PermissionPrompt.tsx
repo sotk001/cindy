@@ -1,0 +1,354 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ShieldCheck } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { describePermissionAction, permissionTitle } from '@cindy/maker-shared/interaction';
+
+import { BotAvatar } from '@/features/bots/BotAvatar';
+import type { BotChatIdentity } from '@/features/bots/BotSessionContentHeader';
+
+import { shouldCardShortcutYield } from '@/lib/editableKeyboardTarget';
+import { useSplitPaneFocus } from '@/features/cc-agent/splitPaneFocus';
+import { cn } from '@/lib/utils';
+import { Tip } from '@/components/ui/tooltip';
+import { Kbd } from '@/components/ui/kbd';
+import { Button } from '@/components/ui/button';
+import type { PendingPermission } from '@/lib/makerChatStore';
+import { describeSessionPermissionScope } from '@/lib/permissionSuggestionScope';
+import { GHOST_INSTALL_CONSENT_TOOL_NAME } from '../../../shared/ghostInstallConsent';
+import {
+  PROVIDER_SHARE_CREDENTIAL_TRUST_SHARE,
+  hasProviderShareCredentialSessionApproval,
+  hasProviderShareCredentialTrustShare,
+} from '../../../shared/providerShareCredentialConsent';
+
+interface PermissionPromptProps {
+  permission: PendingPermission;
+  companion?: BotChatIdentity | null;
+  keyboardShortcutsEnabled?: boolean;
+  onRespond: (result: CCAgentPermissionResult) => void;
+}
+
+export function formatToolInput(toolName: string, input: Record<string, unknown>): string {
+  if (toolName.toLowerCase() === 'cindy.media.download' && typeof input.source === 'string') return input.source;
+  if ((toolName === 'mcp__cindy_orca__start_team' || toolName === 'mcp__cindy_orca__create_workers') &&
+      typeof input.saved_team_id === 'string' && Array.isArray(input.workers)) return JSON.stringify(input, null, 2);
+  const action = describePermissionAction(toolName, input);
+  if (action.kind !== 'tool') return action.preview;
+  const text = JSON.stringify(input, null, 2);
+  return text.length > 500 ? text.slice(0, 500) + '...' : text;
+}
+
+function filterSessionScopedSuggestions(suggestions?: unknown[]): unknown[] {
+  if (!Array.isArray(suggestions)) return [];
+  return suggestions.filter((suggestion) =>
+    !!suggestion &&
+    typeof suggestion === 'object' &&
+    !Array.isArray(suggestion) &&
+    (suggestion as Record<string, unknown>).destination === 'session'
+  );
+}
+
+const actionClass = 'h-auto min-h-9 max-w-full gap-2 px-3 py-1.5';
+const secondaryActionClass = cn(
+  actionClass,
+  '[--button-face-border:var(--chat-input-border)] [--button-face-bg:transparent] text-[var(--chat-input-text)]',
+);
+const allowActionClass = cn(actionClass, '[--button-face-border:var(--chat-input-border)]');
+
+export function PermissionPrompt({
+  permission,
+  onRespond,
+  companion,
+  keyboardShortcutsEnabled: keyboardShortcutsRequested = true,
+}: PermissionPromptProps) {
+  const { t } = useTranslation();
+  const paneFocused = useSplitPaneFocus();
+  const keyboardShortcutsEnabled = keyboardShortcutsRequested && paneFocused;
+  const cardRef = useRef<HTMLDivElement>(null);
+  const { toolName, input, description, suggestions, autoReviewUnavailable,
+    autoReviewReason, submitting, submissionFailed } = permission;
+  const isMcpUrl = toolName === 'mcp_url' && typeof input.url === 'string' && /^https?:\/\//i.test(input.url);
+  const [linkOpenFailed, setLinkOpenFailed] = useState(false);
+  const isMediaDownload = toolName === 'cindy.media.download';
+  const isPluginInstallConsent = toolName === GHOST_INSTALL_CONSENT_TOOL_NAME;
+  const isFirstInstall = isPluginInstallConsent && input.operation === 'install';
+  const [consentHead, ...consentBody] = isPluginInstallConsent
+    ? (description ?? '').split('\n')
+    : [];
+  const [reviewedRequest, setReviewedRequest] = useState<string | null>(null);
+  const showInstallSummary = isPluginInstallConsent && reviewedRequest !== permission.requestId;
+  const promptDescription = autoReviewUnavailable
+    ? t(permission.autoReviewQuotaExhausted
+      ? 'chat.remoteError.AUTO_REVIEW_UNAVAILABLE_QUOTA' : 'newChat.permissionPrompt.autoReviewUnavailable')
+    : isPluginInstallConsent
+      ? consentHead
+      : description;
+
+  const displayTitle = permissionTitle({ ...permission }, {
+    translate: (key, fallback, values) => key === 'interaction.presentation.permission.title'
+      ? t('agentIsland.native.permissionPromptTitleWithTool', { toolName: values?.tool })
+      : t(key.replace('interaction.presentation.permission.', 'newChat.permissionPrompt.'), { defaultValue: fallback, ...values }),
+  });
+  const codeContent = isPluginInstallConsent
+    ? consentBody.join('\n')
+    : formatToolInput(toolName, input);
+  const sessionSuggestions = useMemo(() => filterSessionScopedSuggestions(suggestions), [suggestions]);
+  const canAlwaysAllowForSession = !isPluginInstallConsent && sessionSuggestions.length > 0;
+  const isSharedProviderCredentialSession = hasProviderShareCredentialSessionApproval(suggestions);
+  const sharedProviderTrust =
+    !isPluginInstallConsent && permission.sharedProviderTrust && hasProviderShareCredentialTrustShare(suggestions)
+      ? permission.sharedProviderTrust
+      : null;
+  const scopeLabels = useMemo(
+    () => describeSessionPermissionScope(sessionSuggestions),
+    [sessionSuggestions],
+  );
+  const allowScope = scopeLabels?.join(t('newChat.permissionPrompt.ruleSeparator')) ?? null;
+
+  const handleAllowOnce = useCallback(() => {
+    if (submitting) return;
+    if (showInstallSummary && !isFirstInstall) {
+      setReviewedRequest(permission.requestId);
+      return;
+    }
+    onRespond({ behavior: 'allow' });
+  }, [onRespond, permission.requestId, showInstallSummary, isFirstInstall, submitting]);
+
+  const handleAlwaysAllow = useCallback(() => {
+    if (submitting) return;
+    if (!canAlwaysAllowForSession) {
+      handleAllowOnce();
+      return;
+    }
+    onRespond({
+      behavior: 'allow',
+      updatedPermissions: sessionSuggestions,
+      decisionClassification: 'user_permanent',
+    });
+  }, [canAlwaysAllowForSession, handleAllowOnce, onRespond, sessionSuggestions, submitting]);
+
+  const handleTrustShare = useCallback(() => {
+    if (submitting || !sharedProviderTrust) return;
+    onRespond({
+      behavior: 'allow',
+      updatedPermissions: [PROVIDER_SHARE_CREDENTIAL_TRUST_SHARE],
+      decisionClassification: 'user_permanent',
+    });
+  }, [onRespond, sharedProviderTrust, submitting]);
+
+  const handleDeny = useCallback(() => {
+    if (submitting) return;
+    onRespond({
+      behavior: 'deny',
+      message: 'User denied',
+      decisionClassification: 'user_reject',
+    });
+  }, [onRespond, submitting]);
+
+  useEffect(() => {
+    if (!keyboardShortcutsEnabled) return;
+    const handler = (e: KeyboardEvent) => {
+      if (e.repeat && isPluginInstallConsent) return;
+      if (e.key !== 'Enter' && e.key !== 'Escape') return;
+      const shortcutKind =
+        e.key === 'Escape' ? 'dismiss' : e.ctrlKey || e.metaKey ? 'modifiedActivate' : 'activate';
+      if (shouldCardShortcutYield(e, shortcutKind, cardRef.current)) return;
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        handleAlwaysAllow();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        handleAllowOnce();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        handleDeny();
+      }
+    };
+
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [keyboardShortcutsEnabled, handleAllowOnce, handleAlwaysAllow, handleDeny, isPluginInstallConsent]);
+
+  return (
+    <div
+      ref={cardRef}
+      className={cn(
+        'w-full max-w-[914px] rounded-xl border p-4',
+        'border-[var(--chat-input-border)] bg-[var(--chat-input-bg)]',
+      )}
+    >
+      <div className="flex items-center gap-2.5">
+        {companion ? <BotAvatar bot={companion} size="sm" /> : null}
+        <div className="min-w-0">
+          <p className="text-15 font-medium leading-tight text-[var(--chat-input-text)]">
+            {companion ? t('bots.permissionRequest', { name: companion.name }) : displayTitle}
+          </p>
+          {companion ? (
+            <p className="mt-1 text-12 text-[var(--status-bar-meta)]">{displayTitle}</p>
+          ) : null}
+        </div>
+      </div>
+
+      {autoReviewUnavailable && permission.sourceDescription && (
+        <p className="mt-1.5 whitespace-pre-wrap break-words text-13 font-normal text-[var(--status-bar-meta)]">
+          {permission.sourceDescription}
+        </p>
+      )}
+      {promptDescription && (
+        <p className="mt-1.5 whitespace-pre-wrap break-words text-13 font-normal leading-tight text-[var(--status-bar-meta)]">
+          {promptDescription}
+        </p>
+      )}
+      {!autoReviewUnavailable && autoReviewReason && (
+        <p className="mt-1.5 whitespace-pre-wrap break-words text-13 font-normal leading-snug text-[var(--chat-input-text)]">
+          {t('newChat.permissionPrompt.autoReviewReason', { reason: autoReviewReason })}
+        </p>
+      )}
+
+      {!showInstallSummary && <div
+        className={cn(
+          'mt-3 overflow-auto rounded-lg border px-3.5 py-2.5',
+          'border-[var(--perm-code-border)] bg-[var(--perm-code-bg)]',
+          isPluginInstallConsent
+            ? 'max-h-[240px] text-13 leading-relaxed text-[var(--chat-input-text)]'
+            : 'max-h-[120px] font-mono text-[length:calc(var(--app-code-font-size)_-_1px)] leading-relaxed text-[var(--chat-input-text)]',
+        )}
+      >
+        {isMcpUrl ? (
+          <a href={String(input.url)} className="break-all underline" onClick={(event) => {
+            event.preventDefault();
+            setLinkOpenFailed(false);
+            void window.electronAPI.openExternal(String(input.url)).then((result) => {
+              setLinkOpenFailed(!result.success);
+            }).catch(() => setLinkOpenFailed(true));
+          }}>{String(input.url)}</a>
+        ) : isPluginInstallConsent ? (
+          <p className="whitespace-pre-wrap break-words">{codeContent}</p>
+        ) : (
+          <pre className="whitespace-pre-wrap break-all">{codeContent}</pre>
+        )}
+      </div>}
+
+      {sharedProviderTrust && (
+        <div
+          data-testid="shared-provider-trust-strip"
+          className={cn(
+            'mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-lg border px-3 py-2.5',
+            'border-[var(--perm-code-border)] bg-[var(--perm-code-bg)]',
+          )}
+        >
+          <div className="flex min-w-[210px] flex-1 items-start gap-2">
+            <ShieldCheck
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--status-bar-meta)]"
+              aria-hidden="true"
+            />
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-12 font-medium leading-snug text-[var(--chat-input-text)]">
+                {sharedProviderTrust.providerLabel
+                  ? t('newChat.sharedProviderCredential.trustHintWithProvider', {
+                      name: sharedProviderTrust.ownerName,
+                      provider: sharedProviderTrust.providerLabel,
+                    })
+                  : t('newChat.sharedProviderCredential.trustHint', {
+                      name: sharedProviderTrust.ownerName,
+                    })}
+              </span>
+              <span className="text-12 leading-snug text-[var(--status-bar-meta)]">
+                {t('newChat.sharedProviderCredential.trustScope')}
+              </span>
+            </div>
+          </div>
+          <Button
+            pressFeedback={false}
+            variant="secondary"
+            size="sm"
+            compact
+            onClick={handleTrustShare}
+            disabled={submitting}
+            className="ml-auto"
+          >
+            {t('newChat.sharedProviderCredential.trustAction')}
+          </Button>
+        </div>
+      )}
+
+      {(submitting || submissionFailed || linkOpenFailed) && (
+        <p role="status" className="mt-3 text-13 text-[var(--status-bar-meta)]">
+          {t(submitting ? 'newChat.permissionPrompt.submitting' : linkOpenFailed ? 'newChat.pluginSetup.form.openLinkFailed' : 'newChat.permissionPrompt.submissionFailed')}
+        </p>
+      )}
+      <div className="mt-4 flex flex-wrap items-center justify-end gap-2 [&_button:disabled]:cursor-wait [&_button:disabled]:opacity-50">
+        {isFirstInstall && (
+          <button type="button" className="mr-auto min-h-9 text-13 text-[var(--status-bar-meta)] underline"
+            aria-expanded={!showInstallSummary} disabled={submitting}
+            onClick={() => setReviewedRequest(showInstallSummary ? permission.requestId : null)}>
+            {t('settings.ghosts.contribution.viewDetails')}
+          </button>
+        )}
+        <Button
+          pressFeedback={false}
+          variant="secondary"
+          size="lg"
+          onClick={handleDeny}
+          disabled={submitting}
+          className={secondaryActionClass}
+        >
+          <span>{t(isMcpUrl ? 'newChat.permissionPrompt.mcpCancel' : isMediaDownload ? 'newChat.mediaDownload.defer' : 'agentIsland.native.deny')}</span>
+          <Kbd>
+            Esc
+          </Kbd>
+        </Button>
+
+        {canAlwaysAllowForSession && (
+          <Tip
+            text={
+              allowScope
+                ? `${allowScope}\n${t('newChat.permissionPrompt.alwaysAllowScopedHint')}`
+                : isSharedProviderCredentialSession
+                  ? t('newChat.sharedProviderCredential.sessionApprovalHint')
+                  : t('newChat.permissionPrompt.alwaysAllowSessionHint')
+            }
+            side="top"
+            contentClassName="max-w-[320px] whitespace-pre-line break-all text-left"
+          >
+            <Button
+              pressFeedback={false}
+              variant="secondary"
+              size="lg"
+              onClick={handleAlwaysAllow}
+              disabled={submitting}
+              className={cn(secondaryActionClass, 'min-w-0 max-w-[min(100%,460px)]')}
+            >
+              <span className="min-w-0 truncate">
+                {allowScope
+                  ? t('newChat.permissionPrompt.alwaysAllowScoped', { scope: allowScope })
+                  : t('agentIsland.native.alwaysAllowForSession')}
+              </span>
+              <Kbd className="shrink-0">
+                Ctrl
+              </Kbd>
+              <Kbd className="-ml-1 shrink-0">
+                Enter
+              </Kbd>
+            </Button>
+          </Tip>
+        )}
+
+        <Button
+          pressFeedback={false}
+          variant="secondary"
+          palette="permission"
+          size="lg"
+          onClick={handleAllowOnce}
+          disabled={submitting}
+          className={allowActionClass}
+        >
+          <span>{t(isFirstInstall ? 'settings.ghosts.installConsent.confirmInstall' : showInstallSummary ? 'settings.ghosts.contribution.viewDetails' : isMcpUrl ? 'newChat.permissionPrompt.mcpComplete' : isMediaDownload ? 'newChat.mediaDownload.allow' : 'agentIsland.native.allowOnce')}</span>
+          <Kbd tone="onSolid">
+            Enter
+          </Kbd>
+        </Button>
+      </div>
+    </div>
+  );
+}

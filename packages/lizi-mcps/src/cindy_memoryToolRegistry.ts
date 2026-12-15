@@ -1,0 +1,132 @@
+import { InvalidArgsFeedback } from './shared/invalidArgs.js';
+import { z } from 'zod';
+import { ensureZodDefaultLocale } from './shared/zodLocale.js';
+
+export type MemoryToolCategory = 'read' | 'write' | 'maintain' | 'search';
+
+export type MemoryToolContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string };
+
+export interface MemoryToolResult {
+  content: MemoryToolContentBlock[];
+  isError?: boolean;
+  [k: string]: unknown;
+}
+
+export type MemoryToolHandler<T = Record<string, unknown>> = (
+  args: T,
+) => Promise<MemoryToolResult>;
+
+export interface MemoryToolDef {
+  name: string;
+  category: MemoryToolCategory;
+  description: string;
+  rules?: string[];
+  inputShape: z.ZodRawShape;
+  refine?: (value: Record<string, unknown>, ctx: z.RefinementCtx) => void;
+  handler: MemoryToolHandler;
+}
+
+export interface MemoryToolSummary {
+  name: string;
+  category: MemoryToolCategory;
+  description: string;
+  rules?: string[];
+}
+
+export class MemoryToolRegistry {
+  constructor(private readonly invalidArgs = new InvalidArgsFeedback()) {}
+
+  private readonly tools = new Map<string, MemoryToolDef>();
+
+  register<T extends z.ZodRawShape>(def: {
+    name: string;
+    category: MemoryToolCategory;
+    description: string;
+    rules?: string[];
+    inputShape: T;
+    refine?: (value: Record<string, unknown>, ctx: z.RefinementCtx) => void;
+    handler: MemoryToolHandler<{ [K in keyof T]: z.infer<T[K]> }>;
+  }): void {
+    if (this.tools.has(def.name)) {
+      throw new Error(`[cindy_memoryToolRegistry] duplicate tool name: ${def.name}`);
+    }
+    this.tools.set(def.name, def as unknown as MemoryToolDef);
+  }
+
+  has(name: string): boolean {
+    return this.tools.has(name);
+  }
+
+  get(name: string): MemoryToolDef | undefined {
+    return this.tools.get(name);
+  }
+
+  list(category?: MemoryToolCategory): MemoryToolSummary[] {
+    const all: MemoryToolSummary[] = [];
+    for (const t of this.tools.values()) {
+      if (category && t.category !== category) continue;
+      all.push({
+        name: t.name,
+        category: t.category,
+        description: t.description,
+        ...(t.rules && t.rules.length > 0 ? { rules: t.rules } : {}),
+      });
+    }
+    return all;
+  }
+
+  listCategories(): MemoryToolCategory[] {
+    const set = new Set<MemoryToolCategory>();
+    for (const t of this.tools.values()) set.add(t.category);
+    return Array.from(set);
+  }
+
+  async call(name: string, rawArgs: unknown): Promise<MemoryToolResult> {
+    const def = this.tools.get(name);
+    if (!def) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              ok: false,
+              errorCode: 'UNKNOWN_TOOL',
+              data: {
+                requested: name,
+                available: Array.from(this.tools.keys()),
+                hint: '调用 list_tools 查看完整工具列表',
+              },
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    const objSchema = z.strictObject(def.inputShape);
+    ensureZodDefaultLocale();
+    const parseSchema = def.refine
+      ? objSchema.superRefine((value, ctx) => def.refine!(value, ctx))
+      : objSchema;
+    const parsed = parseSchema.safeParse(rawArgs ?? {});
+    if (!parsed.success) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              ok: false,
+              errorCode: 'INVALID_ARGS',
+              data: this.invalidArgs.describe(name, rawArgs, parsed.error.issues, objSchema),
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    return def.handler(parsed.data as Record<string, unknown>);
+  }
+}

@@ -1,0 +1,1525 @@
+import assert from 'node:assert/strict';
+
+const members = [
+  { botId: 'a', name: 'Aster' },
+  { botId: 'b', name: 'Nova' },
+];
+const base = { name: 'Design review', members, messages: 0, sidebar: true };
+const controlledGroup = { ...base, controlled: true };
+const QUEUE_CROWD = ['Aster', 'Nova', 'Mira', 'Orin', 'Pax', 'Quill', 'Rhea'].map((name, i) => ({ botId: 'abcdefg'[i], name }));
+const CROWD = [
+  { botId: 'a', name: 'Aster', ownerName: 'Ada', isOwned: false, actorKind: 'bot' },
+  { botId: 'b', name: 'Nova', ownerName: 'Leo', isOwned: false, actorKind: 'bot' },
+  { botId: 'c', name: 'Leo', actorKind: 'human', isOwned: false },
+  { botId: 'd', name: 'Mira', ownerName: 'Ada', isOwned: false, actorKind: 'bot' },
+  { botId: 'e', name: 'Orin', ownerName: 'Kai', isOwned: false, actorKind: 'bot' },
+  { botId: 'f', name: 'Quill', actorKind: 'bot', isOwned: true },
+  { botId: 'g', name: 'Ada', actorKind: 'human', isOwned: false },
+  { botId: 'h', name: 'Kai', actorKind: 'human', isOwned: false },
+  { botId: 'i', name: 'Rhea', ownerName: 'Ada', isOwned: false, actorKind: 'bot' },
+];
+const LONG_DEVICE = 'Mac Studio · A very long device name for layout verification';
+
+async function teammateAvatarBox(column) {
+  const avatar = column.locator(':scope > button > span[aria-hidden="true"]');
+  assert.equal(await avatar.count(), 1, 'Each teammate row has one avatar inside its member button');
+  const box = await avatar.boundingBox();
+  assert.ok(box, 'The teammate avatar is visible');
+  assert.equal(box.width, 28, 'Work and reply avatars are 28px wide');
+  assert.equal(box.height, 28, 'Work and reply avatars are 28px tall');
+  return box;
+}
+
+export default {
+  name: 'group-chat',
+  stubs: {
+    'src/renderer/contexts/AuthContext': { partial: `export const useAuth = () => ({ mode: window.__uiPage.ctx.data.controlled ? 'cloud' : 'local', dataOwnerId: 'fixture-account', user: null });` },
+    'src/renderer/voice-input/workletUrl': 'export function getVoiceInputWorkletUrl() { return ""; }',
+    'src/renderer/features/cc-agent/workdir-browse/FileBodyView': 'export const FileBodyView = () => null;',
+  },
+  entry: './group-control-fixture.tsx',
+  viewport: { width: 1280, height: 800 },
+  real: 'BotGroupChatView (timeline, composer, send button, header registration), DeviceConnectionIndicator, device status modal store, ContentHeader shell, Markdown, theme, fonts and translations',
+  notCovered:
+    'Account sign-in, audio capture, native voice shortcuts, real IPC/network sending (send-status/share-pending control host receipts), round control, device management dialog contents, real device-link control and revocation, answering pending owner interactions, server plan scheduling and attachment IO; plan-read cases control the full-read receipt; the bubbles case shows a task snapshot, not a live task; the sidebar shell only renders the group row for work-state/topic-preview cases or the status button for device checks',
+  cases: {
+    'topic-preview': { about: 'Sidebar row quotes a task card as 「Cindy：[任务] 标题」, one non-nested button that opens the main group chat',
+      viewport: { width: 1000, height: 700 }, data: { ...base, name: 'Cindy 讨论', bubbles: true, topicPreview: true } },
+    'topic-mode': { about: 'Topic Mode feed with optional titles, composer title toggle, and topic panel without share-to-main',
+      viewport: { width: 1280, height: 800 }, data: { ...base, name: 'Cindy 发布大群', sidebar: false, topicMode: 'open', threadPanel: true } },
+    'topic-mode-readonly': { about: 'Topic Mode with managers-only topic posting shows a read-only composer banner to ordinary members',
+      viewport: { width: 1280, height: 800 }, data: { ...base, name: 'Cindy 公告话题群', sidebar: false, topicMode: 'managers-only', threadPanel: true } },
+    'topic-mode-v2': { about: 'Topic Mode v2: legacy boundary divider, locked topic badge & unlock flow, and left-pane active thread selected highlight',
+      viewport: { width: 1280, height: 800 }, data: { ...base, name: 'Cindy 话题二期群', sidebar: false, topicMode: 'v2-manager', threadPanel: true } },
+    'topic-mode-v2-slowmode': { about: 'Topic Mode v2 slowmode hints and live countdown for ordinary members',
+      viewport: { width: 1280, height: 800 }, data: { ...base, name: 'Cindy 限频大群', sidebar: false, topicMode: 'v2-slowmode', threadPanel: true } },
+    'reply-composer': {
+      about: 'Real thread reply composer with microphone and editable draft at narrow width',
+      viewport: { width: 420, height: 600 },
+      data: { ...base, sidebar: false, replyComposer: true },
+    },
+    'public-cindy': { about: 'Public Cindy work remains visible to a peer without private process or stop access',
+      data: { ...base, members: [{ botId: 'a', name: 'Cindy', assistant: true, isOwned: false }], sidebar: false, messages: 1, workState: 'unknown', canStop: false } },
+    'assistant-device-wait': { about: 'Your own group-Cindy request waiting for a computer: private card above the composer, no running state',
+      data: { ...base, members: [{ botId: 'a', name: 'Cindy', assistant: true, isOwned: false }], sidebar: false, messages: 1, assistantDeviceWaits: 1 } },
+    'assistant-device-wait-no-computers': { about: 'A waiting request can still be cancelled when no computers are available',
+      viewport: { width: 480, height: 640 },
+      data: { ...base, members: [{ botId: 'a', name: 'Cindy', assistant: true, isOwned: false }], sidebar: false, messages: 1, assistantDeviceWaits: 1, noAssistantComputers: true } },
+    'assistant-device-wait-narrow': { about: 'Two waiting requests at narrow width: the card wraps without overflowing',
+      viewport: { width: 480, height: 640 },
+      data: { ...base, members: [{ botId: 'a', name: 'Cindy', assistant: true, isOwned: false }], sidebar: false, messages: 2, assistantDeviceWaits: 2 } },
+
+    'plan-read-talk': { about: '#9398: delayed plan details never flash an organizer or missing bubble; talk is independent', data: { ...base, sidebar: false, messages: 1, planRead: 'talk' } },
+    'plan-read-work': { about: '#9398: delayed work details preserve the selected organizer', data: { ...base, sidebar: false, messages: 1, planRead: 'work' } },
+    'plan-read-missing': { about: '#9398: a confirmed missing plan has a neutral visible fallback', data: { ...base, sidebar: false, messages: 1, planRead: 'missing' } },
+    'share-pending': {
+      about: 'Pending topic copy appears in the main chat while the host receipt is unresolved',
+      data: { ...base, bubbles: true, threadPanel: true, sharePending: true },
+    },
+    'send-status': {
+      about: 'Mac send flicker regression: real composer/outbox/timeline, controlled slow receipt; row geometry stays stable and failed sends remain retryable',
+      data: { ...base, messages: 40, sendStatus: true },
+    },
+    'human-line-breaks': {
+      about: 'Send numbered multiline prose through the group composer and read it after its receipt',
+      data: { ...base, messages: 0, sendStatus: true, sidebar: false },
+    },
+    'model-recovery': {
+      about: 'Recovery for a group assistant, a same-name buddy and an unidentified historical notice',
+      data: { ...base, sidebar: false, modelFailures: true, members: [
+        { botId: 'a', name: 'Cindy', actorKind: 'bot', assistant: true },
+        { botId: 'b', name: 'Cindy', actorKind: 'bot' },
+      ] },
+    },
+    'remote-limits': {
+      about: '#6835: lane-unavailable notices show device and total task limits with recovery advice',
+      viewport: { width: 720, height: 700 },
+      data: { ...base, sidebar: false, remoteLimits: true },
+    },
+    'work-queued-step-mixed': { about: '#8064 review: queued plan step does not override a running reply', data: { ...base, messages: 2, workState: 'queued', workParallel: true, workQueuedStep: true } },
+    'work-queued': { about: '#8047: queued execution is busy without speaking or elapsed work', data: { ...base, messages: 2, workState: 'queued' } },
+    'process-history': { about: 'Owned teammate historical process, final reply outside', data: { ...base, sidebar: false, processRecord: true, workRemote: true } },
+    'process-empty': { about: 'Final-only reply explains the empty process', data: { ...base, sidebar: false, processRecord: true, processEmpty: true, workRemote: true } },
+    'process-unavailable': { about: 'Unavailable process shows a retry action', data: { ...base, sidebar: false, processRecord: true, processUnavailable: true, workRemote: true } },
+    'process-late': { about: 'Thinking persisted after the final seal remains inspectable', data: { ...base, sidebar: false, processRecord: true, processVariant: 'late', workRemote: true } },
+    'process-other-owner': { about: 'Other members never receive a private process entry', data: { ...base, sidebar: false, processRecord: true, processOtherOwner: true, workRemote: true } },
+    'work-thinking': { about: 'Actual group work status, scenario data: thinking', data: { ...base, messages: 2, workState: 'thinking' } },
+    'work-tools': { about: 'Actual group work status, scenario data: command execution', data: { ...base, messages: 2, workState: 'testing' } },
+    'work-reading': { about: 'Actual group work status, scenario data: file reading', data: { ...base, messages: 2, workState: 'reading-file' } },
+    'work-waiting': { about: 'Actual group work status, scenario data: needs confirmation', data: { ...base, messages: 2, workState: 'waiting' } },
+    'work-waiting-no-start': { about: '#7583: waiting without a card or start time keeps the original task entry and shows no invented elapsed time', data: { ...base, messages: 2, workState: 'waiting', workNoStart: true } },
+    'work-stopping': { about: 'Actual group work status, scenario data: stop requested', data: { ...base, messages: 2, workState: 'stopping' } },
+    'work-unknown': { about: 'Remote work with no readable task: generic activity, no invented thinking', data: { ...base, messages: 2, workState: 'unknown' } },
+    'work-remote': { about: 'Authenticated remote target projection, scenario data (not a live device-link run)', data: { ...base, messages: 2, workState: 'testing', workRemote: true } },
+    'work-parallel': { about: 'Two concurrent execution rows, separate task entries and one group stop', data: { ...base, messages: 2, workState: 'testing', workParallel: true } },
+    'work-requesters': { about: 'Cindy progress keeps each requester visible', data: { ...base, members: [{ botId: 'a', name: 'Cindy' }, { botId: 'b', name: 'Cindy' }], messages: 3, workState: 'testing', workParallel: true, workReadonly: true, workRequesterNames: ['nana', 'chris'] } },
+    'work-chronology': { about: 'Concurrent work follows request time; another requester remains read-only', data: { ...base, messages: 3, workState: 'testing', workParallel: true, workReadonly: true } },
+    'work-parallel-stopping': { about: 'Last execution is stopping while the first still runs: the group stop control remains available', data: { ...base, messages: 2, workState: 'testing', workParallel: true, workLastStopping: true } },
+    'planning-foreign': { about: 'My local arrangement decision remains cancellable when its organizer belongs to someone else', data: { ...base, messages: 2, sidebar: false, planningForeign: true } },
+    'body-answer': {
+      about: '#6550: component body is readable; literal punctuation and surrounding Markdown are retained',
+      viewport: { width: 720, height: 700 },
+      data: { ...base, sidebar: false, bodyAnswer: true },
+    },
+    default: { about: 'Empty group, short controller name, expanded sidebar', data: controlledGroup },
+    'long-thread': {
+      about: '40 messages: bottom pin and history position survive viewing, executing and disconnecting',
+      viewport: { width: 800, height: 600 },
+      data: { ...controlledGroup, messages: 40 },
+    },
+    'long-device': {
+      about: 'Long controller name stays accessible without widening the sidebar indicator',
+      data: controlledGroup,
+      controller: LONG_DEVICE,
+    },
+    multiline: { about: 'Eight-line draft pushes the composer up', data: controlledGroup, lines: 8 },
+    crowded: {
+      about: 'Nine members from three accounts: the header names the group and a member count, not every member',
+      viewport: { width: 800, height: 600 },
+      data: { ...controlledGroup, members: CROWD, bubbles: true },
+    },
+    'no-sidebar': { about: 'Collapsed sidebar shows connection status in the header', data: { ...controlledGroup, sidebar: false } },
+    bubbles: {
+      about: 'Teammate bubbles: quote, corner reactions, thread entry, task card, long text at the width cap; hover shows the toolbar beside the bubble',
+      data: { ...base, bubbles: true },
+    },
+    'reaction-motion': {
+      about: 'A local pick flies to its badge and plays once even offline; reduced motion goes straight to the selected state',
+      data: { ...base, bubbles: true, reactionMotion: true },
+    },
+    'reaction-recents': {
+      about: 'An accepted reaction leads the six shortcuts on the next message',
+      data: { ...base, bubbles: true, reactionRecents: true },
+    },
+    'reaction-colors': {
+      about: 'The picker replaces message actions without moving the bubble; keyboard focus and full-color emoji are preserved',
+      data: { ...base, bubbles: true, reactionMotion: true },
+    },
+    arrangement: {
+      about: 'Single-speaker server group, nobody named: the queue card stands on its own, Aster answered and Nova is speaking next by itself',
+      data: { ...base, arrangement: 'running' },
+    },
+    'work-mentioned': {
+      about: 'Preserved running work plan in mentioned mode: ordinary text has no implicit worker recipient',
+      data: { ...base, arrangement: 'running', workMentioned: true },
+    },
+    'arrangement-done': {
+      about: 'The same queue once every turn is done: no 继续 row',
+      data: { ...base, arrangement: 'done' },
+    },
+    'arrangement-long': {
+      about: 'Seven teammates: the first five answered by themselves, the card folds to three turns around Quill, who waits for 继续',
+      data: { ...base, members: QUEUE_CROWD, arrangement: 'long' },
+    },
+    'division-waiting': {
+      about: 'A 分工 you started stopped after step 1: the card footer switch is off and 下一步 · 继续 waits',
+      viewport: { width: 1000, height: 760 },
+      data: { ...base, division: 'waiting' },
+    },
+    'division-auto': {
+      about: 'The same 分工 with 做完一步自动交给下一位 on: Nova started step 2 by itself, no 继续 row',
+      viewport: { width: 1000, height: 760 },
+      data: { ...base, division: 'auto' },
+    },
+    settings: {
+      about: 'Group settings retain reply mode and project folder',
+      data: { ...base, arrangement: 'running', settings: true },
+    },
+    division: {
+      about: 'The composer offers attachments without a division mode',
+      data: { ...base, arrangement: 'done' },
+    },
+    'thread-unread': {
+      about: 'Thread entries show the total reply count while unread and mention indicators appear in the group thread hint',
+      data: { ...base, bubbles: true, threadUnread: true },
+    },
+    'thread-work': { about: 'Concurrent topic work stays in its own thread', data: { ...base, bubbles: true, threadUnread: true, threadPanel: true, threadWork: true } },
+    'thread-work-no-stop': { about: 'Source topic retains public progress without unauthorized stop controls', data: { ...base, bubbles: true, threadUnread: true, threadPanel: true, threadWork: true, canStop: false } },
+    'thread-work-overflow': { about: 'Long topic work scrolls while reply composer stays visible', viewport: { width: 1280, height: 600 }, data: { ...base, bubbles: true, threadUnread: true, threadPanel: true, threadWork: true, threadWorkTall: true } },
+    'thread-follow': {
+      about: 'The Thread panel\'s 关注 switch, off by default; switched on it reads 已关注',
+      data: { ...base, bubbles: true, threadUnread: true, threadPanel: true },
+    },
+    'thread-row-hit': {
+      about: 'Group thread entry spans the full row: hovering blank space underlines the reply count with no grey fill, and clicking it opens the topic',
+      viewport: { width: 960, height: 640 },
+      data: { ...base, sidebar: false, bubbles: true, threadPanel: true, threadRowHit: true },
+    },
+    'read-receipts': {
+      about: 'Bot group 消息已读: my messages end in one check (sent) or two (read) inside the bubble; clicking it lists who has read (names only, never who has not), and a very large group shows only 已读 N/总人数',
+      viewport: { width: 900, height: 700 },
+      data: { ...base, sidebar: false, readReceipts: true,
+        members: [{ botId: 'g', actorId: 'g', name: 'Ada' }, { botId: 'h', actorId: 'h', name: 'Kai' }, { botId: 'c', actorId: 'c', name: 'Leo' },
+          { botId: 'd', actorId: 'd', name: 'Mira' }, { botId: 'e', actorId: 'e', name: 'Orin' }, { botId: 'f', actorId: 'f', name: 'Quill' }] },
+    },
+    'read-receipts-mask': {
+      about: 'Bot group 消息已读 on 面具模式 messages (a teammate replied in my name): still my messages, one or two checks and the read list; the mask avatar beside the bubble never meets the check',
+      viewport: { width: 900, height: 760 },
+      data: { ...base, sidebar: false, readReceipts: true, readReceiptsMask: true,
+        members: [['a', 'Aster'], ['g', 'Ada'], ['h', 'Kai'], ['c', 'Leo'], ['d', 'Mira'], ['e', 'Orin'], ['f', 'Quill']].map(([id, name]) => ({ botId: id, actorId: id, name })) },
+    },
+    'read-receipts-teammates': {
+      about: 'Bot group 消息已读 in a group of only teammates: a teammate reads a message when its computer takes the execution up, so the check turns double and the list names the teammates (no times)',
+      viewport: { width: 900, height: 520 },
+      data: { ...base, sidebar: false, readReceipts: true, readReceiptsTeammates: true,
+        members: [['a', 'Aster', 'bot'], ['b', 'Nova', 'bot'], ['g', 'Ada', 'human']].map(([id, name, actorKind]) => ({ botId: id, actorId: id, actorKind, name })) },
+    },
+    'read-receipts-fill': {
+      about: 'Bot group 消息已读: messages of growing length, so one has a last line just full: the check moves onto a row of its own instead of covering text',
+      viewport: { width: 700, height: 1200 },
+      data: { ...base, sidebar: false, readReceipts: true, readReceiptsFill: true,
+        members: [{ botId: 'g', actorId: 'g', name: 'Ada' }] },
+    },
+    'read-receipts-thread': {
+      about: 'Bot group 消息已读 in the Thread panel: my replies end in a check inside the bubble, level with the last line',
+      viewport: { width: 1100, height: 760 },
+      data: { ...base, sidebar: false, readReceipts: true, threadPanel: true,
+        members: [{ botId: 'g', actorId: 'g', name: 'Ada' }, { botId: 'h', actorId: 'h', name: 'Kai' }] },
+    },
+    'bubbles-wrapped': {
+      about: 'Stacked reactions keep both toolbars level with their bubbles; server messages with empty mention ids still open unique member cards',
+      viewport: { width: 800, height: 800 },
+      data: { ...base, bubbles: true, wrappedReactions: true },
+    },
+  },
+  async ready(page) {
+    await page.locator('textarea, [data-testid="bot-group-timeline"]').first().waitFor();
+  },
+  async check(page, ui) {
+    const definition = this.cases[ui.case];
+    if (ui.case === 'topic-mode') {
+      await page.getByText('Cindy 云主机已开放：让任务在云端继续跑').waitFor();
+      await page.getByText('周五设计评审议题收集').waitFor();
+      assert.equal(await page.getByTestId('bot-group-topic-card').count(), 2, 'both peer and self posts render as unified topic cards');
+      const expandButton = page.getByTestId('bot-group-topic-expand');
+      await expandButton.waitFor();
+      await ui.capture('topic-mode-feed');
+      await expandButton.click();
+      await page.getByTestId('bot-group-topic-collapse').waitFor();
+      await page.getByTestId('bot-group-topic-collapse').click();
+      await expandButton.waitFor();
+      const newTopicButton = page.getByTestId('bot-group-new-topic-button');
+      await newTopicButton.waitFor();
+      await newTopicButton.click();
+      const titleInput = page.getByTestId('bot-group-topic-title-input');
+      await titleInput.waitFor();
+      await titleInput.fill('新话题：弱网重试策略讨论');
+      const bodyInput = page.getByRole('textbox').last();
+      await bodyInput.fill('建议把话题重发超时调整为指数退避。');
+      await page.getByTestId('bot-group-topic-composer-close').click();
+      await newTopicButton.click();
+      assert.equal(await titleInput.inputValue(), '新话题：弱网重试策略讨论');
+      assert.equal(await bodyInput.inputValue(), '建议把话题重发超时调整为指数退避。');
+      await ui.capture('topic-mode-composer');
+      await page.getByRole('button', { name: await ui.t('bots.send'), exact: true }).click();
+      await page.getByTestId('bot-group-timeline').getByText('新话题：弱网重试策略讨论').waitFor();
+      await newTopicButton.waitFor();
+      await page.getByTestId('bot-group-topic-reply-bar').first().click();
+      await page.getByText('已核对 Desktop 端打包与自动更新链路，全部通过。', { exact: true }).waitFor();
+      assert.equal(await page.getByRole('checkbox', { name: await ui.t('bots.groupChat.server.thread.alsoSend') }).count(), 0, 'alsoSend is hidden in topic mode');
+      assert.equal(await page.getByRole('button', { name: await ui.t('bots.groupChat.server.thread.postToMain') }).count(), 0, 'postToMain is hidden in topic mode');
+      await ui.capture('topic-mode-thread');
+      return;
+    }
+    if (ui.case === 'topic-mode-readonly') {
+      await page.getByText('Cindy 云主机已开放：让任务在云端继续跑').waitFor();
+      await page.getByText(await ui.t('bots.groupChat.composer.topicPostManagersOnly')).waitFor();
+      assert.equal(await page.getByTestId('bot-group-new-topic-button').count(), 0, 'new topic button is hidden for non-managers');
+      await ui.capture('topic-mode-readonly');
+      return;
+    }
+    if (ui.case === 'topic-mode-v2') {
+      await page.getByTestId('bot-group-chat-mode-divider').waitFor();
+      await page.getByText('话题模式二期上线验收清单').waitFor();
+      await page.getByTestId('bot-group-topic-locked-badge').waitFor();
+      assert.equal(await page.getByTestId('bot-group-topic-card').count(), 2, 'only post-switch messages render as topic cards');
+      const timeline = page.getByTestId('bot-group-timeline');
+      const topic1Row = timeline.locator('[data-bot-group-message-id="t1"]');
+      const topic2Row = timeline.locator('[data-bot-group-message-id="t2"]');
+      const legacyRow = timeline.locator('[data-bot-group-message-id="legacy-1"]');
+      await topic1Row.getByTestId('bot-group-topic-reply-bar').click();
+      await page.getByText('已核对 Desktop 端慢速倒计时与右侧栏选中态联动。', { exact: true }).waitFor();
+      assert.equal(await topic1Row.getByTestId('bot-group-topic-card').getAttribute('data-thread-active'), 'true');
+      assert.equal(await topic2Row.getByTestId('bot-group-topic-card').getAttribute('data-thread-active'), null);
+      await ui.capture('v2-active-topic');
+      await topic2Row.getByTestId('bot-group-topic-reply-bar').click();
+      await page.getByTestId('bot-group-thread-locked-notice').waitFor();
+      assert.equal(await topic2Row.getByTestId('bot-group-topic-card').getAttribute('data-thread-active'), 'true');
+      assert.equal(await topic1Row.getByTestId('bot-group-topic-card').getAttribute('data-thread-active'), null);
+      await ui.capture('v2-locked-topic');
+      await page.getByTestId('bot-group-thread-locked-notice').getByRole('button', { name: await ui.t('bots.groupChat.timeline.unlockTopic'), exact: true }).click();
+      await page.getByTestId('bot-group-thread-locked-notice').waitFor({ state: 'detached' });
+      assert.equal(await page.getByTestId('bot-group-topic-locked-badge').count(), 0);
+      await legacyRow.locator('[data-thread-preview="legacy-1"]').click();
+      await page.getByText('历史普通消息下的已有话题回复仍可完整打开。', { exact: true }).waitFor();
+      assert.equal(await legacyRow.getAttribute('data-thread-active'), 'true');
+      assert.equal(await topic2Row.getByTestId('bot-group-topic-card').getAttribute('data-thread-active'), null);
+      await ui.capture('v2-legacy-active');
+      await page.getByRole('button', { name: await ui.t('bots.close'), exact: true }).click();
+      assert.equal(await legacyRow.getAttribute('data-thread-active'), null);
+      return;
+    }
+    if (ui.case === 'topic-mode-v2-slowmode') {
+      await page.getByTestId('bot-group-slowmode-hint').waitFor();
+      await page.getByTestId('bot-group-new-topic-button').click();
+      await page.getByTestId('bot-group-topic-title-input').fill('限频测试话题');
+      await page.getByRole('textbox').last().fill('发帖后应立即进入慢速冷却倒计时。');
+      await page.getByRole('button', { name: await ui.t('bots.send'), exact: true }).click();
+      await page.getByTestId('bot-group-timeline').getByText('限频测试话题').waitFor();
+      await page.locator('[data-bot-group-message-id="t1"]').getByTestId('bot-group-topic-reply-bar').click();
+      await page.getByText('已核对 Desktop 端慢速倒计时与右侧栏选中态联动。', { exact: true }).waitFor();
+      const threadPanel = page.locator('aside');
+      await threadPanel.getByTestId('bot-group-slowmode-hint').waitFor();
+      await threadPanel.locator('textarea').fill('在话题内回复并触发 30 秒慢速冷却。');
+      await threadPanel.getByRole('button', { name: await ui.t('bots.groupChat.server.sendReply'), exact: true }).click();
+      await threadPanel.getByText('在话题内回复并触发 30 秒慢速冷却。', { exact: true }).waitFor();
+      await ui.capture('v2-slowmode-cooldown');
+      return;
+    }
+    if (ui.case === 'topic-preview') {
+      const row = page.locator('[data-bot-group-id="fixture-group"]');
+      const group = row.getByRole('button', { name: 'Cindy 讨论', exact: true });
+      const taskLabel = await ui.t('bots.groupChat.task.label');
+      assert.equal(await row.getByRole('button', { name: new RegExp(await ui.t('bots.groupChat.server.thread.viewThread')) }).count(), 0, 'thread preview is not a separate button');
+      assert.equal(await row.locator('button').count(), 1, 'whole row is a single group button');
+      const subtitle = row.getByText(`[${taskLabel}]`, { exact: false });
+      const originalHeight = await row.evaluate(el => el.getBoundingClientRect().height);
+      const fits = await subtitle.evaluate(el => {
+        const container = el.parentElement.getBoundingClientRect();
+        return el.getBoundingClientRect().right <= container.right;
+      });
+      assert.ok(fits, 'task line stays inside the row');
+      await group.click();
+      assert.equal(await page.locator('aside [data-share-message-id="40000000-0000-4000-8000-000000000002"]').count(), 0, 'clicking the group row stays in main chat');
+      assert.equal(await row.evaluate(el => el.getBoundingClientRect().height), originalHeight, 'row geometry stays stable');
+      await ui.capture('main-chat');
+      return;
+    }
+    if (definition.data.planningForeign) {
+      await page.getByTestId('bot-group-speaking').waitFor();
+      const stop = page.getByRole('button', { name: await ui.t('bots.groupChat.composer.stop'), exact: true });
+      await stop.waitFor();
+      assert.equal(await stop.isEnabled(), true, 'My local planning stays cancellable with a foreign organizer');
+      await ui.capture('planning');
+      return;
+    }
+    if (ui.case === 'reaction-recents') {
+      const label = await ui.t('bots.groupChat.server.addReaction');
+      const open = async id => {
+        const row = page.locator(`[data-bot-group-message-id="${id}"]`);
+        await row.hover();
+        await row.getByRole('button', { name: label, exact: true }).click();
+      };
+      await open('a1');
+      await page.getByRole('dialog').getByRole('button', { name: '🎉', exact: true }).click();
+      await open('b1');
+      const buttons = page.getByRole('dialog').locator('button[aria-pressed]');
+      await buttons.first().waitFor();
+      assert.deepEqual(await buttons.evaluateAll(nodes => nodes.map(n => n.getAttribute('aria-label'))),
+        ['🎉', '👍', '❤️', '😂', '👀', '🙏']);
+      await ui.capture('recent-first');
+      return;
+    }
+    if (ui.case === 'reaction-motion') {
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      const row = page.locator('[data-bot-group-message-id="b1"]');
+      const add = row.getByRole('button', { name: await ui.t('bots.groupChat.server.addReaction'), exact: true });
+      await row.hover();
+      await add.click();
+      const gapToPrevious = () => row.evaluate(node => {
+        const previous = node.closest('[data-testid="bot-group-timeline"]').querySelector('[data-bot-group-message-id="a1"]');
+        return node.querySelector('[data-testid="bot-group-bubble"]').getBoundingClientRect().top - previous.getBoundingClientRect().bottom;
+      });
+      const originalGap = await gapToPrevious();
+      const choice = page.getByRole('button', { name: '❤️', exact: true });
+      const mac = ui.platform === 'darwin';
+      const quickGlyph = choice.locator('.chat-reaction-glyph');
+      assert.equal(await quickGlyph.locator('.chat-reaction-strip').count(), mac ? 0 : 1);
+      if (mac) assert.match(await quickGlyph.evaluate(el => getComputedStyle(el).fontFamily), /^"Apple Color Emoji"/);
+      await choice.click();
+      const flight = row.locator('.chat-reaction-flight[data-from-picker]');
+      const effect = await flight.evaluate(el => {
+        const fixedGlyph = el.parentElement.previousElementSibling;
+        return {
+          animation: getComputedStyle(el.firstElementChild).animationName,
+          fixedGlyph: getComputedStyle(fixedGlyph).visibility,
+          distance: Math.hypot(...['--flight-x', '--flight-y'].map(v => parseFloat(getComputedStyle(el).getPropertyValue(v)))),
+        };
+      });
+      assert.ok(effect.distance > 1, 'the flight starts away from the badge');
+      if (mac) assert.deepEqual([effect.animation, effect.fixedGlyph], ['chat-reaction-bounce', 'hidden']);
+      const anchor = row.locator('.chat-reaction-anchor');
+      const rect = await anchor.boundingBox();
+      assert.ok(rect?.width > 0 && rect.height > 0);
+      const badge = row.getByRole('button', { name: /❤️/ });
+      assert.equal(await badge.getAttribute('aria-pressed'), 'true');
+      assert.equal(await gapToPrevious(), originalGap);
+      const rowHeight = await row.evaluate(node => node.offsetHeight);
+      await ui.capture('reaction-landing');
+      await anchor.waitFor({ state: 'detached' });
+      assert.equal(await row.evaluate(node => node.offsetHeight), rowHeight, 'playing the effect never resizes the row');
+      assert.equal(await badge.getAttribute('aria-pressed'), 'true', 'failed write leaves the selected badge visible');
+      await badge.click();
+      assert.equal(await gapToPrevious(), originalGap);
+      assert.equal(await anchor.count(), 0, 'undo is quiet');
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await row.hover();
+      await add.click();
+      await page.getByRole('button', { name: '❤️', exact: true }).click();
+      assert.equal(await badge.getAttribute('aria-pressed'), 'true');
+      assert.equal(await anchor.count(), 0, 'reduced motion skips the flight and sprite');
+      return;
+    }
+    if (ui.case === 'reaction-colors') {
+      const row = page.locator('[data-bot-group-message-id="a1"]');
+      const corner = row.locator('[data-message-reactions]');
+      await row.scrollIntoViewIfNeeded();
+      await corner.getByTestId('reaction-avatars').getByText('Y', { exact: true }).waitFor();
+      await ui.capture('corner-avatar');
+      await row.hover();
+      const trigger = row.getByRole('button', { name: await ui.t('bots.groupChat.server.addReaction'), exact: true });
+      const toolbar = row.locator('[data-bot-group-message-actions]');
+      const before = await row.boundingBox();
+      await trigger.click();
+      const picker = page.getByRole('dialog', { name: await ui.t('bots.groupChat.server.addReaction'), exact: true });
+      await picker.waitFor();
+      assert.equal(await toolbar.isVisible(), false, 'the selector replaces the action bar');
+      assert.equal(await corner.isVisible(), false, 'the active corner yields to the selector');
+      assert.deepEqual(await row.boundingBox(), before, 'opening the selector keeps the message in place');
+      assert.ok(await picker.evaluate(el => el === document.activeElement), 'pointer entry focuses the palette');
+      await ui.capture('reaction-picker');
+      const inkAlpha = element => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 1;
+        const context = canvas.getContext('2d');
+        context.fillStyle = getComputedStyle(element).color;
+        context.fillRect(0, 0, 1, 1);
+        return context.getImageData(0, 0, 1, 1).data[3];
+      };
+      const choice = picker.getByRole('button', { name: '👍', exact: true });
+      const glyph = choice.locator('.chat-reaction-glyph');
+      assert.equal(await glyph.evaluate(inkAlpha), 255, 'picker emoji must not inherit translucent text ink');
+      assert.equal(await picker.locator('button[aria-pressed]').count(), 6, 'six quick reactions before expanding');
+      const label = await ui.t('bots.groupChat.server.addReaction');
+      const openOn = async target => {
+        await target.hover();
+        const add = target.getByRole('button', { name: label, exact: true });
+        await add.click();
+        await picker.waitFor();
+        assert.equal(await target.locator('[data-bot-group-message-actions][data-open]').count(), 1);
+        assert.equal(await page.getByRole('dialog').count(), 1);
+      };
+      const second = page.locator('[data-bot-group-message-id="b1"]');
+      const third = page.locator('[data-bot-group-message-id="b2"]');
+      await openOn(second);
+      await openOn(third);
+      await second.locator('[data-reaction-anchor]').click();
+      await picker.waitFor({ state: 'hidden' });
+      await openOn(row);
+      const more = picker.getByRole('button', { name: await ui.t('bots.groupChat.server.moreReactions') });
+      await more.click();
+      const search = picker.locator('[data-epr-part="search-input"]');
+      await search.waitFor();
+      await picker.locator('[data-epr-part="category-tab"]').first().waitFor();
+      assert.ok(await picker.evaluate(el => {
+        const bounds = el.getBoundingClientRect();
+        return bounds.top >= 0 && bounds.bottom <= window.innerHeight + 1;
+      }), 'expanded picker fits the window');
+      await ui.capture('reaction-picker-expanded');
+      await search.fill(ui.locale.startsWith('zh') ? '奶茶' : 'bubble tea');
+      const tea = picker.locator('[data-epr-part="emoji"]').filter({ hasText: '🧋' }).first();
+      await tea.waitFor();
+      assert.equal(await tea.evaluate(inkAlpha), 255);
+      if (ui.platform === 'darwin') {
+        const font = await tea.locator('.epr-emoji-native').evaluate(el => getComputedStyle(el).fontFamily);
+        assert.match(font, /^"Apple Color Emoji"/);
+      }
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      await tea.click();
+      const flyingTea = corner.locator('.chat-reaction-flight[data-from-picker]');
+      assert.equal(await flyingTea.evaluate(el => el.parentElement.previousElementSibling.textContent), '🧋',
+        'a catalog choice lands on its own glyph in the multi-reaction badge');
+      await flyingTea.waitFor({ state: 'detached' });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await picker.waitFor({ state: 'hidden' });
+      await second.hover();
+      await page.waitForFunction(el => getComputedStyle(el).opacity === '0' && getComputedStyle(el).pointerEvents === 'none',
+        await toolbar.elementHandle(), { timeout: 2000 });
+      const latestGlyph = corner.locator('.chat-reaction-glyph').first();
+      assert.equal(await latestGlyph.textContent(), '🧋', 'newest reaction leads the corner badge');
+      if (ui.platform === 'darwin') assert.match(await latestGlyph.evaluate(el => getComputedStyle(el).fontFamily), /^"Apple Color Emoji"/);
+      await openOn(row);
+      await picker.getByRole('button', { name: '🎉', exact: true }).click();
+      await picker.waitFor({ state: 'hidden' });
+      await second.hover();
+      await page.waitForFunction(el => getComputedStyle(el).opacity === '0', await toolbar.elementHandle(), { timeout: 2000 });
+      const totalLabel = await ui.t('bots.groupChat.server.reactionTotal', { emoji: '🎉 🧋', count: 3 });
+      await corner.getByRole('button', { name: totalLabel, exact: true }).click();
+      const details = page.getByRole('dialog');
+      const selected = details.getByRole('button', { name: /🧋/ });
+      assert.equal(await toolbar.isVisible(), false, 'the reaction details also replace the action bar');
+      assert.equal(await corner.isVisible(), false);
+      assert.ok((await details.getByRole('button').first().getAttribute('aria-label')).startsWith('🎉'), 'newest reaction leads the expanded list');
+      assert.equal(await selected.getAttribute('aria-pressed'), 'true');
+      await selected.click();
+      await details.waitFor({ state: 'hidden', timeout: 2000 });
+      await corner.getByRole('button', { name: await ui.t('bots.groupChat.server.reactionTotal', { emoji: '🎉 👍', count: 2 }), exact: true }).waitFor();
+      await row.hover();
+      await trigger.focus();
+      await page.keyboard.press('Enter');
+      await choice.waitFor();
+      assert.ok(await choice.evaluate(el => el === document.activeElement && el.matches(':focus-visible')), 'keyboard entry highlights the first emoji');
+      await choice.hover();
+      assert.equal(await glyph.evaluate(inkAlpha), 255, 'hover and focus preserve emoji colors');
+      await page.keyboard.press('Escape');
+      await picker.waitFor({ state: 'hidden' });
+      await page.waitForFunction(el => el === document.activeElement, await trigger.elementHandle(), { timeout: 2000 });
+      await second.hover();
+      assert.equal(await toolbar.evaluate(el => getComputedStyle(el).pointerEvents), 'auto', 'keyboard focus keeps its toolbar accessible');
+      assert.equal(await corner.isVisible(), true);
+      const badge = corner.locator('button .chat-reaction-glyph').first();
+      assert.equal(await badge.evaluate(inkAlpha), 255, 'reaction badges preserve emoji colors');
+      return;
+    }
+
+    if (ui.case.startsWith('assistant-device-wait')) {
+      const card = page.getByTestId('bot-group-assistant-device');
+      await card.waitFor();
+      const continueButton = card.getByRole('button', { name: await ui.t('bots.groupChat.assistantDevice.continue'), exact: true });
+      if (definition.data.noAssistantComputers) assert.equal(await continueButton.count(), 0);
+      else await continueButton.waitFor();
+      await card.getByRole('button', { name: await ui.t('bots.groupChat.assistantDevice.cancel'), exact: true }).waitFor();
+      assert.equal(await page.getByTestId('bot-group-work').count(), 0);
+      assert.equal(await page.getByRole('button', { name: await ui.t('bots.groupChat.composer.stop'), exact: true }).count(), 0);
+      await ui.capture('device-card');
+      return;
+    }
+
+    if (ui.case === 'public-cindy') {
+      await page.getByTestId('bot-group-work').waitFor();
+      assert.equal(await page.getByTestId('bot-group-work').count(), 1);
+      assert.ok((await page.getByTestId('bot-group-work').innerText()).includes('Cindy'));
+      assert.equal(await page.getByRole('button', { name: await ui.t('bots.groupChat.progress.stop'), exact: true }).count(), 0);
+      assert.equal(await page.getByRole('button', { name: await ui.t('bots.groupChat.progress.viewProcess'), exact: true }).count(), 0);
+      assert.equal(await page.getByRole('button', { name: await ui.t('bots.groupChat.composer.stop'), exact: true }).count(), 0);
+      await ui.capture('public-work');
+      return;
+    }
+
+    if (definition.data.planRead) {
+      const missing = page.getByText(await ui.t('bots.groupChat.plan.missing'), { exact: true });
+      const organizer = page.getByText(await ui.t('bots.groupChat.organizer'), { exact: true });
+      await page.evaluate(() => window.dispatchEvent(new Event('fixture-plan-hold')));
+      await ui.emit('botGroupChanged', { groupId: 'fixture-group', change: 'messages', historyRevision: 'fixture-live', messages: [
+        { id: 'p1-card', sequence: 2, kind: 'plan', planId: 'p1', authorKind: 'user', authorBotId: null,
+          authorName: 'You', content: '', mentions: { all: false, botIds: [] }, noticeCode: null, files: [], attachments: [], createdAt: 1700000000000 },
+        { id: 'ordinary-delta', sequence: 10, kind: 'message', planId: null, authorKind: 'bot', authorBotId: 'a',
+          authorName: 'Aster', content: '普通消息无需等待安排详情。', mentions: { all: false, botIds: [] }, noticeCode: null, files: [], attachments: [], createdAt: 1700000000000 },
+      ] });
+      await page.getByText('普通消息无需等待安排详情。', { exact: true }).waitFor();
+      await ui.capture('details-pending');
+      assert.equal(await missing.count(), 0);
+      assert.equal(await organizer.count(), 0);
+      await page.evaluate(() => window.dispatchEvent(new Event('fixture-plan-ready')));
+      if (definition.data.planRead === 'missing') {
+        await missing.waitFor();
+        assert.equal(await organizer.count(), 0);
+        assert.equal(await missing.locator('xpath=ancestor::article').count(), 0);
+      } else if (definition.data.planRead === 'talk') {
+        const card = page.getByTestId('bot-group-arrangement');
+        await card.waitFor();
+        assert.equal(await organizer.count(), 0);
+        assert.equal(await card.locator('xpath=ancestor::article').count(), 0);
+      } else {
+        await organizer.waitFor();
+        assert.match(await organizer.locator('..').innerText(), /Nova/);
+      }
+      if (definition.data.planRead !== 'missing') assert.equal(await missing.count(), 0);
+      await ui.capture('details-settled');
+      return;
+    }
+    if (definition.data.processRecord) {
+      const journal = page.locator('[data-teammate-process]');
+      await page.getByText('任务与 PR 的进展已整理，以下是需要跟进的事项。').waitFor();
+      if (definition.data.processOtherOwner) { assert.equal(await journal.count(), 0); return; }
+      await journal.waitFor();
+      const assertReplyOwnership = async () => {
+        const row = page.locator('[data-bot-group-message-id="process-answer"]');
+        const portrait = row.locator('article > div').first();
+        const reply = row.getByTestId('bot-group-bubble');
+        const author = row.locator('article > div').nth(1).locator(':scope > span').first();
+        const [recordBox, portraitBox, authorBox, replyBox] = await Promise.all([journal.boundingBox(), teammateAvatarBox(portrait), author.boundingBox(), reply.boundingBox()]);
+        assert.ok(portraitBox.y <= recordBox.y + 0.5, 'The shared avatar precedes the process, never below it');
+        assert.ok(authorBox.y + authorBox.height <= recordBox.y + 0.5, 'The author header precedes the process');
+        assert.ok(recordBox.y + recordBox.height <= replyBox.y + 0.5, 'The process precedes the reply body');
+        assert.ok(Math.abs(recordBox.x - replyBox.x) <= 0.5, 'The group record and reply share the same content column');
+        assert.equal(await row.locator('article [data-teammate-process]').count(), 1, 'Process and reply belong to the same message article');
+        assert.equal(await portrait.locator(':scope > *').count(), 1, 'Only the shared message identity owns an avatar');
+        assert.equal(await row.locator('article').count(), 1, 'The record stays owned by one reply row');
+      };
+      await assertReplyOwnership();
+      const heading = journal.locator(':scope > button');
+      assert.equal(await heading.getAttribute('aria-expanded'), 'false');
+      await heading.click();
+      if (definition.data.processEmpty || definition.data.processUnavailable) {
+        await journal.getByText(await ui.t(definition.data.processEmpty ? 'chat.teammateProcess.empty' : 'chat.teammateProcess.unavailable')).waitFor();
+        assert.equal(await journal.getByRole('button', { name: await ui.t('chat.errorBanner.retry'), exact: true }).count(), definition.data.processUnavailable ? 1 : 0);
+        await ui.capture('process-expanded');
+        await heading.click();
+        assert.equal(await heading.getAttribute('aria-expanded'), 'false');
+        await ui.capture('process-collapsed');
+        return;
+      } else if (definition.data.processVariant === 'late') {
+        await journal.getByText(await ui.t('chat.teammateProcess.thought'), { exact: true }).waitFor();
+        assert.equal(await journal.getByText('Hidden reasoning').count(), 0);
+        await ui.capture('late-work-expanded');
+        await heading.click();
+        await heading.click();
+        await journal.getByText(await ui.t('chat.teammateProcess.thought'), { exact: true }).waitFor();
+        await ui.capture('late-work-reopened');
+        return;
+      }
+      await journal.getByText('我先核对任务的最近进展，再看未完成 PR 的阻塞点。').waitFor();
+      await assertReplyOwnership();
+      await ui.capture('history-expanded');
+      const endError = await journal.evaluate(root => {
+        const rail = root.querySelector('[data-process-guide]').getBoundingClientRect();
+        const body = root.querySelector('[data-process-guide] + div').getBoundingClientRect();
+        return Math.abs(rail.bottom - body.bottom);
+      });
+      assert.ok(endError <= 0.5, `Group guide footer alignment error: ${endError}`);
+      await heading.click();
+      await assertReplyOwnership();
+      await ui.capture('history-collapsed');
+      return;
+    }
+    if (ui.case === 'share-pending') {
+      await page.locator('[data-bot-group-message-id="a1"] [data-thread-preview]').click();
+      const source = page.locator('aside [data-bot-group-message-id="r1"]');
+      await source.hover();
+      await source.getByRole('button', { name: await ui.t('chat.messageActionBar.moreActions'), exact: true }).click();
+      await page.getByRole('menuitem', { name: await ui.t('bots.groupChat.server.thread.postToMain'), exact: true }).click();
+      const pending = page.locator('[data-testid="bot-group-timeline"] [data-bot-group-message-id="pending:share:r1"]');
+      await pending.waitFor({ timeout: 1500 });
+      assert.equal(await pending.locator('article').getAttribute('aria-busy'), 'true');
+      await pending.scrollIntoViewIfNeeded();
+      await ui.capture('share-pending');
+      return;
+    }
+    if (ui.case === 'human-line-breaks') {
+      const input = page.locator('textarea');
+      await input.fill('一、甲\n二、乙\n\n三、丙\n\n\n**四、丁**');
+      await input.press('Enter');
+      const outbox = page.getByTestId('bot-group-outbox');
+      await outbox.waitFor();
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('fixture-send-receipt', { detail: 'ok' })));
+      await outbox.waitFor({ state: 'detached' });
+      const final = page.locator('[data-bot-group-message-id]').filter({ hasText: '四、丁' });
+      const paragraphs = final.locator('p');
+      assert.equal(await paragraphs.first().innerText(), '一、甲\n二、乙');
+      const gaps = await paragraphs.evaluateAll(ps => ps.slice(1).map((p, i) =>
+        Math.round(p.getBoundingClientRect().top - ps[i].getBoundingClientRect().bottom)));
+      assert.ok(gaps[0] > 0 && gaps[1] >= 2 * gaps[0] - 1, String(gaps));
+      await ui.capture('sent');
+      return;
+    }
+    if (ui.case === 'send-status') {
+      const input = page.locator('textarea');
+      const outbox = page.getByTestId('bot-group-outbox');
+      const content = 'A message awaiting its receipt';
+      const row = page.locator('[data-bot-group-message-id]').filter({ hasText: content });
+      const geometry = () => row.evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        const scroller = document.querySelector('[data-testid="bot-group-timeline"]');
+        return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scrollTop: scroller.scrollTop };
+      });
+      const receipt = (result) => page.evaluate((detail) => window.dispatchEvent(new CustomEvent('fixture-send-receipt', { detail })), result);
+      await input.fill(content);
+      await input.press('Enter');
+      await outbox.waitFor();
+      const pending = await geometry();
+      await ui.capture('pending');
+      await outbox.getByRole('status').waitFor({ state: 'attached' });
+      const slow = await geometry();
+      await ui.capture('slow');
+      await receipt('ok');
+      await outbox.waitFor({ state: 'detached' });
+      const sent = await geometry();
+      await ui.capture('sent');
+      console.log('SEND_STATUS_GEOMETRY', JSON.stringify({ pending, slow, sent }));
+      assert.deepEqual(slow, pending, 'slow-send feedback must not move the row or scroll position');
+      assert.deepEqual(sent, pending, 'receipt must not move the row or scroll position');
+      assert.equal(await row.count(), 1, 'receipt preserves one message');
+
+      await input.fill('Failure remains actionable');
+      await input.press('Enter');
+      await outbox.waitFor();
+      await input.fill('Keep this new draft');
+      await receipt('failed');
+      await outbox.getByRole('alert').waitFor();
+      await ui.capture('failed');
+      assert.equal(await outbox.getByRole('button', { name: await ui.t('bots.groupChat.outbox.edit'), exact: true }).isEnabled(), true);
+      await outbox.getByRole('button', { name: await ui.t('bots.retry'), exact: true }).click();
+      await outbox.getByRole('alert').waitFor({ state: 'detached' });
+      await receipt('ok');
+      await outbox.waitFor({ state: 'detached' });
+      assert.equal(await input.inputValue(), 'Keep this new draft');
+      return;
+    }
+    if (ui.case === 'model-recovery') {
+      const recovery = target => ui.t(`bots.groupChat.notice.modelUnavailableRecovery.${target}`);
+      const timeline = page.getByTestId('bot-group-timeline');
+      await timeline.getByText(await recovery('unknown'), { exact: false }).waitFor();
+      await page.getByTestId('bot-group-inline-failure').click();
+      const details = page.getByTestId('bot-group-inline-failure-popover');
+      await details.waitFor();
+      for (const [index, target] of ['assistant', 'buddy'].entries()) {
+        assert.ok((await details.locator('p').nth(index).innerText()).includes(await recovery(target)));
+      }
+      await ui.capture('model-recovery');
+      return;
+    }
+    if (ui.case === 'remote-limits') {
+      const timeline = page.getByTestId('bot-group-timeline');
+      for (const [i, code] of ['REMOTE_DEVICE_LIMIT', 'REMOTE_TOTAL_LIMIT'].entries()) {
+        const expected = (await ui.t(`bots.groupChat.notice.runtimeFailure.${code}`)).replace('{{name}}', members[i].name);
+        assert.ok((await timeline.innerText()).includes(expected));
+      }
+      return;
+    }
+    if (definition.data.workState) {
+      const state = definition.data.workState;
+      await ui.emit('sessionActivity', [{ sessionId: 'fixture-work', phase: definition.data.workNoStart ? 'needs-interaction' : 'running',
+        workingPhase: ['thinking', 'reading-file', 'testing'].includes(state) ? state : 'processing',
+        compactDetail: state === 'testing' ? '检查私聊与群聊的回归结果' : state === 'reading-file' ? '核对群聊状态与任务入口' : '',
+        startedAtMs: definition.data.workNoStart ? null : Date.now() - 83_000, lastActivityAtMs: Date.now(), attention: false,
+        gracefulStopState: state === 'stopping' ? 'requested' : 'none', source: 'live' }]);
+      await page.getByTestId('bot-group-progress').first().waitFor();
+      const rows = page.getByTestId('bot-group-work');
+      assert.equal(await rows.count(), definition.data.workParallel ? 2 : 1, 'Each execution has a work row');
+      for (const row of await rows.all()) await teammateAvatarBox(row.locator(':scope > div:first-child'));
+      if (definition.data.workQueuedStep) {
+        const header = await page.getByTestId('bot-group-content-header').innerText();
+        assert.ok(header.includes(await ui.t('bots.groupChat.header.speaking', { name: 'Nova' })));
+        assert.equal(await page.getByTestId('bot-group-running').count(), 0);
+        const progress = await page.getByTestId('bot-group-progress').allTextContents();
+        assert.equal(progress.length, 2);
+        assert.ok(progress[0].includes(await ui.t('bots.groupChat.progress.queued')));
+      } else if (state === 'queued') {
+        const header = await page.getByTestId('bot-group-content-header').innerText();
+        const progress = await page.getByTestId('bot-group-progress').innerText();
+        assert.ok(header.includes(await ui.t('bots.groupChat.header.queued', { name: 'Aster' })));
+        assert.equal(await page.getByTestId('bot-group-running').count(), 0);
+        assert.ok(progress.includes(await ui.t('bots.groupChat.progress.queued')));
+        const elapsedLabel = (await ui.t('chat.teammateProcess.elapsed', { duration: '__TIME__' })).replace('__TIME__', '').trim();
+        assert.ok(!progress.includes(elapsedLabel));
+        assert.equal(await page.getByRole('button', { name: await ui.t('bots.groupChat.progress.stop'), exact: true }).isEnabled(), true);
+      }
+      if (definition.data.workNoStart) {
+        const strip = page.getByTestId('bot-group-progress');
+        const elapsed = (await ui.t('chat.teammateProcess.elapsed', { duration: '__TIME__' })).replace('__TIME__', '').trim();
+        assert.ok(!(await strip.innerText()).includes(elapsed), 'unknown start time must not display elapsed time');
+        const timeline = page.getByTestId('bot-group-timeline');
+        await timeline.getByRole('button', { name: await ui.t('bots.groupChat.progress.viewProcess'), exact: true }).last().waitFor();
+      }
+      if (ui.case === 'work-chronology') {
+        assert.equal(await rows.nth(1).getByRole('button', { name: await ui.t('bots.groupChat.progress.stop'), exact: true }).count(), 0);
+        const order = await page.getByTestId('bot-group-timeline').evaluate(el => [...el.querySelectorAll('[data-testid="bot-group-work"], [data-bot-group-message-id]')].map(row => row.getAttribute('data-bot-group-message-id') ?? 'work'));
+        assert.ok(order.indexOf('work') < order.lastIndexOf('m2'), 'earlier live work precedes later messages');
+      }
+      if (ui.case === 'work-parallel-stopping') {
+        const stop = page.getByRole('button', { name: await ui.t('bots.groupChat.progress.stop'), exact: true });
+        assert.equal(await stop.count(), 1);
+        assert.equal(await stop.isEnabled(), true, 'another running execution must remain stoppable');
+      }
+      await ui.capture('work');
+      return;
+    }
+    if (ui.case === 'body-answer') {
+      const timeline = page.getByTestId('bot-group-timeline');
+      assert.ok((await timeline.innerText()).includes('保留 <name>、*literal* 和 & 符号'));
+      assert.ok((await timeline.innerText()).includes('以上是本轮结论。'));
+      assert.equal(await timeline.getByText('重点', { exact: true }).count(), 1);
+      assert.ok(!(await timeline.innerText()).includes('"op":"create"'));
+      const text = await timeline.innerText();
+      assert.ok(text.includes('图片说明保留') && text.includes('图片标题保留'));
+      assert.equal(await timeline.getByText(await ui.t('richAnswer.invalidImageReference'), { exact: true }).count(), 1, 'invalid managed image references have an explicit recovery state');
+      assert.equal(await timeline.locator('a[href^="cindy-media:"], a[href^="/private/"], img[src^="/private/"]').count(), 0, 'unavailable references must not become privileged links or file requests');
+      const picture = timeline.locator('img[alt="public-image"]');
+      await picture.waitFor();
+      assert.equal(await picture.evaluate(img => img.complete && img.naturalWidth > 0), true);
+      for (const kind of ['video', 'audio']) {
+        const media = timeline.locator(kind);
+        assert.equal(await media.count(), 1, `${kind} keeps a native media control`);
+        assert.ok((await media.getAttribute('src'))?.startsWith('http://cindy-ui.test/assets/'));
+      }
+      return;
+    }
+    if (ui.case === 'read-receipts') {
+      const marks = page.getByTestId('read-receipt');
+      assert.equal(await marks.count(), 11, 'every sent message of mine has a check, no one else\'s');
+      assert.deepEqual(await marks.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-read'))),
+        ['true', 'false', 'true', 'true', 'false', 'true', 'true', 'false', 'true', 'false', 'true']);
+      const geometry = await page.evaluate(() => [...document.querySelectorAll('[data-bot-group-message-id]')].flatMap(row => {
+        const mark = row.querySelector('[data-testid=read-receipt]');
+        const bubble = row.querySelector('[data-testid=bot-group-self-bubble]');
+        if (!mark || !bubble) return [];
+        const m = mark.getBoundingClientRect(), b = bubble.getBoundingClientRect();
+        const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+        let last = null;
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (node.textContent.trim() && !node.parentElement.closest('[data-read-tail], button, time')) last = node;
+        }
+        let covers = false;
+        if (last) {
+          const range = document.createRange(); range.selectNodeContents(last);
+          covers = [...range.getClientRects()].some(r => r.right > m.left + 1 && r.left < m.right - 1 && r.bottom > m.top + 1 && r.top < m.bottom - 1);
+        }
+        return [{ id: row.getAttribute('data-bot-group-message-id'), button: mark.tagName === 'BUTTON', size: Math.round(m.width), inside: m.right <= b.right && m.bottom <= b.bottom + 1 && m.left >= b.left, covers, height: Math.round(b.height) }];
+      }));
+      assert.ok(geometry.length >= 9 && geometry.every(item => item.button && item.size >= 24 && item.inside && !item.covers), `checks sit in the bubble corner: ${JSON.stringify(geometry)}`);
+      const oneLine = await page.evaluate(() => {
+        const bubble = document.querySelector('[data-bot-group-message-id="rr-short-read"] [data-testid=bot-group-self-bubble]');
+        const text = bubble.querySelector('p');
+        const style = getComputedStyle(bubble), line = parseFloat(getComputedStyle(text).lineHeight);
+        const chrome = ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth'].reduce((sum, key) => sum + parseFloat(style[key]), 0);
+        return { text: Math.round(text.getBoundingClientRect().height), line: Math.round(line), bubble: Math.round(bubble.getBoundingClientRect().height), chrome: Math.round(chrome) };
+      });
+      assert.ok(oneLine.text <= oneLine.line + 1 && oneLine.bubble <= oneLine.text + oneLine.chrome + 1, `a one-line bubble stays one line: ${JSON.stringify(oneLine)}`);
+      await ui.capture('checks');
+      const short = page.locator('[data-bot-group-message-id="rr-short-read"]');
+      await short.hover();
+      await short.locator('[data-bot-group-message-actions]').waitFor({ state: 'visible' });
+      const apart = await short.evaluate(row => {
+        const bar = row.querySelector('[data-bot-group-message-actions]').getBoundingClientRect();
+        const mark = row.querySelector('[data-testid=read-receipt]').getBoundingClientRect();
+        return bar.right <= mark.left || bar.bottom <= mark.top || bar.left >= mark.right || bar.top >= mark.bottom;
+      });
+      assert.ok(apart, 'the toolbar and the check\'s click area do not overlap');
+      await ui.capture('hover-short');
+      await page.mouse.move(0, 0);
+      await short.getByTestId('read-receipt').focus();
+      await ui.capture('focus');
+      const many = page.locator('[data-bot-group-message-id="rr-many"]');
+      await many.getByTestId('read-receipt').click();
+      const popover = page.getByRole('dialog');
+      await popover.getByText('Ada', { exact: true }).waitFor();
+      assert.equal(await popover.getByRole('listitem').count(), 4, 'the four who have read, and no one who has not');
+      await ui.capture('read-list');
+      await page.keyboard.press('Escape');
+      await popover.waitFor({ state: 'detached' });
+      assert.ok(await many.getByTestId('read-receipt').evaluate(node => node === document.activeElement), 'focus returns to the check');
+      await page.mouse.move(0, 0);
+      await page.locator('[data-bot-group-message-id="rr-list"]').getByTestId('read-receipt').click();
+      const big = page.getByRole('dialog');
+      await big.getByText('37/180').waitFor();
+      assert.equal(await big.getByRole('listitem').count(), 0, 'no names in a group the server does not list');
+      await ui.capture('read-count-only');
+      await page.keyboard.press('Escape');
+      await big.waitFor({ state: 'detached' });
+      await page.mouse.move(0, 0);
+      await page.locator('[data-bot-group-message-id="rr-short-sent"]').getByTestId('read-receipt').click();
+      await page.getByRole('dialog').getByText(await ui.t('bots.groupChat.server.readersNone'), { exact: true }).waitFor();
+      await ui.capture('no-readers');
+      await page.keyboard.press('Escape');
+      await page.mouse.move(0, 0);
+      await many.hover();
+      await many.getByRole('button', { name: await ui.t('chat.messageActionBar.moreActions'), exact: true }).click();
+      await page.getByRole('menuitem', { name: await ui.t('chat.shareImage.entry'), exact: true }).click();
+      await page.mouse.move(0, 0);
+      await ui.capture('share-mode');
+      const copyImage = page.getByRole('button', { name: await ui.t('chat.shareImage.copy'), exact: true });
+      assert.equal(await copyImage.evaluate(button => innerHeight - button.getBoundingClientRect().bottom), 20,
+        'group share actions keep the same bottom inset as the session composer');
+      const shared = await page.evaluate(() => [...document.querySelectorAll('[data-testid=read-receipt]')].map(node => [node.tagName, node.hasAttribute('data-share-exclude')]));
+      assert.ok(shared.length === 11 && shared.every(([tag, excluded]) => tag === 'SPAN' && excluded), `checks are not clickable while sharing: ${JSON.stringify(shared)}`);
+      return;
+    }
+    if (ui.case === 'read-receipts-mask') {
+      const marks = page.getByTestId('read-receipt');
+      assert.equal(await marks.count(), 4, 'mask messages are mine: every one has a check, like my own message');
+      assert.deepEqual(await marks.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-read'))), ['true', 'false', 'true', 'false']);
+      const geometry = await page.evaluate(() => [...document.querySelectorAll('[data-bot-group-message-id]')].flatMap(row => {
+        const mark = row.querySelector('[data-testid=read-receipt]');
+        const bubble = row.querySelector('[data-testid=bot-group-self-bubble]');
+        if (!mark || !bubble) return [];
+        const avatar = row.querySelector('button[aria-label] [class*=rounded-full]')?.closest('button');
+        const m = mark.getBoundingClientRect(), b = bubble.getBoundingClientRect(), a = avatar?.getBoundingClientRect();
+        return [{ id: row.getAttribute('data-bot-group-message-id'), button: mark.tagName === 'BUTTON', size: Math.round(m.width), inside: m.right <= b.right && m.bottom <= b.bottom + 1 && m.left >= b.left,
+          mask: Boolean(a), apart: !a || a.left >= b.right - 1 || a.right <= b.left + 1 }];
+      }));
+      assert.ok(geometry.length === 4 && geometry.every(item => item.button && item.size >= 24 && item.inside && item.apart), `checks sit in the bubble, apart from the mask avatar: ${JSON.stringify(geometry)}`);
+      assert.equal(geometry.filter(item => item.mask).length, 3, 'three of them carry the mask avatar, the last one is plain');
+      await ui.capture('checks');
+      await page.locator('[data-bot-group-message-id="mk-long"]').getByTestId('read-receipt').click();
+      const popover = page.getByRole('dialog');
+      await popover.getByText('Ada', { exact: true }).waitFor();
+      assert.equal(await popover.getByRole('listitem').count(), 4, 'the four who have read, and no one who has not');
+      assert.equal(await popover.locator('time').count(), 0, 'the list shows names, not times');
+      await ui.capture('read-list');
+      await page.keyboard.press('Escape');
+      await popover.waitFor({ state: 'detached' });
+      await page.mouse.move(0, 0);
+      await page.locator('[data-bot-group-message-id="mk-short-sent"]').getByTestId('read-receipt').click();
+      await page.getByRole('dialog').getByText(await ui.t('bots.groupChat.server.readersNone'), { exact: true }).waitFor();
+      await ui.capture('no-readers');
+      await page.keyboard.press('Escape');
+      return;
+    }
+    if (ui.case === 'read-receipts-teammates') {
+      const marks = page.getByTestId('read-receipt');
+      assert.deepEqual(await marks.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-read'))), ['true', 'false', 'true']);
+      await ui.capture('checks');
+      await marks.first().click();
+      const popover = page.getByRole('dialog');
+      await popover.getByText('Aster', { exact: true }).waitFor();
+      assert.deepEqual(await popover.getByRole('listitem').allInnerTexts().then(items => items.map(item => item.replace(/\s+/g, ' ').trim().replace(/^[A-Z] /, ''))), ['Aster', 'Nova'], 'both teammates are listed, in the server\'s order');
+      assert.equal(await popover.locator('time').count(), 0, 'a teammate\'s read has no time');
+      await ui.capture('read-list');
+      await page.keyboard.press('Escape');
+      await popover.waitFor({ state: 'detached' });
+      await page.mouse.move(0, 0);
+      await marks.nth(2).click();
+      await popover.getByText('Ada', { exact: true }).waitFor();
+      assert.deepEqual(await popover.getByRole('listitem').allInnerTexts().then(items => items.map(item => item.replace(/\s+/g, ' ').trim().replace(/^[A-Z] /, ''))), ['Ada', 'Aster'], 'a person and a teammate are listed together');
+      await ui.capture('read-list-mixed');
+      await page.keyboard.press('Escape');
+      await popover.waitFor({ state: 'detached' });
+      return;
+    }
+    if (ui.case === 'read-receipts-fill') {
+      const timeline = page.getByTestId('bot-group-timeline');
+      const ids = Array.from({ length: 30 }, (_, index) => `rr-fill-${index}`);
+      const items = timeline.locator('[data-render-item-key^="rr-fill-"]');
+      assert.deepEqual(await items.evaluateAll(list => list.map(item => item.dataset.renderItemKey)), ids);
+      const rows = [];
+      for (const id of ids) {
+        const slot = timeline.locator(`[data-render-item-key="${id}"]`);
+        await slot.scrollIntoViewIfNeeded();
+        const message = slot.locator(`[data-bot-group-message-id="${id}"]`);
+        await message.getByTestId('read-receipt').waitFor();
+        rows.push(await message.evaluate(row => {
+          const mark = row.querySelector('[data-testid=read-receipt]'), bubble = row.querySelector('[data-testid=bot-group-self-bubble]');
+          const m = mark.getBoundingClientRect(), b = bubble.getBoundingClientRect();
+          const walker = document.createTreeWalker(row.querySelector('p'), NodeFilter.SHOW_TEXT);
+          let last = null;
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) if (node.textContent.trim()) last = node;
+          const range = document.createRange(); range.selectNodeContents(last);
+          const boxes = [...range.getClientRects()];
+          if (!boxes.some(r => r.width > 0 && r.height > 0)) throw new Error(`Missing text in ${row.dataset.botGroupMessageId}`);
+          const covers = boxes.some(r => r.right > m.left + 1 && r.left < m.right - 1 && r.bottom > m.top + 1 && r.top < m.bottom - 1);
+          const tail = row.querySelector('[data-read-tail]')?.getBoundingClientRect();
+          const rects = boxes.map(r => [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]);
+          return { id: row.getAttribute('data-bot-group-message-id'), height: Math.round(b.height), covers, ...(covers ? { mark: [m.left, m.top, m.right, m.bottom].map(Math.round), tail: tail && [tail.left, tail.top, tail.right, tail.bottom].map(Math.round), rects } : {}) };
+        }));
+      }
+      assert.deepEqual(rows.map(row => row.id), ids);
+      assert.ok(rows.every(row => !row.covers), `no check covers text: ${JSON.stringify(rows)}`);
+      console.log('heights', rows.map(row => row.height).join(','));
+      await ui.capture('fill');
+      return;
+    }
+    if (ui.case === 'read-receipts-thread') {
+      await page.locator('[data-thread-preview="rr-thread"]').click();
+      const panel = page.getByTestId('bot-group-thread-panel').or(page.locator('[data-bot-group-thread-panel]')).first();
+      await page.getByTestId('read-receipt').nth(11).waitFor();
+      await page.mouse.move(0, 0);
+      await ui.capture('thread');
+      return;
+    }
+    const input = page.locator('textarea');
+    if (ui.case === 'reply-composer') {
+      assert.equal(await page.locator('button[aria-pressed="false"]').count(), 1, 'microphone entry is visible');
+      await input.fill('A reply draft ready for dictation');
+      assert.equal(await input.inputValue(), 'A reply draft ready for dictation');
+      await ui.capture('reply-draft');
+      return;
+    }
+    if (ui.case === 'settings') {
+      const drawer = page.getByRole('dialog');
+      await drawer.getByRole('button', { name: new RegExp(`^${await ui.t('bots.groupChat.server.settings.manage')}`) }).click();
+      const replyMode = drawer.getByRole('combobox', { name: await ui.t('bots.groupChat.settings.replyMode'), exact: true });
+      await replyMode.waitFor();
+      assert.equal(await replyMode.innerText(), await ui.t('bots.groupChat.settings.replyModeAll'));
+      for (const key of ['bots.groupChat.settings.speakingMode', 'bots.groupChat.organizer', 'bots.groupChat.plan.autoContinue'])
+        assert.equal(await drawer.getByText(await ui.t(key), { exact: true }).count(), 0, key);
+      await drawer.getByText(await ui.t('bots.groupChat.server.settings.projectFolder'), { exact: true }).first().waitFor();
+      await ui.capture('manage');
+      return;
+    }
+    if (ui.case === 'division-waiting' || ui.case === 'division-auto') {
+      const auto = ui.case === 'division-auto';
+      const toggle = page.getByTestId('bot-group-plan-auto');
+      await toggle.waitFor();
+      assert.equal(await toggle.getAttribute('aria-checked'), String(auto));
+      assert.equal(await page.getByTestId('bot-group-plan-follow-up').count(), auto ? 0 : 1, '下一步 · 继续');
+      return;
+    }
+    if (ui.case === 'division') {
+      await page.getByRole('button', { name: '更多操作' }).click();
+      await page.getByRole('menuitem').first().waitFor();
+      assert.equal(await page.getByRole('menuitem').count(), 1);
+      assert.equal(await page.getByRole('menuitem', { name: /安排分工/ }).count(), 0);
+      await ui.capture('attachments');
+      return;
+    }
+    if (ui.case === 'work-mentioned') {
+      assert.equal(await input.getAttribute('placeholder'), await ui.t('bots.groupChat.composer.placeholder'));
+      return;
+    }
+    if (ui.case.startsWith('arrangement')) {
+      const card = page.getByTestId('bot-group-arrangement');
+      await card.waitFor();
+      assert.equal(await card.locator('xpath=ancestor::article').count(), 0);
+      assert.equal(await page.getByTestId('bot-group-plan-follow-up').count(), ui.case === 'arrangement-long' ? 1 : 0);
+      assert.equal(await card.locator('li').count(), ui.case === 'arrangement-long' ? 3 : 2);
+      const placeholder = await input.getAttribute('placeholder');
+      assert.ok(ui.case === 'arrangement' ? placeholder.includes('正在说') : !placeholder.includes('改改'), placeholder);
+      return;
+    }
+    if (['thread-work', 'thread-work-overflow', 'thread-work-no-stop'].includes(ui.case)) {
+      assert.equal(await page.getByTestId('bot-group-work').count(), 0, 'topic work must not appear in main');
+      const mainStop = page.getByRole('button', { name: await ui.t('bots.groupChat.composer.stop'), exact: true });
+      if (ui.case === 'thread-work-no-stop') assert.equal(await mainStop.count(), 0);
+      else await mainStop.waitFor();
+      await page.locator('[data-thread-preview="a1"]').first().click();
+      await page.getByTestId('bot-group-work').first().waitFor();
+      assert.equal(await page.getByTestId('bot-group-work').count(), ui.case === 'thread-work-overflow' ? 19 : 1, 'only the selected topic work');
+      if (ui.case === 'thread-work-no-stop') {
+        assert.equal(await page.locator('aside.thread-panel').getByRole('button', { name: await ui.t('bots.groupChat.progress.stop'), exact: true }).count(), 0, 'topic respects group stop capability');
+      }
+      if (ui.case === 'thread-work') {
+        const order = await page.locator('aside.thread-panel').evaluate(panel => {
+          const first = panel.querySelector('[data-bot-group-message-id="r1"]');
+          const second = panel.querySelector('[data-bot-group-message-id="r2"]');
+          const work = panel.querySelector('[data-testid="bot-group-work"]');
+          return !!first && !!second && !!work && !!(first.compareDocumentPosition(work) & Node.DOCUMENT_POSITION_FOLLOWING)
+            && !!(work.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
+        });
+        assert.ok(order, 'topic work retains its original timestamp between replies');
+        const stop = page.locator('aside.thread-panel').getByRole('button', { name: await ui.t('bots.groupChat.progress.stop'), exact: true });
+        await stop.click();
+        assert.equal(await page.locator('body').getAttribute('data-fixture-stop-scope'), 'mine');
+        assert.equal(await page.getByRole('menuitem', { name: await ui.t('bots.groupChat.progress.stopAll') }).count(), 0);
+      }
+      if (ui.case === 'thread-work-overflow') {
+        const panel = page.locator('aside.thread-panel');
+        const composer = panel.locator('textarea');
+        const geometry = await composer.evaluate(element => {
+          const panel = element.closest('aside');
+          const work = panel.querySelector('[data-testid="bot-group-work"]');
+          let scroller = work.parentElement;
+          while (scroller && getComputedStyle(scroller).overflowY !== 'auto') scroller = scroller.parentElement;
+          const bounds = panel.getBoundingClientRect(), input = element.getBoundingClientRect();
+          return { visible: input.top >= bounds.top && input.bottom <= bounds.bottom,
+            scrollable: !!scroller && scroller.scrollHeight > scroller.clientHeight };
+        });
+        assert.ok(geometry.visible, 'reply composer stays inside the fixed panel');
+        assert.ok(geometry.scrollable, 'long work has a reachable scroll range');
+        await panel.getByTestId('bot-group-work').last().scrollIntoViewIfNeeded();
+        await composer.fill('回复仍可输入');
+        assert.equal(await composer.inputValue(), '回复仍可输入');
+      }
+      await ui.capture('topic-work');
+      return;
+    }
+    if (ui.case === 'thread-unread') {
+      await page.getByText('Android 更新卡那个 PR', { exact: false }).waitFor();
+      const newReply = await ui.t('bots.groupChat.server.thread.newReplies', { count: 1 });
+      const mentioned = await ui.t('bots.groupChat.server.thread.mentionedYou');
+      for (const [id, count] of [['q2', 1], ['q3', 3]]) {
+        const entry = page.locator(`[data-thread-preview="${id}"]`);
+        const total = await ui.t('bots.groupChat.server.replyCount', { count });
+        assert.equal(await entry.getByText(total, { exact: true }).count(), 1);
+        assert.equal(await entry.getByText(newReply, { exact: true }).count(), 0, 'the entry omits the new-reply reminder');
+        assert.equal(await entry.getByText(mentioned, { exact: true }).count(), 0);
+        assert.equal(await entry.getAttribute('aria-label'), await ui.t('bots.groupChat.server.thread.open', { count }));
+        assert.equal(await entry.locator('time').count(), 0);
+      }
+      const timestamp = page.locator('[data-thread-preview="q4"] time');
+      assert.equal(await timestamp.count(), 1, 'a read topic shows a standalone timestamp');
+      assert.match(await timestamp.textContent(), /\b\d{1,2}:\d{2}\b/);
+      const hint = page.locator('[data-thread-hint]');
+      await hint.waitFor();
+      const geometry = await page.evaluate(() => {
+        const box = document.querySelector('[data-thread-hint]').getBoundingClientRect();
+        const composer = document.querySelector('textarea').closest('form, [data-bot-group-composer], div').getBoundingClientRect();
+        const timeline = document.querySelector('[data-testid="bot-group-timeline"]').getBoundingClientRect();
+        return { aboveComposer: box.bottom <= composer.top + 1, inside: box.right <= timeline.right + 1 && box.left >= timeline.left };
+      });
+      assert.ok(geometry.inside, 'the hint stays inside the chat column');
+      const label = await hint.textContent();
+      assert.ok(label.includes('3'), `the hint counts the two Threads that mention the reader and the one they follow (${label})`);
+      await ui.capture('hint');
+      await hint.locator('button').first().click();
+      const panel = page.getByTestId('bot-group-thread-list-panel');
+      const rows = panel.locator('[data-thread-index-row]');
+      const readThreads = () => rows.evaluateAll(list => list.map(row => [
+        row.dataset.threadIndexRow,
+        row.querySelector('[data-thread-index-unread]')?.dataset.threadIndexUnread ?? null,
+      ]));
+      await panel.getByRole('tab', { name: await ui.t('bots.groupChat.server.thread.filterMine'), exact: true, selected: true }).waitFor();
+      await rows.first().waitFor();
+      const unread = [['a1', '2'], ['q3', '1'], ['q2', '1']];
+      assert.deepEqual(await readThreads(), unread);
+      await ui.capture('related');
+      const all = panel.getByRole('tab', { name: await ui.t('bots.groupChat.server.thread.filterAll'), exact: true });
+      await all.click();
+      assert.equal(await all.getAttribute('aria-selected'), 'true');
+      const older = panel.getByRole('button', { name: await ui.t('ccAgent.sidebar.dateGroup.older') });
+      assert.equal(await older.getAttribute('aria-expanded'), 'false');
+      await older.click();
+      await panel.locator('[data-thread-index-row="q4"]').waitFor();
+      assert.deepEqual(await readThreads(), [...unread, ['q4', null]]);
+      await ui.capture('list');
+      await page.keyboard.press('Escape');
+      await panel.waitFor({ state: 'detached' });
+      return;
+    }
+
+    if (ui.case === 'thread-follow') {
+      await page.locator('[data-thread-preview="q2"]').click();
+      const follow = page.locator('[data-thread-follow]');
+      await follow.waitFor();
+      assert.equal(await follow.getAttribute('aria-pressed'), 'false', 'a Thread is not followed until the reader asks');
+      await ui.capture('off');
+      await follow.click();
+      await page.locator('[data-thread-follow][aria-pressed="true"]').waitFor();
+      await page.mouse.move(0, 0);
+      await ui.capture('on');
+      return;
+    }
+
+    if (ui.case === 'thread-row-hit') {
+      await page.getByText('Android 更新卡那个 PR', { exact: false }).waitFor();
+      const a1CountLabel = await ui.t('bots.groupChat.server.replyCount', { count: 5 });
+      const q2CountLabel = await ui.t('bots.groupChat.server.replyCount', { count: 1 });
+      const hitTarget = await page.evaluate((label) => {
+        const row = document.querySelector('[data-bot-group-message-id="a1"]');
+        const article = row.querySelector('article').getBoundingClientRect();
+        const bubble = row.querySelector('[data-testid="bot-group-bubble"]').getBoundingClientRect();
+        const preview = row.querySelector('[data-thread-preview]');
+        const previewBox = preview.getBoundingClientRect();
+        const time = preview.querySelector('time').getBoundingClientRect();
+        const count = [...preview.children].find(el => el.textContent === label);
+        const x = Math.round(article.right - 16);
+        const y = Math.round(previewBox.top + previewBox.height / 2);
+        const hitEl = document.elementFromPoint(x, y);
+        return {
+          leftGap: previewBox.left - bubble.left,
+          rightGap: article.right - previewBox.right,
+          blankSpace: article.right - time.right,
+          x,
+          y,
+          hitInside: Boolean(hitEl && preview.contains(hitEl)),
+          hitCursor: hitEl ? getComputedStyle(hitEl).cursor : null,
+          hasChevron: preview.querySelectorAll('svg').length,
+          bgBefore: getComputedStyle(preview).backgroundColor,
+          decoBefore: getComputedStyle(count).textDecorationLine,
+        };
+      }, a1CountLabel);
+      await page.mouse.move(hitTarget.x, hitTarget.y);
+      await ui.capture('row-hover');
+      if (ui.role === 'after') {
+        assert.ok(hitTarget.blankSpace > 120, 'test exercises blank space right of the timestamp');
+        assert.ok(Math.abs(hitTarget.leftGap) <= 1, `thread entry aligns with bubble left (${hitTarget.leftGap}px)`);
+        assert.ok(Math.abs(hitTarget.rightGap) <= 1, `thread entry spans full row to article right (${hitTarget.rightGap}px)`);
+        assert.equal(hitTarget.hitInside, true, 'right-side blank coordinate hits the thread button');
+        assert.equal(hitTarget.hitCursor, 'pointer', 'blank area shows pointer cursor');
+        assert.equal(hitTarget.hasChevron, 0, 'thread entry omits trailing chevron');
+        assert.equal(hitTarget.bgBefore, 'rgba(0, 0, 0, 0)', 'resting row stays transparent');
+        assert.equal(hitTarget.decoBefore, 'none', 'resting label has no underline');
+        const readState = (id, label) => page.evaluate(([rowId, text]) => {
+          const preview = document.querySelector(`[data-thread-preview="${rowId}"]`);
+          const count = [...preview.children].find(el => el.textContent === text);
+          const style = getComputedStyle(preview);
+          return {
+            bg: style.backgroundColor,
+            boxShadow: style.boxShadow,
+            deco: getComputedStyle(count).textDecorationLine,
+            focused: document.activeElement === preview,
+          };
+        }, [id, label]);
+
+        const hovered = await readState('a1', a1CountLabel);
+        assert.equal(hovered.bg, 'rgba(0, 0, 0, 0)', 'hovered row stays transparent (no grey fill)');
+        assert.equal(hovered.deco, 'underline', 'hovering blank space underlines reply count');
+
+        await page.mouse.down();
+        const pressed = await readState('a1', a1CountLabel);
+        assert.equal(pressed.bg, 'rgba(0, 0, 0, 0)', 'pressed row stays transparent (no grey fill)');
+        assert.equal(pressed.deco, 'underline', 'pressing blank space underlines reply count');
+        await page.mouse.up();
+        await page.locator('aside.thread-panel').waitFor();
+        await page.keyboard.press('Escape');
+        await page.locator('aside.thread-panel').waitFor({ state: 'hidden' });
+
+        await page.mouse.move(0, 0);
+        const focused = await readState('a1', a1CountLabel);
+        assert.equal(focused.focused, true, 'Escape returns focus to the thread row button');
+        assert.equal(focused.bg, 'rgba(0, 0, 0, 0)', 'focused row stays transparent (no grey fill)');
+        assert.equal(focused.deco, 'underline', 'focused row underlines reply count');
+        assert.notEqual(focused.boxShadow, 'none', 'keyboard focus renders a visible focus ring');
+        await page.keyboard.press('Enter');
+        await page.locator('aside.thread-panel').waitFor();
+        await page.keyboard.press('Escape');
+        await page.locator('aside.thread-panel').waitFor({ state: 'hidden' });
+
+        const selfRow = page.locator('[data-bot-group-message-id="q2"]');
+        await selfRow.scrollIntoViewIfNeeded();
+        const selfHit = await selfRow.evaluate(row => {
+          const bubble = row.querySelector('[data-testid="bot-group-self-bubble"]').getBoundingClientRect();
+          const preview = row.querySelector('[data-thread-preview]');
+          const previewBox = preview.getBoundingClientRect();
+          const time = preview.querySelector('time').getBoundingClientRect();
+          const x = Math.round(bubble.right - 12);
+          const y = Math.round(previewBox.top + previewBox.height / 2);
+          const hitEl = document.elementFromPoint(x, y);
+          return {
+            leftGap: previewBox.left - bubble.left,
+            rightGap: bubble.right - previewBox.right,
+            blankSpace: bubble.right - time.right,
+            x,
+            y,
+            hitInside: Boolean(hitEl && preview.contains(hitEl)),
+            hitCursor: hitEl ? getComputedStyle(hitEl).cursor : null,
+          };
+        });
+        assert.ok(selfHit.blankSpace > 40, 'self bubble has clickable blank space right of timestamp');
+        assert.ok(Math.abs(selfHit.leftGap) <= 1, `self thread entry aligns with bubble left (${selfHit.leftGap}px)`);
+        assert.ok(Math.abs(selfHit.rightGap) <= 1, `self thread entry spans bubble right (${selfHit.rightGap}px)`);
+        assert.equal(selfHit.hitInside, true, 'self blank coordinate hits the thread button');
+        assert.equal(selfHit.hitCursor, 'pointer', 'self blank area shows pointer cursor');
+        await page.mouse.move(selfHit.x, selfHit.y);
+        const selfHovered = await readState('q2', q2CountLabel);
+        assert.equal(selfHovered.bg, 'rgba(0, 0, 0, 0)', 'hovered self row stays transparent');
+        assert.equal(selfHovered.deco, 'underline', 'hovering self blank space underlines reply count');
+        await page.mouse.click(selfHit.x, selfHit.y);
+        await page.locator('aside.thread-panel').waitFor();
+        await page.keyboard.press('Escape');
+        await page.locator('aside.thread-panel').waitFor({ state: 'hidden' });
+        await page.evaluate(() => {
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        });
+      }
+      await page.mouse.move(0, 0);
+      return;
+    }
+
+    if (ui.case.startsWith('bubbles')) {
+      const answer = page.getByText('Android 更新卡那个 PR', { exact: false });
+      await answer.waitFor();
+      const preview = page.locator('[data-thread-preview="a1"]');
+      assert.equal(await preview.locator(':scope > span[aria-hidden="true"] > *').count(), 3);
+      const description = await preview.getAttribute('aria-describedby');
+      const summary = await page.locator(`[id="${description}"]`).textContent();
+      assert.equal(summary.match(/You:/g)?.length, 2);
+      assert.ok(!summary.includes('Aster:') && !summary.includes('Nova:'));
+      assert.equal(await page.locator('[data-thread-preview="q4"] > span[aria-hidden="true"] > *').count(), 3);
+      const row = '[data-bot-group-message-id="a1"]';
+      const toolbar = page.locator(`${row} [data-bot-group-message-actions]`);
+      await answer.hover();
+      await page.waitForFunction(
+        (row) => getComputedStyle(document.querySelector(`${row} [data-bot-group-message-actions]`)).opacity === '1',
+        row,
+      );
+      const geometry = await page.evaluate((row) => {
+        const bar = document.querySelector(`${row} [data-bot-group-message-actions]`).getBoundingClientRect();
+        const bubble = document.querySelector(`${row} [data-testid="bot-group-bubble"]`).getBoundingClientRect();
+        const timeline = document.querySelector('[data-testid="bot-group-timeline"]').getBoundingClientRect();
+        const narrow = document.querySelector(`${row} .chat-bubble-layout`).getBoundingClientRect().width <= 480;
+        return { gap: bar.left - bubble.right, inside: bar.right <= timeline.right, narrow,
+          below: bar.top > bubble.top && bar.left >= bubble.left && bar.right <= bubble.right };
+      }, row);
+      assert.ok(geometry.narrow ? geometry.below : geometry.gap >= 0 && geometry.gap <= 32,
+        `toolbar stays below narrow content or beside wide content: ${JSON.stringify(geometry)}`);
+      assert.ok(geometry.inside, 'toolbar stays inside the timeline');
+      assert.ok(await toolbar.isVisible());
+      const corners = await page.evaluate(() => ['a2', 'q3'].map((id) => {
+        const row = `[data-bot-group-message-id="${id}"]`;
+        const reactions = document.querySelector(`${row} [data-message-reactions]`);
+        const badge = reactions.getBoundingClientRect();
+        const bubble = document.querySelector(`${row} [data-testid="bot-group-bubble"], ${row} [data-testid="bot-group-self-bubble"]`).getBoundingClientRect();
+        const bar = document.querySelector(`${row} [data-bot-group-message-actions]`).getBoundingClientRect();
+        const timeline = document.querySelector('[data-testid="bot-group-timeline"]').getBoundingClientRect();
+        const anchor = document.querySelector(row);
+        const offset = () => {
+          const rect = anchor.querySelector('[data-testid$="bubble"]').getBoundingClientRect();
+          return [rect.top - anchor.getBoundingClientRect().top, rect.width, rect.height, anchor.offsetHeight];
+        };
+        const withReactions = offset();
+        reactions.style.display = 'none';
+        const withoutReactions = offset();
+        reactions.style.removeProperty('display');
+        return { id, withReactions, withoutReactions, corner: badge.top < bubble.top && badge.bottom > bubble.top
+          && Math.abs(id === 'a2' ? badge.right - bubble.right : badge.left - bubble.left) <= 5,
+          inside: badge.left >= timeline.left && badge.right <= timeline.right,
+          narrow: document.querySelector(`${row} .chat-bubble-layout`).getBoundingClientRect().width <= 480,
+          toolbarTop: bar.top - bubble.top, stack: reactions.querySelectorAll('button[aria-haspopup="dialog"]').length };
+      }));
+      for (const c of corners) {
+        assert.ok(c.inside, `${c.id} reactions stay inside the timeline`);
+        assert.ok(c.corner, `${c.id} reactions touch the outer top corner`);
+        assert.deepEqual(c.withReactions, c.withoutReactions, `${c.id} geometry is stable`);
+        assert.ok(c.narrow ? c.toolbarTop > 0 : Math.abs(c.toolbarTop) <= 1,
+          `${c.id} toolbar follows the available content width (${c.toolbarTop}px)`);
+        assert.equal(c.stack, 1, `${c.id} has one stack`);
+      }
+      const shortThread = await page.evaluate(() => {
+        const row = document.querySelector('[data-bot-group-message-id="q3"]');
+        const bubble = row.querySelector('[data-testid="bot-group-self-bubble"]').getBoundingClientRect();
+        const preview = row.querySelector('[data-thread-preview]').getBoundingClientRect();
+        const article = row.querySelector('article').getBoundingClientRect();
+        const text = document.createRange();
+        text.selectNodeContents(row.querySelector('[data-testid="bot-group-self-bubble"] p'));
+        return { offset: preview.left - bubble.left, right: article.right - bubble.right,
+          entryWiderThanText: preview.width > text.getBoundingClientRect().width };
+      });
+      assert.ok(shortThread.entryWiderThanText, 'short root exercises an entry wider than its text');
+      assert.ok(Math.abs(shortThread.offset) <= 1, `short self thread entry aligns with bubble left (${shortThread.offset}px)`);
+      assert.ok(Math.abs(shortThread.right) <= 1, `short self bubble stays right-aligned (${shortThread.right}px)`);
+      for (const id of ['q4', 'q5']) {
+        const shared = page.locator(`[data-bot-group-message-id="${id}"]`);
+        await shared.scrollIntoViewIfNeeded();
+        const geometry = await shared.evaluate(row => {
+          const card = row.querySelector('figure').getBoundingClientRect();
+          const entry = row.querySelector('[data-thread-preview]')?.getBoundingClientRect();
+          const reactions = row.querySelector('[data-message-reactions]')?.getBoundingClientRect();
+          const article = row.querySelector('article').getBoundingClientRect();
+          return { width: card.width, right: article.right - card.right,
+            entryLeft: entry ? entry.left - card.left : null,
+            reactionLeft: reactions ? reactions.left - card.left : null };
+        });
+        assert.ok(geometry.width <= 560, 'shared reply keeps its existing width cap');
+        assert.ok(Math.abs(geometry.right) <= 1, 'shared reply stays right-aligned');
+        if (geometry.entryLeft !== null) assert.ok(Math.abs(geometry.entryLeft) <= 1, `shared root entry aligns with card (${geometry.entryLeft}px)`);
+        if (geometry.reactionLeft !== null) {
+          assert.ok(Math.abs(geometry.reactionLeft) <= 5, `shared reply reactions align with the leading corner (${geometry.reactionLeft}px)`);
+
+        }
+      }
+      await ui.capture('shared-reply');
+      await answer.hover();
+      await ui.capture('hover');
+      await page.locator('[data-bot-group-message-id="q2"]').scrollIntoViewIfNeeded();
+      const thread = await page.evaluate(() => {
+        const row = document.querySelector('[data-bot-group-message-id="q2"]');
+        const bubble = row.querySelector('[data-testid="bot-group-self-bubble"]').getBoundingClientRect();
+        const preview = row.querySelector('[data-thread-preview]');
+        const previewBox = preview.getBoundingClientRect();
+        const time = preview.querySelector('time').getBoundingClientRect();
+        const article = row.querySelector('article').getBoundingClientRect();
+        return {
+          offset: previewBox.left - bubble.left,
+          previewRight: previewBox.right - bubble.right,
+          right: article.right - bubble.right,
+          room: bubble.right - time.right,
+        };
+      });
+      assert.ok(thread.room > 10, 'self bubble is wider than its thread label');
+      assert.ok(Math.abs(thread.offset) <= 1, `self thread entry aligns with bubble left (${thread.offset}px)`);
+      if (ui.role === 'after') assert.ok(Math.abs(thread.previewRight) <= 1, `self thread entry spans bubble width (${thread.previewRight}px)`);
+      assert.ok(Math.abs(thread.right) <= 1, `self message stays right-aligned (${thread.right}px)`);
+      const mention = await page.evaluate(() => {
+        const text = [...document.querySelectorAll('[data-bot-group-message-id="q2"] [data-testid="bot-group-self-bubble"] p')]
+          .map((p) => [...p.childNodes].find((n) => n.nodeType === 3 && n.data.includes('@Nova'))).find(Boolean);
+        const range = document.createRange();
+        const at = text.data.indexOf('@Nova');
+        range.setStart(text, at); range.setEnd(text, at + 5);
+        const box = range.getBoundingClientRect();
+        return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+      });
+      await page.mouse.move(mention.x, mention.y);
+      const card = page.locator('[data-bot-group-mention-card]');
+      await card.waitFor();
+      assert.ok((await card.textContent()).includes('Nova'), 'the mention card names Nova');
+      await ui.capture('mention');
+      return;
+    }
+
+    const indicator = page.getByTestId(`device-connection-indicator-${ui.data.sidebar ? 'sidebar' : 'header'}`);
+    await indicator.waitFor();
+    assert.equal(await indicator.textContent(), '0', 'no devices are connected initially');
+    const initialIndicator = await indicator.boundingBox();
+    const changeActivity = async (activity) => {
+      await setDeviceActivity(page, activity, definition.controller);
+      assert.deepEqual(await indicator.boundingBox(), initialIndicator, 'the compact indicator keeps its place and size');
+    };
+    if (ui.case === 'long-thread') {
+      const scroller = page.getByTestId('bot-group-timeline');
+      const transitions = ['viewing', 'executing', 'viewing', 'disconnected'];
+      const last = scroller.locator(`[data-bot-group-message-id="m${ui.data.messages - 1}"]`);
+      await last.waitFor();
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-testid="bot-group-timeline"]');
+        return el.scrollTop > 0 && Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop) <= 1;
+      });
+      await scroller.hover();
+      await page.mouse.wheel(0, 120);
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-testid="bot-group-timeline"]');
+        return el.scrollHeight - el.clientHeight === el.scrollTop;
+      });
+      const top = await scroller.evaluate(el => el.scrollTop);
+      const tail = await last.boundingBox();
+      const viewport = await scroller.boundingBox();
+      assert.ok(tail.y + tail.height <= viewport.y + viewport.height, 'the last message is fully in view');
+      for (const activity of transitions) {
+        await changeActivity(activity);
+        assert.equal(await scroller.evaluate(el => el.scrollTop), top, `${activity} preserves the bottom scroll position`);
+        assert.equal(await scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop), 0, `${activity} stays pinned to the bottom`);
+        assert.deepEqual(await last.boundingBox(), tail, `${activity} keeps the last message in place`);
+      }
+      await scroller.hover();
+      await page.mouse.wheel(0, 180 - top);
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-testid="bot-group-timeline"]');
+        return el && Math.abs(el.scrollTop - 180) < 1;
+      });
+      const before = await scroller.evaluate((el) => el.scrollTop);
+      for (const activity of transitions) {
+        await changeActivity(activity);
+        assert.equal(await scroller.evaluate(el => el.scrollTop), before, `${activity} keeps history position`);
+      }
+      await changeActivity('viewing');
+      await ui.capture('history');
+      return;
+    }
+
+    const draft = Array(definition.lines ?? 1).fill('Layout check only; never sent.').join('\n');
+    const composer = page.locator('[data-chat-composer-stack]');
+    const empty = await composer.boundingBox();
+    await input.fill(draft);
+    const send = composer.getByRole('button', { name: await ui.t('bots.send'), exact: true });
+    await send.waitFor();
+    const editing = await composer.boundingBox();
+    if (definition.lines > 1) assert.ok(editing.y < empty.y, 'the multiline draft grows upward');
+    for (const activity of ['viewing', 'executing', 'disconnected', 'viewing']) {
+      await changeActivity(activity);
+      assert.deepEqual(await composer.boundingBox(), editing, 'device changes leave the composer in place');
+      assert.equal(await input.inputValue(), draft, 'the draft is preserved');
+      assert.ok(await input.evaluate(el => document.activeElement === el), 'connection changes preserve typing focus');
+      await assertReachable(input, 'input');
+      await assertReachable(send, 'send');
+      if (activity === 'executing' || activity === 'disconnected') await ui.capture(activity);
+    }
+    await ui.capture('connected');
+    const request = page.locator('[data-device-status-tab="devices"]');
+    for (const activation of ['click', 'Enter', 'Space']) {
+      assert.equal(await page.locator('[data-device-status-tab]').count(), 0, 'no unsolicited device dialog');
+      if (activation === 'click') {
+        await indicator.click();
+      } else {
+        await page.keyboard.press('Tab');
+        assert.ok(await indicator.evaluate(el => el !== document.activeElement), 'Tab moves off the indicator');
+        await page.keyboard.press('Shift+Tab');
+        assert.ok(await indicator.evaluate(el =>
+          el === document.activeElement && el.matches(':focus-visible') && getComputedStyle(el).boxShadow !== 'none',
+        ), 'the device indicator is a visible keyboard stop');
+        await page.keyboard.press(activation);
+      }
+      await request.waitFor({ state: 'attached' });
+      assert.equal(await ui.emit('dismissDeviceStatus'), 1);
+      await request.waitFor({ state: 'detached' });
+    }
+    await input.focus();
+    assert.equal(await input.inputValue(), draft, 'opening device management leaves the draft intact');
+    assert.equal(await page.getByRole('dialog').count(), 0, 'no extra dialog appears in group chat');
+  },
+};
+
+async function assertReachable(control, name) {
+  assert.ok(await control.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return !el.matches(':disabled') && !el.closest('[inert]') &&
+      el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+  }), `${name} is enabled and clickable`);
+}
+
+export async function setDeviceActivity(page, activity, name = 'Mac Studio') {
+  const connected = activity !== 'disconnected';
+  const { listeners, label, sidebar } = await page.evaluate(({ activity, connected, name }) => {
+    const { ctx, emit, t } = window.__uiPage;
+    const listeners = emit('controlledState', {
+      controllers: connected ? [{ deviceId: 'fixture', name, activity }] : [],
+    });
+    const primary = connected ? t('remoteDevice.indicator.tooltipOnline', { count: 1 }) : t('remoteDevice.indicator.tooltipNone');
+    const detail = !connected ? t('remoteDevice.indicator.tooltipManage')
+      : t(activity === 'executing' ? 'remoteDevice.indicator.tooltipExecutingOne' : 'remoteDevice.indicator.tooltipViewingOne', { name });
+    return { listeners, label: `${primary} · ${detail}`, sidebar: ctx.data.sidebar };
+  }, { activity, connected, name });
+  assert.equal(listeners, 1, 'one shared subscription receives device activity');
+  const region = page.locator(sidebar ? '[data-ui-frame="sidebar"]' : 'header[data-plugin-ui-element="header"]');
+  const indicator = region.getByTestId(`device-connection-indicator-${sidebar ? 'sidebar' : 'header'}`);
+  await region.getByRole('button', { name: label, exact: true }).waitFor();
+  assert.equal(await indicator.getAttribute('aria-label'), label);
+  assert.equal(await indicator.textContent(), connected ? '1' : '0');
+  assert.equal(await indicator.evaluate(el => el.style.backgroundColor), '', 'a known controller has no new-device highlight');
+  assert.equal(await indicator.locator('span[aria-hidden]').evaluate(el => el.style.backgroundColor),
+    connected ? 'var(--status-bar-accent)' : 'var(--remote-status-disconnected)');
+  assert.equal(await indicator.locator('.session-status-breathing').count(), activity === 'executing' ? 1 : 0);
+  assert.equal(await page.locator('[data-testid^="device-connection-indicator-"]').count(), 1);
+  assert.equal(await page.locator('[data-controlled-banner-chip], [data-controlled-banner]').count(), 0,
+    'device status never appears over the group composer');
+  await assertReachable(indicator, 'device status');
+}

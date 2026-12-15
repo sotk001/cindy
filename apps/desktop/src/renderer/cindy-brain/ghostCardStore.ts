@@ -1,0 +1,563 @@
+import { parseRemoteResourceChangedPayload, REMOTE_RESOURCE_CHANGED_CHANNEL } from '@cindy/device-link';
+import { getDataOwnerGeneration, isDataOwnerGenerationCurrent, subscribeDataOwnerGeneration } from '@/contexts/dataOwnerGeneration';
+import { isDeviceLinkRemotePushCurrent } from '@/lib/remoteDataOwnerPushFence';
+import { GHOST_CARD_SPAWN_SEP, ghostCardRootCallId } from '../../shared/ghost';
+import type { GhostCardPendingView } from '@cindy/maker-shared/ghost-card-action';
+
+export type GhostCardEntry =
+  | {
+      status: 'ready';
+      ghostId: string;
+      sessionId?: string | null;
+      html: string;
+      animatedHtml?: string;
+      height: number;
+      state?: 'working' | 'done' | null;
+      remote?: GhostRemoteCardSource;
+    }
+  | { status: 'loading' }
+  | { status: 'missing' };
+
+export interface GhostRemoteCardSource {
+  deviceId: string;
+  sessionId: string;
+  revision: string;
+  externalLinks: boolean;
+  mailUpload?: boolean;
+  pending?: GhostCardPendingView | null;
+}
+
+export interface GhostLiveCard {
+  callId: string;
+  sessionId?: string | null;
+  ghostId: string;
+  logicalGhostId?: string;
+  toolUseId: string | null;
+  startupToolName?: string;
+  receivedAt: number;
+}
+
+export interface GhostCardSnapshot {
+  version: number;
+  byCallId: ReadonlyMap<string, GhostCardEntry>;
+  liveCards: readonly GhostLiveCard[];
+}
+
+const LIVE_CARD_TTL_MS = 10 * 60 * 1000;
+
+const byCallId = new Map<string, GhostCardEntry>();
+let liveCards: GhostLiveCard[] = [];
+let version = 0;
+let snapshot: GhostCardSnapshot = { version, byCallId, liveCards };
+const listeners = new Set<() => void>();
+let subscribed = false;
+let unsubscribePendingOwner: (() => void) | undefined;
+const loadedSessions = new Set<string>();
+const localPending = new Map<string, GhostCardPendingView>();
+const localReportSeq = new Map<string, number>();
+
+const localViews = new Map<string, number>();
+const viewedIds = new Map<string, Set<string>>();
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+const cacheSizes = new Map<string, number>();
+const historyEntries = new WeakSet<GhostCardEntry>();
+const verifyAfter = new WeakMap<GhostCardEntry, number>();
+const encoder = new TextEncoder();
+let cacheBytes = 0;
+let trimScheduled = false;
+
+function setReady(callId: string, entry: Extract<GhostCardEntry, { status: 'ready' }>, historical = false): void {
+  const previous = byCallId.get(callId);
+  const oldSize = cacheSizes.get(callId) ?? 0;
+  const bytes = previous?.status === 'ready' && previous.html === entry.html && previous.animatedHtml === entry.animatedHtml
+    ? oldSize : encoder.encode(entry.html).length + (entry.animatedHtml ? encoder.encode(entry.animatedHtml).length : 0);
+  cacheBytes += bytes - oldSize;
+  cacheSizes.delete(callId);
+  cacheSizes.set(callId, bytes);
+  if (historical || (previous?.status === 'ready' && historyEntries.has(previous) && previous.html === entry.html))
+    historyEntries.add(entry);
+  byCallId.set(callId, entry);
+  scheduleTrim();
+}
+
+function overBudget(): boolean {
+  return cacheBytes > 16 * 1024 * 1024 || cacheSizes.size > 512;
+}
+
+function protectedCard(id: string, entry: Extract<GhostCardEntry, { status: 'ready' }>): boolean {
+  if (entry.remote || entry.state === 'working') return true;
+  if (entry.sessionId && localViews.has(entry.sessionId)) return true;
+  const root = ghostCardRootCallId(id);
+  for (const ids of viewedIds.values()) if (ids.has(id) || ids.has(root)) return true;
+  return false;
+}
+
+function scheduleTrim(): void {
+  if (trimScheduled || !overBudget()) return;
+  trimScheduled = true;
+  queueMicrotask(() => { void trimHistory(); });
+}
+
+async function trimHistory(): Promise<void> {
+  let changed = false;
+  let earliestRetry = Infinity;
+  clearTimeout(retryTimer);
+  try {
+    for (const [id, size] of cacheSizes) {
+      if (!overBudget()) break;
+      const entry = byCallId.get(id);
+      if (entry?.status !== 'ready' || protectedCard(id, entry)) continue;
+      if (!historyEntries.has(entry)) {
+        const retryAt = verifyAfter.get(entry) ?? 0;
+        if (retryAt > Date.now()) {
+          earliestRetry = Math.min(earliestRetry, retryAt);
+          continue;
+        }
+        const saved = await window.electronAPI?.ghosts?.getCard?.(id).catch(() => null);
+        if (!saved?.card || saved.card.html !== entry.html || saved.card.ghostId !== entry.ghostId) {
+          const next = Date.now() + 60_000;
+          verifyAfter.set(entry, next);
+          earliestRetry = Math.min(earliestRetry, next);
+          continue;
+        }
+        if (byCallId.get(id) !== entry || protectedCard(id, entry)) continue;
+      }
+      if (entry.sessionId) loadedSessions.delete(entry.sessionId);
+      cacheSizes.delete(id);
+      byCallId.delete(id);
+      cacheBytes -= size;
+      changed = true;
+    }
+  } finally {
+    trimScheduled = false;
+    if (overBudget() && Number.isFinite(earliestRetry))
+      retryTimer = setTimeout(scheduleTrim, Math.max(0, earliestRetry - Date.now()));
+    if (changed) bump();
+  }
+}
+
+export function retainLocalCardSession(sessionId: string): () => void {
+  localViews.set(sessionId, (localViews.get(sessionId) ?? 0) + 1);
+  if (!viewedIds.has(sessionId)) viewedIds.set(sessionId, new Set());
+  ensureSessionCards(sessionId);
+  return () => {
+    const count = (localViews.get(sessionId) ?? 1) - 1;
+    if (count) localViews.set(sessionId, count);
+    else {
+      localViews.delete(sessionId);
+      viewedIds.delete(sessionId);
+    }
+    scheduleTrim();
+  };
+}
+
+function bump(): void {
+  version += 1;
+  snapshot = { version, byCallId, liveCards };
+  for (const cb of [...listeners]) cb();
+}
+
+function sweepLive(now: number): void {
+  const fresh = liveCards.filter((c) => now - c.receivedAt < LIVE_CARD_TTL_MS);
+  if (fresh.length !== liveCards.length) liveCards = fresh;
+}
+
+export function ingestCardPush(payload: {
+  callId: string;
+  sessionId?: string | null;
+  ghostId: string;
+  logicalGhostId?: string;
+  toolUseId: string | null;
+  startupToolName?: string;
+  html: string;
+  animatedHtml?: string | null;
+  height: number;
+  state?: 'working' | 'done' | null;
+  turnCard?: boolean;
+}): void {
+  const now = Date.now();
+  sweepLive(now);
+  const previous = byCallId.get(payload.callId);
+  setReady(payload.callId, {
+    status: 'ready',
+    ghostId: payload.ghostId,
+    sessionId: payload.sessionId ?? (previous?.status === 'ready' ? previous.sessionId : undefined),
+    html: payload.html,
+    ...(payload.animatedHtml ? { animatedHtml: payload.animatedHtml } : {}),
+    height: payload.height,
+    ...(payload.state ? { state: payload.state } : {}),
+  });
+  if (payload.turnCard) {
+    bump();
+    return;
+  }
+  if (payload.callId.includes(GHOST_CARD_SPAWN_SEP)) {
+    bump();
+    return;
+  }
+  const existing = liveCards.findIndex((c) => c.callId === payload.callId);
+  if (existing >= 0) {
+    liveCards = liveCards.map((c, i) =>
+      i === existing ? { ...c, ...(payload.sessionId !== undefined ? { sessionId: payload.sessionId } : {}), receivedAt: now } : c,
+    );
+  } else {
+    liveCards = [
+      ...liveCards,
+      {
+        callId: payload.callId,
+        sessionId: payload.sessionId,
+        ghostId: payload.ghostId,
+        ...(payload.logicalGhostId !== undefined ? { logicalGhostId: payload.logicalGhostId } : {}),
+        toolUseId: payload.toolUseId,
+        ...(payload.startupToolName ? { startupToolName: payload.startupToolName } : {}),
+        receivedAt: now,
+      },
+    ];
+  }
+  bump();
+}
+
+export function ensureSessionCards(sessionId: string): void {
+  if (!sessionId || loadedSessions.has(sessionId)) return;
+  loadedSessions.add(sessionId);
+  ensureSubscribed();
+  const api = (window as unknown as {
+    electronAPI?: {
+      ghosts?: {
+        listCardsBySession?: (id: string) => Promise<{
+          cards: Array<{ callId: string; ghostId: string; html: string; height: number }>;
+        }>;
+      };
+    };
+  }).electronAPI;
+  if (!api?.ghosts?.listCardsBySession) return;
+  void api.ghosts
+    .listCardsBySession(sessionId)
+    .then(({ cards }) => {
+      let changed = false;
+      for (const c of cards) {
+        const cur = byCallId.get(c.callId);
+        if (cur?.status === 'ready') {
+          if (!cur.sessionId) { setReady(c.callId, { ...cur, sessionId }); changed = true; }
+          continue;
+        }
+        setReady(c.callId, { status: 'ready', sessionId, ghostId: c.ghostId, html: c.html, height: c.height }, true);
+        changed = true;
+      }
+      if (changed) bump();
+    })
+    .catch(() => {
+      loadedSessions.delete(sessionId);
+    });
+}
+
+function ensureSubscribed(): void {
+  if (subscribed) return;
+  subscribed = true;
+  const api = (window as unknown as {
+    electronAPI?: { ghosts?: { onCardUpdated?: (cb: (p: never) => void) => () => void } };
+  }).electronAPI;
+  api?.ghosts?.onCardUpdated?.((payload) => ingestCardPush(payload as Parameters<typeof ingestCardPush>[0]));
+  const ghosts = window.electronAPI?.ghosts;
+  let snapshotPushes: Set<string> | undefined;
+  ghosts?.onCardPending?.((payload) => {
+    snapshotPushes?.add(payload.callId);
+    ingestCardPending(payload.callId, payload.pending);
+  });
+  function loadPendingSnapshot(): void {
+    if (!ghosts?.getCardPendingSnapshot) return;
+    const owner = getDataOwnerGeneration();
+    const pushed = new Set<string>();
+    snapshotPushes = pushed;
+    void ghosts.getCardPendingSnapshot().then((views) => {
+      if (!isDataOwnerGenerationCurrent(owner) || !views) return;
+      let changed = false;
+      for (const [callId, view] of Object.entries(views)) {
+        if (!pushed.has(callId) && storeCardPending(callId, view)) changed = true;
+      }
+      if (changed) bump();
+    }).catch(() => {}).finally(() => {
+      if (snapshotPushes === pushed) snapshotPushes = undefined;
+    });
+  }
+  unsubscribePendingOwner = subscribeDataOwnerGeneration(() => {
+    localPending.clear();
+    localReportSeq.clear();
+    loadPendingSnapshot();
+    bump();
+  });
+  loadPendingSnapshot();
+}
+
+export function ingestCardPending(callId: string, pending: GhostCardPendingView | null): void {
+  if (storeCardPending(callId, pending)) bump();
+}
+
+function storeCardPending(callId: string, pending: GhostCardPendingView | null): boolean {
+  if (!pending) return localPending.delete(callId);
+  if (localPending.get(callId)?.clickId !== pending.clickId)
+    localReportSeq.set(callId, (localReportSeq.get(callId) ?? 0) + 1);
+  localPending.set(callId, pending);
+  return true;
+}
+
+export function getGhostCardPending(callId: string): GhostCardPendingView | null | undefined {
+  const entry = byCallId.get(callId);
+  if (entry?.status === 'ready' && entry.remote) return entry.remote.pending;
+  return localPending.get(callId) ?? null;
+}
+
+export function getGhostCardReportSeq(callId: string): number | undefined {
+  const entry = byCallId.get(callId);
+  if (entry?.status === 'ready' && entry.remote) return undefined;
+  if (!window.electronAPI?.ghosts?.onCardPending) return undefined;
+  return localReportSeq.get(callId) ?? 0;
+}
+
+export function subscribeGhostCards(cb: () => void): () => void {
+  ensureSubscribed();
+  listeners.add(cb);
+  return () => listeners.delete(cb);
+}
+
+export function getGhostCardSnapshot(): GhostCardSnapshot {
+  return snapshot;
+}
+
+export function getGhostCardEntry(callId: string): GhostCardEntry | undefined {
+  return byCallId.get(callId);
+}
+
+export function listSpawnCards(
+  rootCallId: string,
+): Array<{ callId: string; entry: Extract<GhostCardEntry, { status: 'ready' }> }> {
+  const prefix = rootCallId + GHOST_CARD_SPAWN_SEP;
+  const out: Array<{ callId: string; entry: Extract<GhostCardEntry, { status: 'ready' }> }> = [];
+  for (const [callId, entry] of byCallId) {
+    if (entry.status === 'ready' && callId.startsWith(prefix)) out.push({ callId, entry });
+  }
+  out.sort((a, b) => (a.callId < b.callId ? -1 : a.callId > b.callId ? 1 : 0));
+  return out;
+}
+
+export function ensureCard(callId: string, sessionId?: string): void {
+  if (!callId) return;
+  if (sessionId) viewedIds.get(sessionId)?.add(callId);
+  const existing = byCallId.get(callId);
+  if (existing) {
+    if (existing.status === 'ready' && !existing.sessionId && sessionId)
+      setReady(callId, { ...existing, sessionId });
+    return;
+  }
+  ensureSubscribed();
+  byCallId.set(callId, { status: 'loading' });
+  const api = (window as unknown as {
+    electronAPI?: {
+      ghosts?: {
+        getCard?: (id: string) => Promise<{
+          card: { ghostId: string; html: string; height: number } | null;
+        }>;
+      };
+    };
+  }).electronAPI;
+  if (!api?.ghosts?.getCard) {
+    byCallId.set(callId, { status: 'missing' });
+    bump();
+    return;
+  }
+  void api.ghosts
+    .getCard(callId)
+    .then(({ card }) => {
+      const current = byCallId.get(callId);
+      if (current && current.status === 'ready') return;
+      if (card) setReady(callId, { status: 'ready', sessionId, ghostId: card.ghostId, html: card.html, height: card.height }, true);
+      else byCallId.set(callId, { status: 'missing' });
+      bump();
+    })
+    .catch(() => {
+      if (byCallId.get(callId)?.status === 'ready') return;
+      byCallId.set(callId, { status: 'missing' });
+      bump();
+    });
+}
+
+export function noteCardMeasuredHeight(callId: string, measured: number): void {
+  const entry = byCallId.get(callId);
+  if (!entry || entry.status !== 'ready' || entry.height === measured) return;
+  setReady(callId, { ...entry, height: measured });
+  bump();
+}
+
+const unsupportedRemoteHosts = new Set<string>();
+const remoteRetryAt = new Map<string, number>();
+const remoteAttempted = new Set<string>();
+const remoteUnread = new Map<string, { deviceId: string; sessionId: string }>();
+const REMOTE_RETRY_MS = 30_000;
+const remoteReads = new Map<string, Promise<void>>();
+let remoteSubscribed = false;
+const remoteViews = new Map<string, number>();
+const remoteDirty = new Set<string>();
+const remoteSessionKey = (deviceId: string, sessionId: string) => JSON.stringify([deviceId, sessionId]);
+
+export function isRemoteCardSessionRetained(deviceId: string, sessionId: string): boolean {
+  return remoteViews.has(remoteSessionKey(deviceId, sessionId));
+}
+
+export function retainRemoteCardSession(deviceId: string, sessionId: string): () => void {
+  const key = remoteSessionKey(deviceId, sessionId);
+  const count = remoteViews.get(key) ?? 0;
+  remoteViews.set(key, count + 1);
+  ensureRemoteSubscribed();
+  if (!count) {
+    for (const [callId, entry] of byCallId) {
+      if (entry.status === 'ready' && entry.remote?.deviceId === deviceId && entry.remote.sessionId === sessionId)
+        void readRemoteCard(deviceId, sessionId, callId);
+    }
+    for (const [callId, source] of remoteUnread) {
+      if (source.deviceId === deviceId && source.sessionId === sessionId)
+        void readRemoteCard(deviceId, sessionId, callId);
+    }
+  }
+  return () => {
+    const remaining = (remoteViews.get(key) ?? 1) - 1;
+    if (remaining) remoteViews.set(key, remaining);
+    else remoteViews.delete(key);
+    scheduleTrim();
+  };
+}
+
+function readRemoteCard(deviceId: string, sessionId: string, callId: string): Promise<void> {
+  const key = `${deviceId}\n${callId}`;
+  const running = remoteReads.get(key);
+  if (running) { remoteDirty.add(key); return running; }
+  const owner = getDataOwnerGeneration();
+  const read = (async () => {
+    let result: Awaited<ReturnType<typeof window.electronAPI.ghosts.getRemoteCard>> | null = null;
+    try {
+      result = await window.electronAPI.ghosts.getRemoteCard(deviceId, sessionId, callId);
+    } catch {
+      result = null;
+    }
+    if (!isDataOwnerGenerationCurrent(owner)) return;
+    const current = byCallId.get(callId);
+    const card = result?.card;
+    if (card) {
+      remoteRetryAt.delete(callId);
+      remoteUnread.delete(callId);
+      setReady(callId, {
+        status: 'ready',
+        ghostId: card.ghostId,
+        sessionId,
+        html: card.html,
+        height: current?.status === 'ready' && current.html === card.html ? current.height : card.height,
+        remote: { deviceId, sessionId, revision: card.revision, externalLinks: card.externalLinks, ...(card.mailUpload ? { mailUpload: true } : {}),
+          ...(card.pending !== undefined ? { pending: card.pending } : {}) },
+      });
+      bump();
+      return;
+    }
+    if (result?.unsupported) unsupportedRemoteHosts.add(deviceId);
+    else if (!result || result.failed) {
+      remoteRetryAt.set(callId, Date.now() + REMOTE_RETRY_MS);
+      remoteUnread.set(callId, { deviceId, sessionId });
+    }
+    if (current?.status === 'ready' && (!result || result.failed)) return;
+    if (current?.status !== 'missing') {
+      cacheBytes -= cacheSizes.get(callId) ?? 0;
+      cacheSizes.delete(callId);
+      byCallId.set(callId, { status: 'missing' });
+      bump();
+    }
+  })().finally(() => {
+    remoteReads.delete(key);
+    const changed = remoteDirty.delete(key);
+    if (changed && isDataOwnerGenerationCurrent(owner) && remoteViews.has(remoteSessionKey(deviceId, sessionId)))
+      void readRemoteCard(deviceId, sessionId, callId);
+  });
+  remoteReads.set(key, read);
+  return read;
+}
+
+function ensureRemoteSubscribed(): void {
+  if (remoteSubscribed) return;
+  const api = window.electronAPI?.deviceLink;
+  if (!api?.onRemotePush) return;
+  remoteSubscribed = true;
+  api.onRemotePush((push, stamp) => {
+    if (push.channel !== REMOTE_RESOURCE_CHANGED_CHANNEL || !isDeviceLinkRemotePushCurrent(push, stamp)) return;
+    const changed = parseRemoteResourceChangedPayload(push.payload);
+    if (changed?.collectionId !== 'plugin-results') return;
+    for (const ref of changed.resourceRefs ?? []) {
+      if (ref.kind !== 'card') continue;
+      let ids: unknown;
+      try { ids = JSON.parse(ref.id); } catch { continue; }
+      if (!Array.isArray(ids) || ids.length !== 2 || typeof ids[0] !== 'string' || typeof ids[1] !== 'string') continue;
+      const [sessionId, callId] = ids as [string, string];
+      if (!remoteViews.has(remoteSessionKey(push.deviceId, sessionId))) continue;
+      const entry = byCallId.get(callId);
+      const reading = remoteReads.has(`${push.deviceId}\n${callId}`);
+      const known = entry?.status === 'ready' && entry.remote?.deviceId === push.deviceId && entry.remote.sessionId === sessionId;
+      const root = callId.includes(GHOST_CARD_SPAWN_SEP) ? byCallId.get(ghostCardRootCallId(callId)) : undefined;
+      const spawned = !entry && root?.status === 'ready' && root.remote?.deviceId === push.deviceId && root.remote.sessionId === sessionId;
+      const unread = remoteUnread.get(callId);
+      const retried = unread?.deviceId === push.deviceId && unread.sessionId === sessionId;
+      if (known || spawned || retried || reading) void readRemoteCard(push.deviceId, sessionId, callId);
+    }
+  });
+}
+
+export function ensureRemoteCard(deviceId: string, sessionId: string, callId: string, options: { force?: boolean } = {}): void {
+  if (!callId || !deviceId || !sessionId) return;
+  const entry = byCallId.get(callId);
+  if (remoteReads.has(`${deviceId}\n${callId}`) || entry?.status === 'ready') return;
+  if (!options.force && entry?.status === 'missing' && remoteAttempted.has(callId) && (remoteRetryAt.get(callId) ?? Infinity) > Date.now()) return;
+  ensureSubscribed();
+  ensureRemoteSubscribed();
+  if (unsupportedRemoteHosts.has(deviceId)) {
+    if (entry?.status !== 'missing') {
+      byCallId.set(callId, { status: 'missing' });
+      bump();
+    }
+    return;
+  }
+  remoteRetryAt.delete(callId);
+  remoteAttempted.add(callId);
+  if (!entry) byCallId.set(callId, { status: 'loading' });
+  void readRemoteCard(deviceId, sessionId, callId);
+}
+
+export function isUnloadedRemoteCard(callId: string): boolean {
+  return remoteUnread.has(callId) && byCallId.get(callId)?.status !== 'ready';
+}
+
+export function refreshRemoteCard(callId: string): void {
+  const entry = byCallId.get(callId);
+  if (entry?.status === 'ready' && entry.remote) void readRemoteCard(entry.remote.deviceId, entry.remote.sessionId, callId);
+}
+
+export function __resetGhostCardStoreForTest(): void {
+  byCallId.clear();
+  cacheSizes.clear();
+  cacheBytes = 0;
+  localViews.clear();
+  viewedIds.clear();
+  clearTimeout(retryTimer);
+  liveCards = [];
+  version = 0;
+  snapshot = { version, byCallId, liveCards };
+  listeners.clear();
+  subscribed = false;
+  unsubscribePendingOwner?.();
+  unsubscribePendingOwner = undefined;
+  loadedSessions.clear();
+  localPending.clear();
+  localReportSeq.clear();
+  unsupportedRemoteHosts.clear();
+  remoteRetryAt.clear();
+  remoteAttempted.clear();
+  remoteUnread.clear();
+  remoteReads.clear();
+  remoteSubscribed = false;
+  remoteViews.clear();
+  remoteDirty.clear();
+}

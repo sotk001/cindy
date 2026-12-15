@@ -1,0 +1,789 @@
+import { UNRECOVERABLE_PROVIDER_CREDENTIAL, parseCustomProviderHeaders, type UnrecoverableProviderCredential } from './providerCredentialState.js';
+export { UNRECOVERABLE_PROVIDER_CREDENTIAL, type UnrecoverableProviderCredential } from './providerCredentialState.js';
+import { createMcpAppRevisionKeyStore } from './mcpAppRevisionKeyCore.js';
+import {
+  isInstalledByokProvider,
+  readByokCredential,
+} from '../model-access/byokCredentials.js';
+import { app, safeStorage } from 'electron';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { createGhostSecretStore } from './ghostSecretStoreCore.js';
+import { readChunkedSecret, writeChunkedSecret } from './chunkedSecretFile.js';
+import { readStreamedSecret, writeStreamedSecret } from './streamedSecretFile.js';
+
+import { storedCustomProviderId } from '@cindy/model-providers';
+
+import { createLogger } from '../logger.js';
+import {
+  providerSecretStorageKey,
+  customProviderHeaderStorageKey,
+  customProviderSecretStorageKey,
+  customMcpSecretStorageKey,
+  providerOAuthStorageKey,
+  ghostSecretStorageKey,
+  ghostSecretHintStorageKey,
+  deriveGhostSecretTail,
+  GHOST_QUARANTINED_OAUTH_PREFIX,
+  PROVIDER_SECRET_IDS,
+  DYNAMIC_SECRET_PREFIXES,
+  PROVIDER_SECRET_OWNER_STORAGE_KEY,
+  PI_PROXY_DERIVATION_KEY_STORAGE_KEY,
+  MCP_APP_REVISION_KEY_STORAGE_KEY,
+  REMOTE_MCP_BRIDGE_TOKEN_STORAGE_KEY,
+  type ProviderSecretId,
+} from '../../shared/providerSecrets.js';
+import {
+  getActiveAppSession,
+  isAppSessionBoundaryPending,
+  LOCAL_DATA_OWNER_ID,
+} from '../appSessionState.js';
+import { ownerStoragePrefix, resolveOwnerScopedSecretStorageKey } from './providerSecretOwnerKey.js';
+export { resolveOwnerScopedSecretStorageKey } from './providerSecretOwnerKey.js';
+import { hasLegacyOwnerNamespaceClaim } from '../ownerNamespaceMigration.js';
+
+const log = createLogger('providerSecretStore');
+
+const OWNER_STORAGE_KEY = PROVIDER_SECRET_OWNER_STORAGE_KEY;
+
+export interface SecretStorageIo {
+  ownerScoped?: boolean;
+  isAvailable(): boolean;
+  read(storageKey: string): string | null;
+  write(storageKey: string, value: string): boolean;
+  remove(storageKey: string): { success: boolean; error?: string };
+  list(): string[];
+}
+
+function secretDir(): string {
+  return path.join(app.getPath('userData'), 'safe-storage');
+}
+
+function isManagedSecretStorageKey(key: string): boolean {
+  return (
+    PROVIDER_SECRET_IDS.some((id) => providerSecretStorageKey(id) === key) ||
+    DYNAMIC_SECRET_PREFIXES.some((prefix) => key.startsWith(prefix))
+  );
+}
+
+function readPhysical(storageKey: string): string | null {
+  if (!safeStorage.isEncryptionAvailable()) return null;
+  const filepath = path.join(secretDir(), `${storageKey}.enc`);
+  if (!fs.existsSync(filepath)) return null;
+  return safeStorage.decryptString(Buffer.from(fs.readFileSync(filepath, 'utf-8'), 'base64'));
+}
+
+function writePhysical(storageKey: string, value: string): boolean {
+  if (!safeStorage.isEncryptionAvailable()) return false;
+  fs.mkdirSync(secretDir(), { recursive: true });
+  const encrypted = safeStorage.encryptString(value);
+  fs.writeFileSync(
+    path.join(secretDir(), `${storageKey}.enc`),
+    encrypted.toString('base64'),
+    'utf-8',
+  );
+  return true;
+}
+
+function migrateLegacySecretsForCloudOwner(ownerId: string): void {
+  if (ownerId === LOCAL_DATA_OWNER_ID) return;
+  if (!hasLegacyOwnerNamespaceClaim(ownerId)) return;
+  let previousLegacyOwner: string | null = null;
+  try {
+    previousLegacyOwner = readPhysical(OWNER_STORAGE_KEY);
+  } catch {
+    previousLegacyOwner = null;
+  }
+  if (previousLegacyOwner && previousLegacyOwner !== ownerId) return;
+
+  const targetPrefix = ownerStoragePrefix(ownerId);
+  try {
+    for (const fileName of fs.readdirSync(secretDir())) {
+      if (!fileName.endsWith('.enc')) continue;
+      const logicalKey = fileName.slice(0, -'.enc'.length);
+      if (!isManagedSecretStorageKey(logicalKey)) continue;
+      const source = path.join(secretDir(), fileName);
+      const target = path.join(secretDir(), `${targetPrefix}${logicalKey}.enc`);
+      if (fs.existsSync(target)) fs.unlinkSync(source);
+      else fs.renameSync(source, target);
+    }
+    writePhysical(OWNER_STORAGE_KEY, ownerId);
+    log.info('legacy provider secrets migrated into owner namespace', { ownerId });
+  } catch (err) {
+    log.warn('legacy provider secret migration failed', {
+      ownerId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+const electronSecretIo: SecretStorageIo = {
+  ownerScoped: true,
+  isAvailable() {
+    return safeStorage.isEncryptionAvailable();
+  },
+  read(storageKey) {
+    const scopedKey = resolveOwnerScopedSecretStorageKey(storageKey);
+    return scopedKey ? readPhysical(scopedKey) : null;
+  },
+  write(storageKey, value) {
+    const scopedKey = resolveOwnerScopedSecretStorageKey(storageKey);
+    return scopedKey ? writePhysical(scopedKey, value) : false;
+  },
+  remove(storageKey) {
+    const scopedKey = resolveOwnerScopedSecretStorageKey(storageKey);
+    if (!scopedKey) return { success: true };
+    try {
+      fs.unlinkSync(path.join(secretDir(), `${scopedKey}.enc`));
+      return { success: true };
+    } catch (err) {
+      if (err instanceof Error && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { success: true };
+      }
+      return { success: false, error: 'remove_failed' };
+    }
+  },
+  list() {
+    const ownerId = getActiveAppSession().dataOwnerId;
+    if (!ownerId) return [];
+    const prefix = ownerStoragePrefix(ownerId);
+    try {
+      return fs
+        .readdirSync(secretDir())
+        .filter((f) => f.startsWith(prefix) && f.endsWith('.enc'))
+        .map((f) => f.slice(prefix.length, -'.enc'.length));
+    } catch (err) {
+      if (err instanceof Error && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return [];
+      }
+      throw err;
+    }
+  },
+};
+
+const secretsClearedListeners = new Set<() => void>();
+export function setProviderSecretsClearedListener(listener: () => void): void {
+  secretsClearedListeners.clear();
+  secretsClearedListeners.add(listener);
+}
+export function addProviderSecretsClearedListener(listener: () => void): () => void {
+  secretsClearedListeners.add(listener);
+  return () => {
+    secretsClearedListeners.delete(listener);
+  };
+}
+
+export interface ProviderSecretStore {
+  get(id: ProviderSecretId): string | null;
+  set(id: ProviderSecretId, value: string): boolean;
+  remove(id: ProviderSecretId): { success: boolean; error?: string };
+  has(id: ProviderSecretId): boolean;
+  clearAll(): void;
+  invalidateCaches(): void;
+  getOwnerUserId(): string | null;
+  reconcileOwner(userId: string): { cleared: boolean };
+}
+
+export function createProviderSecretStore(
+  io: SecretStorageIo = electronSecretIo,
+): ProviderSecretStore {
+  let lastReconciledOwnerId: string | null = null;
+  const notifySecretsCleared = (): void => {
+    mcpAppRevisionKeyStore.clear();
+    for (const listener of secretsClearedListeners) {
+      try {
+        listener();
+      } catch {
+      }
+    }
+  };
+  const clearAllSecrets = (): void => {
+    for (const id of PROVIDER_SECRET_IDS) {
+      io.remove(providerSecretStorageKey(id));
+    }
+    io.remove(REMOTE_MCP_BRIDGE_TOKEN_STORAGE_KEY);
+    io.remove(PI_PROXY_DERIVATION_KEY_STORAGE_KEY);
+    io.remove(MCP_APP_REVISION_KEY_STORAGE_KEY);
+    for (const key of io.list()) {
+      if (DYNAMIC_SECRET_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+        io.remove(key);
+      }
+    }
+    notifySecretsCleared();
+  };
+  return {
+    get(id) {
+      try {
+        return io.read(providerSecretStorageKey(id));
+      } catch (err) {
+        log.warn(
+          { id, err: err instanceof Error ? err.message : String(err) },
+          'read provider secret failed',
+        );
+        return null;
+      }
+    },
+    set(id, value) {
+      try {
+        return io.write(providerSecretStorageKey(id), value);
+      } catch (err) {
+        log.warn(
+          { id, err: err instanceof Error ? err.message : String(err) },
+          'write provider secret failed',
+        );
+        return false;
+      }
+    },
+    remove(id) {
+      return io.remove(providerSecretStorageKey(id));
+    },
+    has(id) {
+      try {
+        return io.read(providerSecretStorageKey(id)) != null;
+      } catch {
+        return false;
+      }
+    },
+    clearAll() {
+      clearAllSecrets();
+    },
+    invalidateCaches() {
+      lastReconciledOwnerId = null;
+      notifySecretsCleared();
+    },
+    getOwnerUserId() {
+      if (io.ownerScoped) return getActiveAppSession().dataOwnerId;
+      try {
+        return io.read(OWNER_STORAGE_KEY);
+      } catch {
+        return null;
+      }
+    },
+    reconcileOwner(userId) {
+      if (io.ownerScoped) {
+        if (getActiveAppSession().dataOwnerId !== userId) {
+          log.warn('provider secret owner does not match active app session', { userId });
+          return { cleared: false };
+        }
+        migrateLegacySecretsForCloudOwner(userId);
+        if (lastReconciledOwnerId !== userId) {
+          notifySecretsCleared();
+          lastReconciledOwnerId = userId;
+        }
+        return { cleared: false };
+      }
+      let prev: string | null = null;
+      try {
+        prev = io.read(OWNER_STORAGE_KEY);
+      } catch {
+        prev = null;
+      }
+      const cleared = prev != null && prev !== userId;
+      if (cleared) {
+        clearAllSecrets();
+        log.info({ prevOwner: prev, userId }, 'provider secrets cleared on account switch');
+      }
+      try {
+        io.write(OWNER_STORAGE_KEY, userId);
+      } catch (err) {
+        log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'write provider secret owner failed',
+        );
+      }
+      return { cleared };
+    },
+  };
+}
+
+export function providerSecretSavedForSetup(id: ProviderSecretId): boolean {
+  const physicalKey = resolveOwnerScopedSecretStorageKey(providerSecretStorageKey(id));
+  if (!physicalKey) return false;
+  try {
+    fs.statSync(path.join(secretDir(), `${physicalKey}.enc`));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+let singleton: ProviderSecretStore | null = null;
+
+export function getProviderSecretStore(): ProviderSecretStore {
+  if (!singleton) singleton = createProviderSecretStore();
+  return singleton;
+}
+
+export function readCustomProviderKey(providerId: string, agent: string): string | null {
+  const byok = readByokCredential(providerId, agent);
+  if (byok) return byok;
+  if (isInstalledByokProvider(providerId)) return null;
+  const storageProviderId = storedCustomProviderId(providerId);
+  try {
+    return electronSecretIo.read(customProviderSecretStorageKey(storageProviderId, agent));
+  } catch (err) {
+    log.warn(
+      { providerId, agent, err: err instanceof Error ? err.message : String(err) },
+      'read custom provider key failed',
+    );
+    return null;
+  }
+}
+
+
+export function readCustomProviderHeaders(
+  providerId: string,
+  agent: string,
+): Record<string, string> | null {
+  const storageProviderId = storedCustomProviderId(providerId);
+  try {
+    const raw = electronSecretIo.read(customProviderHeaderStorageKey(storageProviderId, agent));
+    return raw === null ? null : parseCustomProviderHeaders(raw);
+  } catch (err) {
+    log.warn(
+      { providerId, agent, err: err instanceof Error ? err.message : String(err) },
+      'read custom provider headers failed',
+    );
+    return null;
+  }
+}
+
+export function readCustomProviderKeyForMutation(
+  providerId: string,
+  agent: string,
+): string | null | UnrecoverableProviderCredential {
+  const logicalKey = customProviderSecretStorageKey(providerId, agent);
+  const scopedKey = resolveOwnerScopedSecretStorageKey(logicalKey);
+  if (!scopedKey) throw new Error('provider secret owner is unavailable');
+  let encoded: string;
+  try {
+    encoded = fs.readFileSync(path.join(secretDir(), `${scopedKey}.enc`), 'utf-8');
+  } catch (err) {
+    if (err instanceof Error && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    log.warn(
+      { providerId, agent, err: err instanceof Error ? err.message : String(err) },
+      'read custom provider key snapshot failed',
+    );
+    throw new Error('existing provider credential is unreadable');
+  }
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('provider credential encryption is unavailable');
+  }
+  try {
+    return safeStorage.decryptString(Buffer.from(encoded, 'base64'));
+  } catch (err) {
+    log.warn(
+      { providerId, agent, err: err instanceof Error ? err.message : String(err) },
+      'decrypt custom provider key snapshot failed',
+    );
+    return UNRECOVERABLE_PROVIDER_CREDENTIAL;
+  }
+}
+
+export function readCustomProviderHeadersForMutation(
+  providerId: string,
+  agent: string,
+): Record<string, string> | null | UnrecoverableProviderCredential {
+  const logicalKey = customProviderHeaderStorageKey(providerId, agent);
+  const scopedKey = resolveOwnerScopedSecretStorageKey(logicalKey);
+  if (!scopedKey) throw new Error('provider secret owner is unavailable');
+  let encoded: string;
+  try {
+    encoded = fs.readFileSync(path.join(secretDir(), `${scopedKey}.enc`), 'utf-8');
+  } catch (err) {
+    if (err instanceof Error && (err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new Error('existing provider header credentials are unreadable');
+  }
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('provider credential encryption is unavailable');
+  }
+  try {
+    return parseCustomProviderHeaders(
+      safeStorage.decryptString(Buffer.from(encoded, 'base64')),
+    );
+  } catch (err) {
+    log.warn(
+      { providerId, agent, err: err instanceof Error ? err.message : String(err) },
+      'decrypt custom provider headers snapshot failed',
+    );
+    return UNRECOVERABLE_PROVIDER_CREDENTIAL;
+  }
+}
+
+export function storeCustomProviderKey(
+  providerId: string,
+  agent: string,
+  value: string,
+): boolean {
+  try {
+    return electronSecretIo.write(customProviderSecretStorageKey(providerId, agent), value);
+  } catch (err) {
+    log.warn(
+      { providerId, agent, err: err instanceof Error ? err.message : String(err) },
+      'write custom provider key failed',
+    );
+    return false;
+  }
+}
+
+export function storeCustomProviderHeaders(
+  providerId: string,
+  agent: string,
+  headers: Record<string, string>,
+): boolean {
+  try {
+    return electronSecretIo.write(
+      customProviderHeaderStorageKey(providerId, agent),
+      JSON.stringify(headers),
+    );
+  } catch (err) {
+    log.warn(
+      { providerId, agent, err: err instanceof Error ? err.message : String(err) },
+      'write custom provider headers failed',
+    );
+    return false;
+  }
+}
+
+export function readRemoteMcpBridgeToken(): string | null {
+  try {
+    return electronSecretIo.read(REMOTE_MCP_BRIDGE_TOKEN_STORAGE_KEY);
+  } catch (err) {
+    log.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      'read remote mcp bridge token failed',
+    );
+    return null;
+  }
+}
+
+export function writeRemoteMcpBridgeToken(value: string): boolean {
+  try {
+    return electronSecretIo.write(REMOTE_MCP_BRIDGE_TOKEN_STORAGE_KEY, value);
+  } catch (err) {
+    log.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      'write remote mcp bridge token failed',
+    );
+    return false;
+  }
+}
+
+export function readPiProxyDerivationKey(): string | null {
+  try {
+    return electronSecretIo.read(PI_PROXY_DERIVATION_KEY_STORAGE_KEY);
+  } catch (err) {
+    log.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      'read pi proxy derivation key failed',
+    );
+    return null;
+  }
+}
+
+export function writePiProxyDerivationKey(value: string): boolean {
+  try {
+    return electronSecretIo.write(PI_PROXY_DERIVATION_KEY_STORAGE_KEY, value);
+  } catch (err) {
+    log.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      'write pi proxy derivation key failed',
+    );
+    return false;
+  }
+}
+
+const mcpAppRevisionKeyStore = createMcpAppRevisionKeyStore({
+  filePath: () => {
+    const storageKey = resolveOwnerScopedSecretStorageKey(MCP_APP_REVISION_KEY_STORAGE_KEY);
+    if (!storageKey || isAppSessionBoundaryPending()) throw new Error('owner unavailable');
+    return path.join(secretDir(), `${storageKey}.enc`);
+  },
+  available: () => safeStorage.isEncryptionAvailable(),
+  read: () => readPhysical(resolveOwnerScopedSecretStorageKey(MCP_APP_REVISION_KEY_STORAGE_KEY)!),
+  encrypt: value => safeStorage.encryptString(value).toString('base64'),
+});
+export function getMcpAppRevisionKey(): string { return mcpAppRevisionKeyStore.get(); }
+
+export function removeCustomProviderKey(
+  providerId: string,
+  agent: string,
+): { success: boolean; error?: string } {
+  try {
+    return electronSecretIo.remove(customProviderSecretStorageKey(providerId, agent));
+  } catch (err) {
+    log.warn(
+      { providerId, agent, err: err instanceof Error ? err.message : String(err) },
+      'remove custom provider key failed',
+    );
+    return { success: false, error: 'remove_failed' };
+  }
+}
+
+export function removeCustomProviderHeaders(
+  providerId: string,
+  agent: string,
+): { success: boolean; error?: string } {
+  try {
+    return electronSecretIo.remove(customProviderHeaderStorageKey(providerId, agent));
+  } catch (err) {
+    log.warn(
+      { providerId, agent, err: err instanceof Error ? err.message : String(err) },
+      'remove custom provider headers failed',
+    );
+    return { success: false, error: 'remove_failed' };
+  }
+}
+
+export function readCustomMcpToken(mcpId: string): string | null {
+  try {
+    return electronSecretIo.read(customMcpSecretStorageKey(mcpId));
+  } catch (err) {
+    log.warn(
+      { mcpId, err: err instanceof Error ? err.message : String(err) },
+      'read custom mcp token failed',
+    );
+    return null;
+  }
+}
+
+export function storeCustomMcpToken(mcpId: string, value: string): boolean {
+  try {
+    const scopedKey = resolveOwnerScopedSecretStorageKey(customMcpSecretStorageKey(mcpId));
+    if (!scopedKey || !safeStorage.isEncryptionAvailable()) return false;
+    const directory = secretDir();
+    const target = path.join(directory, `${scopedKey}.enc`);
+    const encrypted = safeStorage.encryptString(value).toString('base64');
+    fs.mkdirSync(directory, { recursive: true });
+    const temporary = `${target}.${randomBytes(16).toString('hex')}.tmp`;
+    const fd = fs.openSync(temporary, 'wx', 0o600);
+    try {
+      try {
+        fs.writeFileSync(fd, encrypted, 'utf-8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(temporary, target);
+      return true;
+    } finally {
+      try {
+        fs.unlinkSync(temporary);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          log.warn('custom mcp token temporary ciphertext cleanup failed');
+        }
+      }
+    }
+  } catch (err) {
+    log.warn(
+      { mcpId, err: err instanceof Error ? err.message : String(err) },
+      'write custom mcp token failed',
+    );
+    return false;
+  }
+}
+
+const ghostSecretStore = createGhostSecretStore({
+  ...electronSecretIo,
+  readStrict(key) {
+    const physicalKey = resolveOwnerScopedSecretStorageKey(key);
+    if (!physicalKey) return null;
+    let encoded: string;
+    try { encoded = fs.readFileSync(path.join(secretDir(), `${physicalKey}.enc`), 'utf8'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('safeStorage is unavailable');
+    return safeStorage.decryptString(Buffer.from(encoded, 'base64'));
+  },
+  saved(key) {
+    const physicalKey = resolveOwnerScopedSecretStorageKey(key);
+    if (!physicalKey) return false;
+    try { fs.statSync(path.join(secretDir(), `${physicalKey}.enc`)); return true; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  },
+}, log);
+export const { migrateInstalledGhostSecretAliases, readGhostSecret, readGhostSecretStrict, ghostSecretSaved, storeGhostSecret, readGhostSecretTailFromIo, readGhostSecretTail, removeGhostSecret, removeGhostSecrets, listGhostAccountReferenceKeys, assertGhostSecretsCanRelocate, migrateGhostSecrets } = ghostSecretStore;
+
+export function readGhostOauthManifestForUninstall(instanceKey: string, storageKey: string): string | null {
+  if (!storageKey.endsWith('-accounts')) throw new Error('Expected an OAuth account manifest');
+  const active = resolveOwnerScopedSecretStorageKey(ghostSecretStorageKey(instanceKey, storageKey));
+  if (!active || isAppSessionBoundaryPending()) throw new Error('Plugin OAuth owner unavailable');
+  try {
+    return readGhostSecretStrict(instanceKey, storageKey);
+  } catch (error) {
+    if (!(error instanceof Error) ||
+        error.message !== 'Error while decrypting the ciphertext provided to safeStorage.decryptString.') throw error;
+    const quarantine = resolveOwnerScopedSecretStorageKey(`${GHOST_QUARANTINED_OAUTH_PREFIX}${randomBytes(16).toString('hex')}`);
+    if (!quarantine || isAppSessionBoundaryPending() ||
+        resolveOwnerScopedSecretStorageKey(ghostSecretStorageKey(instanceKey, storageKey)) !== active) throw error;
+    fs.renameSync(path.join(secretDir(), `${active}.enc`), path.join(secretDir(), `${quarantine}.enc`));
+    log.warn('Quarantined an unreadable plugin OAuth manifest during uninstall');
+    return null;
+  }
+}
+
+export const genericOAuthSecretIo = {
+  read(providerId: string): string | null {
+    try {
+      return electronSecretIo.read(providerOAuthStorageKey(providerId));
+    } catch (err) {
+      log.warn(
+        { providerId, err: err instanceof Error ? err.message : String(err) },
+        'read generic oauth blob failed',
+      );
+      return null;
+    }
+  },
+  readStrict(providerId: string): string | null {
+    const logicalKey = providerOAuthStorageKey(providerId);
+    const scopedKey = resolveOwnerScopedSecretStorageKey(logicalKey);
+    if (!scopedKey) throw new Error('provider secret owner is unavailable');
+    let encoded: string;
+    try {
+      encoded = fs.readFileSync(path.join(secretDir(), `${scopedKey}.enc`), 'utf-8');
+    } catch (err) {
+      if (err instanceof Error && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return null;
+      }
+      log.warn(
+        { providerId, err: err instanceof Error ? err.message : String(err) },
+        'read generic oauth blob snapshot failed',
+      );
+      throw new Error('existing OAuth credential is unreadable');
+    }
+    if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error('provider credential encryption is unavailable');
+    }
+    try {
+      return safeStorage.decryptString(Buffer.from(encoded, 'base64'));
+    } catch (err) {
+      log.warn(
+        { providerId, err: err instanceof Error ? err.message : String(err) },
+        'decrypt generic oauth blob snapshot failed',
+      );
+      throw new Error('existing OAuth credential is unreadable');
+    }
+  },
+  write(providerId: string, value: string): boolean {
+    try {
+      return electronSecretIo.write(providerOAuthStorageKey(providerId), value);
+    } catch (err) {
+      log.warn(
+        { providerId, err: err instanceof Error ? err.message : String(err) },
+        'write generic oauth blob failed',
+      );
+      return false;
+    }
+  },
+  remove(providerId: string): boolean {
+    try {
+      const result = electronSecretIo.remove(providerOAuthStorageKey(providerId));
+      if (!result.success) {
+        log.warn(
+          { providerId, error: result.error ?? 'remove_failed' },
+          'remove generic oauth blob failed',
+        );
+      }
+      return result.success;
+    } catch (err) {
+      log.warn(
+        { providerId, err: err instanceof Error ? err.message : String(err) },
+        'remove generic oauth blob failed',
+      );
+      return false;
+    }
+  },
+};
+
+export const byokSnapshotSecretIo = {
+  read(key: string): string | null {
+    if (!/^byok_cache_[a-f0-9]{64}$/.test(key)) return null;
+    return electronSecretIo.read(key);
+  },
+  write(key: string, value: string): boolean {
+    if (!/^byok_cache_[a-f0-9]{64}$/.test(key)) return false;
+    return electronSecretIo.write(key, value);
+  },
+};
+
+export const botEnvironmentSecretIo = {
+  has(key: string): boolean {
+    if (!/^bot_environment_[a-f0-9]{64}$/.test(key)) throw new Error('Invalid companion secret key');
+    const scoped = resolveOwnerScopedSecretStorageKey(key);
+    if (!scoped) throw new Error('Companion credential storage unavailable');
+    try { return fs.readdirSync(secretDir()).some(name => name === `${scoped}.enc` || name === `${scoped}.resources` || companionTemporaryFile(name, scoped)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+  },
+  async read(key: string, assertCurrent?: () => void): Promise<string | null> {
+    const { scoped, assertOwner } = companionSecretScope(key, assertCurrent);
+    return readChunkedSecret(path.join(secretDir(), `${scoped}.enc`), scoped, companionCipher, assertOwner);
+  },
+  async write(key: string, value: string, assertCurrent?: () => void): Promise<boolean> {
+    const { scoped, assertOwner } = companionSecretScope(key, assertCurrent);
+    await writeChunkedSecret(path.join(secretDir(), `${scoped}.enc`), scoped, value, companionCipher, assertOwner);
+    return true;
+  },
+  async writeResource(key: string, id: string, chunks: AsyncIterable<string>, assertCurrent: () => void): Promise<string> {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Invalid companion resource id');
+    const { scoped, assertOwner } = companionSecretScope(key, assertCurrent);
+    return writeStreamedSecret(path.join(secretDir(), `${scoped}.resources`, `${id}.enc`), `${scoped}:${id}`, chunks, companionCipher, assertOwner);
+  },
+  async *readResource(key: string, id: string, digest: string, assertCurrent: () => void): AsyncGenerator<string> {
+    if (!/^[a-f0-9]{64}$/.test(id) || !/^[a-f0-9]{64}$/.test(digest)) throw new Error('Invalid companion resource id');
+    const { scoped, assertOwner } = companionSecretScope(key, assertCurrent);
+    yield* readStreamedSecret(path.join(secretDir(), `${scoped}.resources`, `${id}.enc`), `${scoped}:${id}`, digest, companionCipher, assertOwner);
+  },
+  async removeResourceFiles(key: string, assertCurrent: () => void): Promise<void> {
+    const { scoped, assertOwner } = companionSecretScope(key, assertCurrent, false);
+    assertOwner();
+    await fs.promises.rm(path.join(secretDir(), `${scoped}.resources`), { recursive: true, force: true });
+    assertOwner();
+  },
+  remove(key: string): boolean {
+    if (!/^bot_environment_[a-f0-9]{64}$/.test(key)) return false;
+    const scoped = resolveOwnerScopedSecretStorageKey(key);
+    if (!scoped) return false;
+    try {
+      for (const name of fs.readdirSync(secretDir())) if (companionTemporaryFile(name, scoped)) fs.unlinkSync(path.join(secretDir(), name));
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false; }
+    return electronSecretIo.remove(key).success;
+  },
+};
+
+const companionCipher = { encrypt: (value: string) => safeStorage.encryptString(value), decrypt: (value: Buffer) => safeStorage.decryptString(value) };
+function companionTemporaryFile(name: string, scoped: string): boolean {
+  return name.startsWith(`${scoped}.enc.`) && /^[a-f0-9-]{36}\.tmp$/.test(name.slice(scoped.length + 5));
+}
+function companionSecretScope(key: string, assertCurrent: () => void = () => {}, requireEncryption = true) {
+  if (!/^bot_environment_[a-f0-9]{64}$/.test(key)) throw new Error('Invalid companion secret key');
+  const scoped = resolveOwnerScopedSecretStorageKey(key);
+  const generation = getActiveAppSession().generation;
+  const assertOwner = () => {
+    assertCurrent();
+    if (!scoped || isAppSessionBoundaryPending() || resolveOwnerScopedSecretStorageKey(key) !== scoped || getActiveAppSession().generation !== generation)
+      throw new Error('Companion credential owner changed');
+    if (requireEncryption && !safeStorage.isEncryptionAvailable()) throw new Error('Companion credential storage unavailable');
+  };
+  assertOwner(); return { scoped: scoped!, assertOwner };
+}
+export const cloudMcpCredentialStore = {
+  has(id: string): boolean {
+    if (!electronSecretIo.isAvailable() || !getActiveAppSession().dataOwnerId) throw new Error('MCP_CREDENTIAL_STORAGE_UNAVAILABLE');
+    return electronSecretIo.read(customMcpSecretStorageKey(id)) !== null;
+  },
+  set(id: string, value: string): void {
+    if (!value.trim() || value.length > 8192 || !electronSecretIo.write(customMcpSecretStorageKey(id), value.trim())) throw new Error('MCP_CREDENTIAL_WRITE_FAILED');
+  },
+  remove(id: string): void {
+    if (!electronSecretIo.remove(customMcpSecretStorageKey(id)).success) throw new Error('MCP_CREDENTIAL_REMOVE_FAILED');
+  },
+};
