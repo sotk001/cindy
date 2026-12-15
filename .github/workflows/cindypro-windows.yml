@@ -38,7 +38,20 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build and smoke test the standalone installer
-        run: pnpm package:cindypro
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'cindypro-build.log'
+          pnpm.cmd package:cindypro 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $cause = Get-Content -LiteralPath $log | ForEach-Object { $_ -replace '\x1b\[[0-9;]*m', '' } |
+              Where-Object { $_ -match 'FAIL:|fatal:|error:|ERR_PNPM_|error [A-Z]+[0-9]+|Error \[ERR_|ENOSPC|ENOENT' } |
+              Select-Object -First 1
+            if (!$cause) { $cause = 'See the build step log for details.' }
+            $message = $cause.Trim().Replace('%', '%25')
+            Write-Output "::error title=CindyPro Windows build failed::$message"
+            exit $code
+          }
       - name: Prepare download
         shell: pwsh
         run: |
