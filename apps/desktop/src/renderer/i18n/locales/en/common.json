@@ -2157,24 +2157,8 @@
       "restored": "Restored default settings",
       "restoreFailed": "Could not restore defaults."
     },
-    "customization": {
-      "syncTitle": "Sync chats from Cindy",
-      "hint": "Copy chats for the same account on this PC to CindyPro. Both apps keep separate copies. Sync again to add new messages.",
-      "sync": "Sync now",
-      "pending": "Syncing…",
-      "confirmTitle": "Copy chats from Cindy?",
-      "confirmBody": "Copy questions, replies and project paths from idle desktop tasks. The original and local history stay intact. Chats continued here are skipped. Attachments, sign-in data, keys and automation settings are excluded.",
-      "done": "Added {{sessions}} tasks and {{messages}} messages.",
-      "current": "No new messages to add.",
-      "skipped": "Skipped {{skipped}} locally changed tasks.",
-      "missing": "No history found. Use the same account or local mode in both apps.",
-      "busy": "Database busy. Try again shortly.",
-      "unavailable": "Use the separate CindyPro profile on this PC.",
-      "failed": "Sync failed. Close Cindy, check free space and try again."
-    },
     "tabs": {
       "storage": "Storage",
-      "customization": "Customization",
       "general": "General",
       "appearance": "Appearance",
       "billing": "Usage and billing",
@@ -4059,6 +4043,19 @@
       }
     },
     "sessionImport": {
+      "official": {
+        "name": "Cindy (official)",
+        "pending": "New messages: {{messages}}",
+        "done": "Imported messages: {{messages}}",
+        "empty": "No completed tasks are available. Scan again when running tasks finish.",
+        "changed": "This task changed or was continued locally. Scan again.",
+        "hint": "Copy questions, replies and project paths from idle desktop tasks. The original and local history stay intact. Chats continued here are skipped. Attachments, sign-in data, keys and automation settings are excluded.",
+        "current": "No new messages to add.",
+        "skipped": "Skipped {{skipped}} locally changed tasks.",
+        "missing": "No history found. Use the same account or local mode in both apps.",
+        "busy": "Database busy. Try again shortly.",
+        "failed": "Sync failed. Close Cindy, check free space and try again."
+      },
       "title": "Session Import",
       "description": "Bring sessions from other AI coding tools into Cindy and keep working. Cindy only reads the originals and never changes them.",
       "rescan": "Scan Again",

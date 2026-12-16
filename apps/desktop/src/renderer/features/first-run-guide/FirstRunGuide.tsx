@@ -17,12 +17,11 @@ import {
 } from 'lucide-react';
 
 import { presetDisplayName, type ProviderView } from '@cindy/model-providers';
-import { IMPORT_SOURCE_NAMES } from '@cindy/maker-shared/import-source-marks';
 import type { CompanionImportSource } from '@cindy/maker-shared/companion-import';
 
 import { ThemeBrandLockup } from '@/components/branding/ThemeBrandLockup';
 import { at, GuideCover } from '@/components/feature-intro/GuideCover';
-import { ImportSourceMark } from '@/components/icons/ImportSourceMark';
+import { IMPORT_SOURCE_NAMES, ImportSourceMark } from '@/components/icons/ImportSourceMark';
 import { CustomProviderIcon } from '@/components/icons/CustomProviderIcon';
 import { hasProviderLogo, ProviderLogoMark, type ProviderLogoRouting } from '@/components/icons/ProviderLogoMark';
 import { WINDOW_DRAG_STYLE, WINDOW_NO_DRAG_STYLE } from '@/components/layout/windowDrag';

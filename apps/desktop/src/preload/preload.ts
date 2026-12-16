@@ -6485,8 +6485,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
       onChanged: (callback: () => void) => fanOutDatabaseSizeWarningChanged(callback),
     },
     maintenance: {
-      syncOfficialHistory: (): Promise<import('../shared/officialHistorySync').OfficialHistorySyncResult> =>
-        ipcRenderer.invoke('local-db:maintenance:sync-official-history'),
       scan: (
         input: import('../shared/localDbMaintenance').DbSlimmingScanInput,
       ): Promise<import('../shared/localDbMaintenance').DbSlimmingScanResult> =>
@@ -6814,7 +6812,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       onChanged: (cb: () => void) => fanOutProjectAliasesChanged(cb as IpcCallback),
     },
     sessionImport: {
-      scan: (request?: { force?: boolean }): Promise<unknown> =>
+      scan: (request?: { force?: boolean; includeOfficial?: boolean }): Promise<unknown> =>
         ipcRenderer.invoke('local-db:session-import:scan', request),
       start: (keys: string[]): Promise<unknown> =>
         ipcRenderer.invoke('local-db:session-import:start', { keys }),

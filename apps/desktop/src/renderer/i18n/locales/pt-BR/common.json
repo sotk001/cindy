@@ -2205,24 +2205,8 @@
       "restored": "Configurações padrão restauradas",
       "restoreFailed": "Não foi possível restaurar os padrões."
     },
-    "customization": {
-      "syncTitle": "Sincronizar conversas do Cindy",
-      "hint": "Copie conversas da mesma conta neste computador para o CindyPro. Os históricos ficam separados. Sincronize novamente para adicionar mensagens.",
-      "sync": "Sincronizar",
-      "pending": "Sincronizando…",
-      "confirmTitle": "Copiar conversas do Cindy?",
-      "confirmBody": "Copia perguntas, respostas e caminhos de projetos das tarefas inativas. Preserva ambos os históricos. Ignora conversas continuadas aqui, anexos, dados de acesso, chaves e automações.",
-      "done": "Adicionadas {{sessions}} tarefas e {{messages}} mensagens.",
-      "current": "Nenhuma mensagem nova.",
-      "skipped": "{{skipped}} tarefas alteradas aqui foram ignoradas.",
-      "missing": "Nenhum histórico encontrado. Use a mesma conta ou o modo local nos dois aplicativos.",
-      "busy": "Banco de dados ocupado. Tente mais tarde.",
-      "unavailable": "Use o perfil separado do CindyPro neste computador.",
-      "failed": "Falha ao sincronizar. Feche o Cindy, verifique o espaço e tente novamente."
-    },
     "tabs": {
       "storage": "Armazenamento",
-      "customization": "Personalização",
       "general": "Geral",
       "appearance": "Aparência",
       "billing": "Uso e cobrança",
@@ -4107,6 +4091,19 @@
       }
     },
     "sessionImport": {
+      "official": {
+        "name": "Cindy (oficial)",
+        "pending": "Novas mensagens: {{messages}}",
+        "done": "Mensagens importadas: {{messages}}",
+        "empty": "Não há tarefas concluídas disponíveis. Faça uma nova busca quando terminarem.",
+        "changed": "A tarefa mudou ou foi retomada aqui. Faça uma nova busca.",
+        "hint": "Copia perguntas, respostas e caminhos de projetos das tarefas inativas. Preserva ambos os históricos. Ignora conversas continuadas aqui, anexos, dados de acesso, chaves e automações.",
+        "current": "Nenhuma mensagem nova.",
+        "skipped": "{{skipped}} tarefas alteradas aqui foram ignoradas.",
+        "missing": "Nenhum histórico encontrado. Use a mesma conta ou o modo local nos dois aplicativos.",
+        "busy": "Banco de dados ocupado. Tente mais tarde.",
+        "failed": "Falha ao sincronizar. Feche o Cindy, verifique o espaço e tente novamente."
+      },
       "title": "Importação de tarefas",
       "description": "Traga sessões de outras ferramentas de programação com IA para o Cindy e continue trabalhando. O Cindy apenas lê os originais e nunca os altera.",
       "rescan": "Buscar novamente",

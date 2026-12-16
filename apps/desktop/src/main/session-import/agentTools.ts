@@ -8,7 +8,7 @@ function jobView(job: ImportJobView) {
   return {
     requestId: job.requestId,
     status: job.status,
-    items: job.items.map((it) => ({
+    items: job.items.filter(it => it.source !== 'cindy-official').map((it) => ({
       key: it.key,
       source: it.source,
       title: it.title,
@@ -52,6 +52,6 @@ export const sessionImportCallbacks: SessionImportCallbacks = {
   async status(requestId) {
     await recoverInterruptedImports();
     const job = requestId ? importJob(requestId) : latestImportJob();
-    return job ? jobView(job) : null;
+    return job?.items.some(item => item.source !== 'cindy-official') ? jobView(job) : null;
   },
 };

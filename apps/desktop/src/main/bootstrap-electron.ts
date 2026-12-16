@@ -609,6 +609,7 @@ import { cloudInstancesEnabled, cloudWindowArguments } from './cloud-settings-cl
 import { cloudLoginWindowLifecycle, registerCloudSettingsClientIpc } from './cloud-settings-client/runtime.js';
 import { runDbSlimmingScanInWorker } from './localDb/dbSlimmingWorkerClient';
 import { createDbMaintenanceCommands } from './localDb/ipc/maintenance';
+import { installOfficialHistoryImport } from './session-import/officialHistory';
 import {
   createDialogueWorkspaceHandlers,
   checkDialogueDirectoryWritable,
@@ -10083,11 +10084,7 @@ const registerIpcHandlers = () => {
         throwIpcError('INTERNAL', 'database maintenance request failed');
       }
     };
-    ipcMain.handle('local-db:maintenance:sync-official-history', (event, ...args) => {
-      assertTrustedAppRendererEvent(event);
-      if (args.length !== 0) throwIpcError('INVALID_ARGS', 'History sync takes no arguments');
-      return invokeLocalDbMaintenanceIpc('sync-official-history', () => localDbMaintenanceHandlers.syncOfficialHistory());
-    });
+    installOfficialHistoryImport(localDbMaintenanceHandlers.syncOfficialHistory);
     ipcMain.handle('local-db:maintenance:scan', (event, input) => {
       assertTrustedAppRendererEvent(event);
       return invokeLocalDbMaintenanceIpc('scan', () => localDbMaintenanceHandlers.scan(input));

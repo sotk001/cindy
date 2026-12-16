@@ -22,7 +22,7 @@ export const IMPORT_SOURCE_IDS = [
   'paseo',
 ] as const;
 
-export type ImportSourceId = (typeof IMPORT_SOURCE_IDS)[number];
+export type ImportSourceId = (typeof IMPORT_SOURCE_IDS)[number] | 'cindy-official';
 
 export const SESSION_IMPORT_KEY_RE = /^[a-z0-9-]+:[^\s]{1,512}$/;
 
@@ -33,7 +33,7 @@ export type ImportTargetHarness = NativeHarness | 'acp';
 export const SESSION_IMPORT_PROGRESS_CHANNEL = 'session-import:progress';
 
 export function isImportSourceId(value: unknown): value is ImportSourceId {
-  return typeof value === 'string' && (IMPORT_SOURCE_IDS as readonly string[]).includes(value);
+  return value === 'cindy-official' || (typeof value === 'string' && (IMPORT_SOURCE_IDS as readonly string[]).includes(value));
 }
 
 export type HiddenCategory = 'cindy' | 'temp';
@@ -51,12 +51,14 @@ export interface ImportCandidate {
   updatedAt: number;
   archived: boolean;
   sizeBytes: number;
+  newMessages?: number;
   missingDir: boolean | null;
   hidden: HiddenCategory | null;
   unsupportedVersion: string | null;
 }
 
 export interface ImportScanResult {
+  officialHistory?: { status: 'scanned' | 'missing' | 'failed' | 'busy'; skipped: number; current: number };
   candidates: ImportCandidate[];
   hiddenCounts: { cindy: number; temp: number; internal: number; imported: number };
   sources: Array<{ id: ImportSourceId; label: string; count: number }>;

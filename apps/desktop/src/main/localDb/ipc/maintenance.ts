@@ -1,6 +1,6 @@
 import { openMaintenanceDirectory } from '../../utils/maintenanceDirectory.js';
 import { randomUUID } from 'node:crypto';
-import type { OfficialHistorySyncResult } from '../../../shared/officialHistorySync';
+import type { OfficialHistoryAction, OfficialHistorySyncResult } from '../../../shared/officialHistorySync';
 import fs from 'node:fs';
 
 import type {
@@ -89,7 +89,6 @@ export function createDbMaintenanceCommands(deps: LocalDbMaintenanceIpcDeps) {
   const directoryGrants = new Map<string, DirectoryGrant>();
   const resultCache = new Map<string, DbSlimmingResultRecord>();
   const pendingScheduleIds = new Set<string>();
-  let syncingHistory = false;
 
   const captureReadyOwner = (): OwnerSnapshot => {
     const owner = deps.captureOwner();
@@ -143,21 +142,15 @@ export function createDbMaintenanceCommands(deps: LocalDbMaintenanceIpcDeps) {
   }
 
   return {
-    async syncOfficialHistory(): Promise<OfficialHistorySyncResult> {
+    async syncOfficialHistory(action: OfficialHistoryAction): Promise<OfficialHistorySyncResult> {
       const appData = deps.officialHistoryRoot?.();
       if (!appData) return { status: 'unavailable' };
-      if (syncingHistory) return { status: 'busy' };
       const owner = captureReadyOwner();
       const client = deps.getDbClient();
-      syncingHistory = true;
-      try {
-        const result = await client.tx('officialHistory.sync', { ownerId: owner.ownerId, appData }, undefined,
-          () => assertOwnerCurrent(owner));
-        assertOwnerCurrent(owner);
-        return result;
-      } finally {
-        syncingHistory = false;
-      }
+      const result = await client.tx('officialHistory.sync', { ...action, ownerId: owner.ownerId, appData }, undefined,
+        () => assertOwnerCurrent(owner));
+      assertOwnerCurrent(owner);
+      return result;
     },
     cancelStartup() { return { cancelled: cancelForCurrentOwner() }; },
     async scan(input: DbSlimmingScanInput): Promise<DbSlimmingScanResult> {

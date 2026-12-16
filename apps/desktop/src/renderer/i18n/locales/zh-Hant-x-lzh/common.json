@@ -2119,24 +2119,8 @@
       "restored": "已復預設規制",
       "restoreFailed": "無法復預設規制"
     },
-    "customization": {
-      "syncTitle": "從官方版同步聊天",
-      "hint": "將這台電腦上同一帳號的 Cindy 聊天記錄複製到 CindyPro。兩邊各自儲存，可隨時手動同步。",
-      "sync": "立即同步",
-      "pending": "同步中…",
-      "confirmTitle": "從官方版複製聊天記錄？",
-      "confirmBody": "僅複製已結束的一般任務中的提問和回覆，保留專案路徑。不會修改官方版或覆寫本機記錄。在這裡繼續的對話會略過。附件、登入資訊、金鑰和自動化設定不會同步。",
-      "done": "已新增 {{sessions}} 個任務、{{messages}} 則訊息。",
-      "current": "沒有新訊息。",
-      "skipped": "已略過 {{skipped}} 個在本機有變動的任務。",
-      "missing": "找不到此帳號的官方版記錄。請確認使用相同帳號或都處於本機模式。",
-      "busy": "資料庫忙碌中，請稍後重試。",
-      "unavailable": "請使用這台電腦的 CindyPro 獨立資料目錄。",
-      "failed": "同步未完成。請結束官方版後重試，並檢查可用空間。"
-    },
     "tabs": {
       "storage": "儲藏",
-      "customization": "自訂",
       "general": "通則",
       "appearance": "儀容",
       "billing": "耗用與計費",
@@ -4021,6 +4005,19 @@
       }
     },
     "sessionImport": {
+      "official": {
+        "name": "官方版 Cindy",
+        "pending": "{{messages}} 則新訊息",
+        "done": "已匯入 {{messages}} 則訊息",
+        "empty": "目前沒有可匯入的已結束任務。請在任務結束後重新掃描。",
+        "changed": "任務已變更或已在本機繼續，請重新掃描。",
+        "hint": "只匯入本機相同帳號已結束的任務，保留專案路徑。再次匯入只補充新訊息，略過已在 CindyPro 繼續的任務。",
+        "current": "沒有新訊息。",
+        "skipped": "已略過 {{skipped}} 個在本機有變動的任務。",
+        "missing": "找不到此帳號的官方版記錄。請確認使用相同帳號或都處於本機模式。",
+        "busy": "資料庫忙碌中，請稍後重試。",
+        "failed": "同步未完成。請結束官方版後重試，並檢查可用空間。"
+      },
       "title": "差事匯入",
       "description": "將他家 AI 程式設計工具之差事接入 Cindy，續而為之。唯讀原始記錄，不改分毫。",
       "rescan": "再察",

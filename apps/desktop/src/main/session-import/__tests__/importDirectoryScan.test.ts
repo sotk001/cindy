@@ -9,6 +9,7 @@ import { gitMarkers, inspectDirectory } from '../importDirectoryProcess';
 import { invalidateImportScan, scanImportSources } from '../scan';
 import type { SourceSession } from '../types';
 import { installImportRuntime } from '../sessionImportOwnership';
+import { installOfficialHistoryImport } from '../officialHistory';
 import * as desktopRuntime from '../sessionImportRuntime.desktop';
 
 installImportRuntime(desktopRuntime);
@@ -38,6 +39,19 @@ it.each(['\\\\server\\share', '\\\\?\\UNC\\server\\share', '\\\\?\\unc\\server\\
     expect([...gitMarkers(root + '\\repo', 'win32')]).toEqual([root + '\\repo\\.git', root + '\\.git']);
   },
 );
+
+it('includes pending official messages only for the task import page', async () => {
+  fixtures.sessions = [];
+  installOfficialHistoryImport(async () => ({
+    status: 'scanned', current: 2, skipped: 1,
+    candidates: [{ id: 's', title: 'Chat', cwd: null, createdAt: 1, updatedAt: 2, sizeBytes: 42, newMessages: 3, archived: false }],
+  }));
+  expect((await scanImportSources()).candidates).toEqual([]);
+  const result = await scanImportSources(false, true);
+  expect(result.officialHistory).toEqual({ status: 'scanned', current: 2, skipped: 1 });
+  expect(result.candidates).toMatchObject([{ key: 'cindy-official:s', newMessages: 3, hidden: null, dialogue: true }]);
+  expect((await scanImportSources()).candidates).toEqual([]);
+});
 
 it('distinguishes missing directories, ordinary repositories and linked worktrees on disk', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'cindy-directory-test-'));

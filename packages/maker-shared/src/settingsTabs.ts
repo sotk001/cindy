@@ -1,7 +1,4 @@
-import { CINDY_PRO_BUILD } from './brandIdentity.js';
-
 export type SettingsTab =
-  | 'customization'
   | 'general'
   | 'appearance'
   | 'billing'
@@ -29,7 +26,6 @@ export type SettingsTab =
   | 'storage';
 
 export const TAB_IDS = [
-  ...(CINDY_PRO_BUILD ? ['customization'] as const : []),
   'general',
   'appearance',
   'personalization',
@@ -55,7 +51,6 @@ export const TAB_IDS = [
 export type VisibleSettingsTab = (typeof TAB_IDS)[number];
 
 export const TAB_LABEL_KEY: Record<SettingsTab, string> = {
-  customization: 'settings.tabs.customization',
   general: 'settings.tabs.general',
   appearance: 'settings.tabs.appearance',
   billing: 'settings.tabs.billing',

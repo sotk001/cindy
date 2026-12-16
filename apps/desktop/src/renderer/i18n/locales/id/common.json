@@ -2154,24 +2154,8 @@
       "restored": "Pengaturan bawaan dipulihkan",
       "restoreFailed": "Gagal memulihkan pengaturan bawaan"
     },
-    "customization": {
-      "syncTitle": "Sinkronkan obrolan dari Cindy",
-      "hint": "Salin obrolan dari akun yang sama di PC ini ke CindyPro. Kedua aplikasi menyimpan salinan terpisah. Sinkronkan lagi untuk menambah pesan.",
-      "sync": "Sinkronkan",
-      "pending": "Menyinkronkan…",
-      "confirmTitle": "Salin obrolan Cindy?",
-      "confirmBody": "Salin pertanyaan, balasan, dan jalur proyek dari tugas biasa yang tidak berjalan. Riwayat tetap utuh. Obrolan yang dilanjutkan di sini, lampiran, data masuk, kunci, dan otomatisasi dilewati.",
-      "done": "{{sessions}} tugas dan {{messages}} pesan ditambahkan.",
-      "current": "Tidak ada pesan baru.",
-      "skipped": "{{skipped}} tugas yang berubah di sini dilewati.",
-      "missing": "Riwayat tidak ditemukan. Gunakan akun yang sama atau mode lokal di kedua aplikasi.",
-      "busy": "Basis data sibuk. Coba lagi nanti.",
-      "unavailable": "Gunakan profil CindyPro terpisah di PC ini.",
-      "failed": "Sinkronisasi gagal. Tutup Cindy, periksa ruang kosong, lalu coba lagi."
-    },
     "tabs": {
       "storage": "Ruang penyimpanan",
-      "customization": "Kustomisasi",
       "general": "Umum",
       "appearance": "Tampilan",
       "billing": "Penggunaan dan tagihan",
@@ -4056,6 +4040,19 @@
       }
     },
     "sessionImport": {
+      "official": {
+        "name": "Cindy (resmi)",
+        "pending": "Pesan baru: {{messages}}",
+        "done": "Pesan diimpor: {{messages}}",
+        "empty": "Belum ada tugas yang selesai. Pindai lagi setelah tugas selesai.",
+        "changed": "Tugas berubah atau dilanjutkan di sini. Pindai lagi.",
+        "hint": "Salin pertanyaan, balasan, dan jalur proyek dari tugas biasa yang tidak berjalan. Riwayat tetap utuh. Obrolan yang dilanjutkan di sini, lampiran, data masuk, kunci, dan otomatisasi dilewati.",
+        "current": "Tidak ada pesan baru.",
+        "skipped": "{{skipped}} tugas yang berubah di sini dilewati.",
+        "missing": "Riwayat tidak ditemukan. Gunakan akun yang sama atau mode lokal di kedua aplikasi.",
+        "busy": "Basis data sibuk. Coba lagi nanti.",
+        "failed": "Sinkronisasi gagal. Tutup Cindy, periksa ruang kosong, lalu coba lagi."
+      },
       "title": "Impor tugas",
       "description": "Bawa sesi dari alat coding AI lain ke Cindy dan lanjutkan di sini. Cindy hanya membaca catatan aslinya dan tidak mengubahnya.",
       "rescan": "Pindai lagi",

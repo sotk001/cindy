@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
+import { CINDY_PRO_BUILD } from '@cindy/maker-shared/brand-identity';
 import { toast } from '@/lib/toast';
 import { emitRefresh } from '@/lib/sessionsBus';
 import { Button } from '@/components/ui/button';
@@ -176,8 +177,9 @@ export function SessionImportSection() {
     setScanning(true);
     setScanFailed(false);
     try {
-      const result = await window.electronAPI.localDb.sessionImport.scan({ force });
-      cachedScan = result;
+      const includeOfficial = CINDY_PRO_BUILD && !window.electronAPI.hostClientMode && window.electronAPI.platform === 'win32';
+      const result = await window.electronAPI.localDb.sessionImport.scan({ force, includeOfficial });
+      cachedScan = result.officialHistory ? null : result;
       setScan(result);
       setSelected((prev) => {
         const keys = new Set(result.candidates.map((c) => c.key));
@@ -234,8 +236,9 @@ export function SessionImportSection() {
   const sourceCounts = useMemo(() => {
     const counts = new Map<ImportSourceId, number>();
     for (const c of listable) counts.set(c.source, (counts.get(c.source) ?? 0) + 1);
-    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  }, [listable]);
+    if (scan?.officialHistory && !counts.has('cindy-official')) counts.set('cindy-official', 0);
+    return [...counts.entries()].sort((a, b) => Number(b[0] === 'cindy-official') - Number(a[0] === 'cindy-official') || b[1] - a[1]);
+  }, [listable, scan]);
 
   const visible = useMemo(() => {
     const kw = query.trim().toLowerCase();
@@ -348,10 +351,15 @@ export function SessionImportSection() {
     );
   } else if (!scan) {
     body = scanFailed ? <ScanFailed onRetry={() => void runScan(true)} /> : <ScanningSkeleton />;
-  } else if (scan.candidates.length === 0 && !projectKey) {
+  } else if (scan.candidates.length === 0 && !projectKey && !scan.officialHistory) {
     body = <EmptyState onRescan={() => void runScan(true)} scanning={scanning} />;
   } else {
     const allState = checkStateOf(selectable, selected);
+    const official = source === 'cindy-official' || (source === 'all' && !listable.length) ? scan.officialHistory : undefined;
+    const noOfficialTasks = official && !listable.some(c => c.source === 'cindy-official');
+    const emptyMessage = noOfficialTasks && official.status === 'scanned'
+      ? t(official.current ? 'settings.sessionImport.official.current' : 'settings.sessionImport.official.empty')
+      : t(listable.length === 0 && scan.candidates.length > 0 ? 'settings.sessionImport.allHidden' : 'settings.sessionImport.noMatch');
     body = (
       <>
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--settings-input-border)] px-4 py-3">
@@ -396,12 +404,18 @@ export function SessionImportSection() {
           </div>
         </div>
 
+        {official && (
+          <div role="status" className="shrink-0 border-b border-[var(--settings-input-border)] px-4 py-2 text-12 leading-relaxed text-[var(--text-secondary)]">
+            {official.status === 'scanned'
+              ? t('settings.sessionImport.official.hint')
+              : t(`settings.sessionImport.official.${official.status}`)}
+            {official.skipped > 0 && <p>{t('settings.sessionImport.official.skipped', { skipped: official.skipped })}</p>}
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
           {groups.length === 0 ? (
             <div className="flex min-h-[160px] items-center justify-center px-6 py-10 text-13 text-[var(--text-secondary)]">
-              {listable.length === 0 && scan.candidates.length > 0
-                ? t('settings.sessionImport.allHidden')
-                : t('settings.sessionImport.noMatch')}
+              {emptyMessage}
             </div>
           ) : (
             <>
@@ -561,7 +575,7 @@ function SourceFilter({
       width="sm"
       options={[
         { value: 'all', label: t('settings.sessionImport.allSources'), endAdornment: count(total) },
-        ...options.map(([id, n]) => ({ value: id, label: IMPORT_SOURCE_NAMES[id], endAdornment: count(n) })),
+        ...options.map(([id, n]) => ({ value: id, label: id === 'cindy-official' ? t('settings.sessionImport.official.name') : IMPORT_SOURCE_NAMES[id], endAdornment: count(n) })),
       ]}
       onValueChange={(next) => onChange(next as ImportSourceId | 'all')}
     />
@@ -765,7 +779,7 @@ function ImportRow({ item, checked, onToggle }: { item: ImportCandidate; checked
         onChange={onToggle}
       />
       <span />
-      <Tip text={IMPORT_SOURCE_NAMES[item.source]}>
+      <Tip text={item.source === 'cindy-official' ? t('settings.sessionImport.official.name') : IMPORT_SOURCE_NAMES[item.source]}>
         <span className={cn('flex text-[var(--text-primary)]', disabled && 'opacity-40')}>
           <ImportSourceMark source={item.source} size={16} />
         </span>
@@ -776,7 +790,9 @@ function ImportRow({ item, checked, onToggle }: { item: ImportCandidate; checked
       >
         {title}
       </span>
-      <span className="whitespace-nowrap text-12 text-[var(--text-tertiary)]">{tag}</span>
+      <span className="whitespace-nowrap text-12 text-[var(--text-tertiary)]">
+        {[tag, item.newMessages ? t('settings.sessionImport.official.pending', { messages: item.newMessages }) : ''].filter(Boolean).join(' · ')}
+      </span>
       <time
         dateTime={isoOf(item.updatedAt)}
         title={formatSidebarTimeAbsolute(isoOf(item.updatedAt))}
@@ -1047,7 +1063,9 @@ function JobRow({
       : t('settings.sessionImport.result.missingDir');
   } else if (item.status === 'failed') {
     icon = <CircleX size={14} className="text-[var(--error-fg)]" aria-hidden />;
-    line = t(`settings.sessionImport.failure.${item.issue ?? 'read-failed'}`);
+    line = item.source === 'cindy-official' && item.issue === 'not-found'
+      ? t('settings.sessionImport.official.changed')
+      : t(`settings.sessionImport.failure.${item.issue ?? 'read-failed'}`);
   } else if (item.status === 'cancelled') {
     icon = <Minus size={14} className="text-[var(--text-tertiary)]" aria-hidden />;
     line = t('settings.sessionImport.result.cancelled');
@@ -1057,9 +1075,11 @@ function JobRow({
       item.harnessLabel
       || (item.harness && item.harness !== 'acp' ? HARNESS_LABEL[item.harness] : null)
       || 'Claude Code';
-    line = item.mode === 'native'
-      ? t('settings.sessionImport.result.readyNative', { harness })
-      : t('settings.sessionImport.result.readyHandoff', { harness });
+    line = item.source === 'cindy-official'
+      ? t('settings.sessionImport.official.done', { messages: item.messagesWritten })
+      : item.mode === 'native'
+        ? t('settings.sessionImport.result.readyNative', { harness })
+        : t('settings.sessionImport.result.readyHandoff', { harness });
   }
 
   const content = (

@@ -24,9 +24,7 @@ const MAX_KEYS = 400;
 const groupToken = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 16);
 
 function jobData(job: ImportJobView, supportsExtended: boolean) {
-  const items = supportsExtended
-    ? job.items
-    : job.items.filter((it) => LEGACY_MOBILE_SOURCES.has(it.source));
+  const items = job.items.filter((it) => it.source !== 'cindy-official' && (supportsExtended || LEGACY_MOBILE_SOURCES.has(it.source)));
   return {
     kind: 'job' as const,
     requestId: job.requestId,
@@ -106,7 +104,7 @@ export function createSessionImportRemoteProvider(): RemoteResourceProvider {
         captured.preSend();
         const requestId = id.slice('job:'.length);
         const job = requestId === 'latest' ? latestImportJob() : importJob(requestId);
-        const visibleJob = job && (supportsExtended || job.items.some((it) => LEGACY_MOBILE_SOURCES.has(it.source)))
+        const visibleJob = job && job.items.some((it) => it.source !== 'cindy-official' && (supportsExtended || LEGACY_MOBILE_SOURCES.has(it.source)))
           ? job
           : null;
         return resource(id, visibleJob ? jobData(visibleJob, supportsExtended) : { kind: 'job', requestId, status: 'missing', items: [] });

@@ -2119,24 +2119,8 @@
       "restored": "已恢复默认设置",
       "restoreFailed": "未能恢复默认设置"
     },
-    "customization": {
-      "syncTitle": "从官方版同步聊天",
-      "hint": "将本机 Cindy 中同一账号的聊天记录复制到 CindyPro。两边独立保存，可随时手动补同步。",
-      "sync": "立即同步",
-      "pending": "同步中…",
-      "confirmTitle": "从官方版复制聊天记录？",
-      "confirmBody": "只复制已结束的普通任务中的提问和回复，保留项目路径。不会修改官方版，也不会覆盖本地记录。已在此处继续的对话会跳过。附件、登录信息、密钥和自动化配置不参与同步。",
-      "done": "已新增 {{sessions}} 个任务、{{messages}} 条消息。",
-      "current": "没有可添加的新消息。",
-      "skipped": "已跳过 {{skipped}} 个在本地有变动的任务。",
-      "missing": "未找到此账号的官方版记录。请确认两个版本使用同一账号或都处于本地模式。",
-      "busy": "数据库正忙，请稍后重试。",
-      "unavailable": "请在这台电脑的 CindyPro 独立数据目录中使用同步。",
-      "failed": "同步未完成。请退出官方版后重试，并检查剩余空间。"
-    },
     "tabs": {
       "storage": "存储空间",
-      "customization": "定制",
       "general": "通用",
       "appearance": "外观",
       "billing": "用量和计费",
@@ -4021,6 +4005,19 @@
       }
     },
     "sessionImport": {
+      "official": {
+        "name": "官方版 Cindy",
+        "pending": "{{messages}} 条新消息",
+        "done": "已导入 {{messages}} 条消息",
+        "empty": "暂时没有可导入的已结束任务。运行中的任务结束后可重新扫描。",
+        "changed": "任务已变化或已在本地继续，请重新扫描。",
+        "hint": "仅从本机同账号的官方版导入已结束的任务，保留项目路径。再次导入只补充新消息，跳过已在 CindyPro 继续的任务。",
+        "current": "没有可添加的新消息。",
+        "skipped": "已跳过 {{skipped}} 个在本地有变动的任务。",
+        "missing": "未找到此账号的官方版记录。请确认两个版本使用同一账号或都处于本地模式。",
+        "busy": "数据库正忙，请稍后重试。",
+        "failed": "同步未完成。请退出官方版后重试，并检查剩余空间。"
+      },
       "title": "任务导入",
       "description": "把其他 AI 编程工具里的任务接到 Cindy 接着做。只读取原记录，不会改动它们。",
       "rescan": "重新扫描",

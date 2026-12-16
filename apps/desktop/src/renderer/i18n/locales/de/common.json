@@ -2157,24 +2157,8 @@
       "restored": "Standardeinstellungen wiederhergestellt",
       "restoreFailed": "Standardeinstellungen konnten nicht wiederhergestellt werden."
     },
-    "customization": {
-      "syncTitle": "Chats von Cindy synchronisieren",
-      "hint": "Chats desselben Kontos auf diesem PC nach CindyPro kopieren. Beide Apps speichern getrennt. Erneut synchronisieren, um neue Nachrichten hinzuzufügen.",
-      "sync": "Synchronisieren",
-      "pending": "Wird synchronisiert…",
-      "confirmTitle": "Chats aus Cindy kopieren?",
-      "confirmBody": "Fragen, Antworten und Projektpfade aus inaktiven Desktopaufgaben kopieren. Beide Verläufe bleiben erhalten. Hier fortgesetzte Chats, Anhänge, Anmeldedaten, Schlüssel und Automatisierungen werden übersprungen.",
-      "done": "{{sessions}} Aufgaben und {{messages}} Nachrichten hinzugefügt.",
-      "current": "Keine neuen Nachrichten.",
-      "skipped": "{{skipped}} lokal geänderte Aufgaben übersprungen.",
-      "missing": "Kein Verlauf gefunden. In beiden Apps dasselbe Konto oder den lokalen Modus verwenden.",
-      "busy": "Datenbank belegt. Später erneut versuchen.",
-      "unavailable": "Das separate CindyPro-Profil auf diesem PC verwenden.",
-      "failed": "Synchronisierung fehlgeschlagen. Cindy schließen, Speicherplatz prüfen und erneut versuchen."
-    },
     "tabs": {
       "storage": "Speicher",
-      "customization": "Anpassung",
       "general": "Allgemein",
       "appearance": "Darstellung",
       "billing": "Nutzung und Abrechnung",
@@ -4059,6 +4043,19 @@
       }
     },
     "sessionImport": {
+      "official": {
+        "name": "Cindy (offiziell)",
+        "pending": "Neue Nachrichten: {{messages}}",
+        "done": "Importierte Nachrichten: {{messages}}",
+        "empty": "Keine abgeschlossenen Aufgaben verfügbar. Nach dem Abschluss erneut suchen.",
+        "changed": "Die Aufgabe wurde geändert oder lokal fortgesetzt. Erneut suchen.",
+        "hint": "Fragen, Antworten und Projektpfade aus inaktiven Desktopaufgaben kopieren. Beide Verläufe bleiben erhalten. Hier fortgesetzte Chats, Anhänge, Anmeldedaten, Schlüssel und Automatisierungen werden übersprungen.",
+        "current": "Keine neuen Nachrichten.",
+        "skipped": "{{skipped}} lokal geänderte Aufgaben übersprungen.",
+        "missing": "Kein Verlauf gefunden. In beiden Apps dasselbe Konto oder den lokalen Modus verwenden.",
+        "busy": "Datenbank belegt. Später erneut versuchen.",
+        "failed": "Synchronisierung fehlgeschlagen. Cindy schließen, Speicherplatz prüfen und erneut versuchen."
+      },
       "title": "Aufgabenimport",
       "description": "Sitzungen aus anderen KI-Programmierwerkzeugen in Cindy übernehmen und weiterarbeiten. Cindy liest die Originale nur und verändert sie nicht.",
       "rescan": "Erneut suchen",

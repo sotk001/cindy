@@ -18,7 +18,6 @@ import {
   Palette,
   Plug,
   Settings2,
-  SlidersHorizontal,
   Sparkles,
   Wrench,
   Users,
@@ -66,7 +65,6 @@ function AgentIslandNavIcon({
 type SettingsNavIcon = ComponentType<LucideProps>;
 
 const TAB_ICON: Record<VisibleSettingsTab, SettingsNavIcon> = {
-  customization: SlidersHorizontal,
   general: Settings2,
   appearance: Palette,
   billing: CircleDollarSign,

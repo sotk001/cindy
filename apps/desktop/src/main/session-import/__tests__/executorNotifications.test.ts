@@ -2,6 +2,7 @@ import path from 'node:path';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { installImportRuntime } from '../sessionImportOwnership';
+import { installOfficialHistoryImport } from '../officialHistory';
 import * as desktopRuntime from '../sessionImportRuntime.desktop';
 
 installImportRuntime(desktopRuntime);
@@ -125,6 +126,25 @@ function notifications() {
 }
 
 describe('import completion notifications without an import page', () => {
+  it('requires local selection and reports actual new messages in a mixed import', async () => {
+    const handler = vi.fn(async () => ({ status: 'done' as const, sessions: 0, messages: 3, skipped: 0 }));
+    installOfficialHistoryImport(handler);
+    const key = 'cindy-official:chat';
+    h.sources.set(key, {
+      source: 'cindy-official', sourceSessionId: 'chat', title: 'Chat', cwd: null, dialogue: true,
+      createdAt: 1, updatedAt: 2, archived: false, sizeBytes: 10, locator: 'chat',
+    });
+    await expect(startImport([key])).rejects.toThrow('local task import');
+    expect(handler).not.toHaveBeenCalled();
+    const done = deferred(); h.settled = done.resolve;
+    const job = await startImport([key, source('external')], { allowOfficial: true });
+    await done.promise;
+    expect(handler).toHaveBeenCalledWith({ action: 'import', sessionId: 'chat' });
+    expect(job.items[0]).toMatchObject({ status: 'ready', messagesWritten: 3, sessionId: 'cindypro-in-chat' });
+    expect(job.items[1]?.status).toBe('ready');
+    expect(notifications()).toHaveLength(1);
+  });
+
   it('notifies once after a batch with ready and missing-directory tasks becomes visible', async () => {
     const done = deferred(); h.settled = done.resolve;
     const job = await startImport([source('ready'), source('needs-folder', true)]);

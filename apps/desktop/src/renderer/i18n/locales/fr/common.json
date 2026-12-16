@@ -2205,24 +2205,8 @@
       "restored": "Paramètres par défaut rétablis",
       "restoreFailed": "Impossible de rétablir les valeurs par défaut."
     },
-    "customization": {
-      "syncTitle": "Synchroniser les discussions de Cindy",
-      "hint": "Copier les discussions du même compte sur ce PC dans CindyPro. Les historiques restent séparés. Relancez la synchronisation pour ajouter des messages.",
-      "sync": "Synchroniser",
-      "pending": "Synchronisation…",
-      "confirmTitle": "Copier les discussions de Cindy ?",
-      "confirmBody": "Copie les questions, réponses et chemins des projets des tâches inactives. Les deux historiques sont conservés. Les discussions poursuivies ici, pièces jointes, identifiants, clés et automatisations sont exclus.",
-      "done": "Ajout de {{sessions}} tâches et {{messages}} messages.",
-      "current": "Aucun nouveau message.",
-      "skipped": "{{skipped}} tâches modifiées ici ont été ignorées.",
-      "missing": "Aucun historique. Utilisez le même compte ou le mode local dans les deux applications.",
-      "busy": "Base de données occupée. Réessayez plus tard.",
-      "unavailable": "Utilisez le profil distinct de CindyPro sur ce PC.",
-      "failed": "Échec de la synchronisation. Fermez Cindy, vérifiez l’espace libre et réessayez."
-    },
     "tabs": {
       "storage": "Stockage",
-      "customization": "Personnalisation",
       "general": "Général",
       "appearance": "Apparence",
       "billing": "Facturation",
@@ -4107,6 +4091,19 @@
       }
     },
     "sessionImport": {
+      "official": {
+        "name": "Cindy (officiel)",
+        "pending": "Nouveaux messages : {{messages}}",
+        "done": "Messages importés : {{messages}}",
+        "empty": "Aucune tâche terminée disponible. Relancez la recherche après la fin des tâches.",
+        "changed": "Cette tâche a changé ou a été poursuivie ici. Relancez la recherche.",
+        "hint": "Copie les questions, réponses et chemins des projets des tâches inactives. Les deux historiques sont conservés. Les discussions poursuivies ici, pièces jointes, identifiants, clés et automatisations sont exclus.",
+        "current": "Aucun nouveau message.",
+        "skipped": "{{skipped}} tâches modifiées ici ont été ignorées.",
+        "missing": "Aucun historique. Utilisez le même compte ou le mode local dans les deux applications.",
+        "busy": "Base de données occupée. Réessayez plus tard.",
+        "failed": "Échec de la synchronisation. Fermez Cindy, vérifiez l’espace libre et réessayez."
+      },
       "title": "Import de tâches",
       "description": "Importez dans Cindy des sessions provenant d’autres outils de programmation avec IA et poursuivez votre travail. Cindy lit les originaux sans jamais les modifier.",
       "rescan": "Rechercher à nouveau",

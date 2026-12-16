@@ -16,7 +16,7 @@ function profile(appData: string, app: string) {
   db.exec(`
     CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, working_dir TEXT, project_dir TEXT,
       workspace_kind TEXT DEFAULT 'project', model TEXT DEFAULT 'example', agent_kind TEXT DEFAULT 'cc',
-      source TEXT DEFAULT 'desktop', status TEXT DEFAULT 'active', active_turn_started_at INTEGER,
+      source TEXT DEFAULT 'desktop', status TEXT DEFAULT 'active', active_turn_started_at INTEGER, last_turn_ended_at INTEGER,
       orca_role TEXT, parent_session_id TEXT, permission_mode TEXT, sdk_session_id TEXT, archived_at INTEGER,
       created_at INTEGER DEFAULT 1, updated_at INTEGER DEFAULT 1, user_send_at INTEGER, hidden_at INTEGER,
       cleared_at INTEGER, list_preview TEXT, list_preview_role TEXT, list_message_count INTEGER);
@@ -42,7 +42,7 @@ it.runIf(supportsBundledSqliteVec)('imports a chat from schema 178 into 179 thro
     }
     databases[0].exec(`INSERT INTO sessions (id,title,created_at,updated_at) VALUES ('chat','Test',1,1);
       INSERT INTO messages (id,client_id,session_id,role,content,created_at) VALUES ('m','c','chat','user','hello',1)`);
-    expect(tx(databases[1], { name: 'officialHistory.sync', args: { appData, ownerId: 'local-v1' } }))
+    expect(tx(databases[1], { name: 'officialHistory.sync', args: { appData, ownerId: 'local-v1', action: 'import', sessionId: 'chat' } }))
       .toEqual({ status: 'done', sessions: 1, messages: 1, skipped: 0 });
   } finally {
     databases.forEach(db => db.close());
@@ -54,7 +54,8 @@ describe('CindyPro local history import', () => {
   let appData: string;
   let source: Database.Database;
   let target: Database.Database;
-  const run = (ownerId = 'local-v1') => syncOfficialHistory(target, { appData, ownerId }, fs, path);
+  const run = (ownerId = 'local-v1') => syncOfficialHistory(target, { appData, ownerId, action: 'import', sessionId: 'a' }, fs, path);
+  const scan = () => syncOfficialHistory(target, { appData, ownerId: 'local-v1', action: 'scan' }, fs, path);
   const count = () => target.prepare('SELECT COUNT(*) FROM messages').pluck().get();
   const append = () => source.exec("INSERT INTO messages(id,client_id,session_id,role,content) VALUES('3','3','a','assistant','new')");
 
@@ -89,11 +90,39 @@ describe('CindyPro local history import', () => {
     expect(count()).toBe(3);
   });
 
+  it('syncs completed turns with retained start times and waits for the next turn to end', () => {
+    source.exec('UPDATE sessions SET active_turn_started_at=10, last_turn_ended_at=20');
+    expect(run()).toEqual({ status: 'done', sessions: 1, messages: 2, skipped: 0 });
+    source.exec('UPDATE sessions SET active_turn_started_at=30');
+    append();
+    expect(run()).toMatchObject({ sessions: 0, messages: 0 });
+    source.exec('UPDATE sessions SET last_turn_ended_at=30');
+    expect(run()).toMatchObject({ sessions: 0, messages: 1 });
+    expect(run()).toMatchObject({ sessions: 0, messages: 0 });
+    expect(count()).toBe(3);
+  });
+
+  it('lists only pending messages and copies only the selected task', () => {
+    source.exec(`INSERT INTO sessions(id,title) VALUES('b','Two');
+      INSERT INTO messages(id,client_id,session_id,role,content) VALUES ('5','5','b','user','other');`);
+    expect(scan()).toMatchObject({ status: 'scanned', candidates: [
+      { id: 'a', newMessages: 2, sizeBytes: 10 }, { id: 'b', newMessages: 1 },
+    ] });
+    expect(count()).toBe(0);
+    expect(run()).toMatchObject({ sessions: 1, messages: 2 });
+    expect(scan()).toMatchObject({ current: 1, candidates: [{ id: 'b' }] });
+    append();
+    expect(scan()).toMatchObject({ candidates: [{ id: 'a', newMessages: 1 }, { id: 'b' }] });
+    expect(run()).toMatchObject({ sessions: 0, messages: 1 });
+    expect(count()).toBe(3);
+  });
+
   it('does not mix two branches of a continued chat', () => {
     run();
     target.exec("INSERT INTO messages(id,client_id,session_id,role,content) SELECT 'mine','mine',id,'user','local' FROM sessions");
     append();
     expect(run()).toEqual({ status: 'done', sessions: 0, messages: 0, skipped: 1 });
+    expect(scan()).toMatchObject({ status: 'scanned', candidates: [], skipped: 1 });
     expect(count()).toBe(3);
   });
 
@@ -107,7 +136,7 @@ describe('CindyPro local history import', () => {
   it('rejects a different owner, wrong target profile and missing source', () => {
     expect(run('other')).toEqual({ status: 'unavailable' });
     expect(run('../local-v1')).toEqual({ status: 'unavailable' });
-    expect(syncOfficialHistory(source, { appData, ownerId: 'local-v1' }, fs, path)).toEqual({ status: 'unavailable' });
+    expect(syncOfficialHistory(source, { appData, ownerId: 'local-v1', action: 'scan' }, fs, path)).toEqual({ status: 'unavailable' });
     source.close();
     fs.renameSync(path.join(appData, 'Cindy'), path.join(appData, 'other'));
     expect(run()).toEqual({ status: 'missing' });

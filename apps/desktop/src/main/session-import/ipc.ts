@@ -1,6 +1,8 @@
 import { ipcMain } from 'electron';
 
 import { throwIpcError } from '../utils/ipcValidate.js';
+import { assertTrustedAppRendererEvent } from '../security/trustedAppRenderer.js';
+import { isOfficialHistoryKey } from './officialHistory.js';
 import {
   cancelImport,
   importJob,
@@ -32,13 +34,18 @@ export function registerSessionImportIpc(): void {
   invalidateImportScan();
   registerSessionImportRemoteResource();
 
-  ipcMain.handle('local-db:session-import:scan', async (_e, request?: { force?: unknown }): Promise<ImportScanResult> => {
+  ipcMain.handle('local-db:session-import:scan', async (event, request?: { force?: unknown; includeOfficial?: unknown }): Promise<ImportScanResult> => {
+    const official = request?.includeOfficial === true;
+    if (official) assertTrustedAppRendererEvent(event);
     beginImportRecovery();
-    return scanImportSources(request?.force === true);
+    return scanImportSources(request?.force === true, official);
   });
 
-  ipcMain.handle('local-db:session-import:start', async (_e, request: unknown): Promise<ImportJobView> => {
-    return startImport(keysOf(request));
+  ipcMain.handle('local-db:session-import:start', async (event, request: unknown): Promise<ImportJobView> => {
+    const keys = keysOf(request);
+    const official = keys.some(isOfficialHistoryKey);
+    if (official) assertTrustedAppRendererEvent(event);
+    return startImport(keys, { allowOfficial: official });
   });
 
   ipcMain.handle('local-db:session-import:status', async (_e, request?: { requestId?: unknown }): Promise<ImportJobView | null> => {

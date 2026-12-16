@@ -5766,7 +5766,6 @@ interface ElectronAPI {
       onChanged: (callback: () => void) => () => void;
     };
     maintenance: {
-      syncOfficialHistory: () => Promise<import('../shared/officialHistorySync').OfficialHistorySyncResult>;
       scan: (
         input: import('../shared/localDbMaintenance').DbSlimmingScanInput,
       ) => Promise<import('../shared/localDbMaintenance').DbSlimmingScanResult>;
@@ -6169,7 +6168,7 @@ interface ElectronAPI {
       onChanged: (cb: () => void) => () => void;
     };
     sessionImport: {
-      scan: (request?: { force?: boolean }) => Promise<import('../shared/sessionImport').ImportScanResult>;
+      scan: (request?: { force?: boolean; includeOfficial?: boolean }) => Promise<import('../shared/sessionImport').ImportScanResult>;
       start: (keys: string[]) => Promise<import('../shared/sessionImport').ImportJobView>;
       status: (requestId?: string) => Promise<import('../shared/sessionImport').ImportJobView | null>;
       cancel: (requestId: string) => Promise<boolean>;

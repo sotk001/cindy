@@ -10,6 +10,7 @@ import { createLogger } from '../logger.js';
 import { defaultClassifyEnv, groupFor, hiddenCategoryFor, type ClassifyEnv } from './classify.js';
 import { scanCandidateDirectories } from './scanCandidateDirectories.js';
 import { SOURCE_ADAPTERS } from './sources/index.js';
+import { isOfficialHistoryKey, scanOfficialHistory } from './officialHistory.js';
 import { isTimestampTitle } from './sources/common.js';
 import type { ImportCandidate, ImportScanResult, ImportSourceId, SourceSession } from './types.js';
 
@@ -76,8 +77,8 @@ export function invalidateImportScan(): void {
   cached = null;
 }
 
-function scope(): string {
-  return JSON.stringify([activeOwnerScopeKey(), getCurrentDbClientUserId(), getCurrentDbClientSnapshot()?.clientEpoch]);
+function scope(official = false): string {
+  return JSON.stringify([activeOwnerScopeKey(), getCurrentDbClientUserId(), getCurrentDbClientSnapshot()?.clientEpoch, official]);
 }
 
 export async function readExistingKeysFromDb(
@@ -209,7 +210,8 @@ export function mergeScannedSessions(params: {
       return;
     }
     const isDeletedCindyNative = existing.nativeDeleted.has(key);
-    const hidden = s.ranByCindy || isDeletedCindyNative ? 'cindy' : hiddenCategoryFor(s.cwd, env);
+    const hidden = s.source === 'cindy-official' ? null
+      : s.ranByCindy || isDeletedCindyNative ? 'cindy' : hiddenCategoryFor(s.cwd, env);
     if (hidden) hiddenCounts[hidden] += 1;
     const group = groupFor(s.cwd, s.dialogue === true, env);
     const candidate: ImportCandidate = {
@@ -222,6 +224,7 @@ export function mergeScannedSessions(params: {
       updatedAt: s.updatedAt,
       archived: s.archived,
       sizeBytes: s.sizeBytes,
+      ...(s.newMessages ? { newMessages: s.newMessages } : {}),
       missingDir: false,
       hidden,
       unsupportedVersion: s.unsupportedVersion ?? null,
@@ -297,12 +300,12 @@ export function mergeScannedSessions(params: {
   return { result, sessions, imported };
 }
 
-async function runScan(scopeKey: string, force: boolean): Promise<ScanSnapshot> {
+async function runScan(scopeKey: string, force: boolean, official: boolean): Promise<ScanSnapshot> {
   const startedAt = Date.now();
   const paths = importRuntime().scanPaths();
   const env = defaultClassifyEnv({ appDataDir: paths.appData, dialogueRoots: paths.dialogues });
   const ctx = { homeDir: paths.homeDir ?? os.homedir(), cindyUserDataDir: paths.userData };
-  const [settled, existing] = await Promise.all([
+  const [settled, existing, history] = await Promise.all([
     Promise.all((importExecution.getStore()?.sources ?? SOURCE_ADAPTERS).map(async (adapter) => {
       try {
         return { adapter, result: await adapter.list(ctx), error: null as string | null };
@@ -310,9 +313,17 @@ async function runScan(scopeKey: string, force: boolean): Promise<ScanSnapshot> 
         return { adapter, result: null, error: err instanceof Error ? err.message : String(err) };
       }
     })),
-    readExistingKeys(scopeKey),
+    readExistingKeys(scope()),
+    official ? scanOfficialHistory().catch(() => ({
+      summary: { status: 'failed' as const, skipped: 0, current: 0 }, sessions: [],
+    })) : null,
   ]);
-  const { result, sessions, imported } = mergeScannedSessions({ settled, existing, env });
+  const sources: Parameters<typeof mergeScannedSessions>[0]['settled'] = [...settled];
+  if (history?.summary) {
+    sources.push({ adapter: { id: 'cindy-official', label: 'Cindy' }, result: { sessions: history.sessions, internalCount: 0 }, error: null });
+  }
+  const { result, sessions, imported } = mergeScannedSessions({ settled: sources, existing, env });
+  if (history?.summary) result.officialHistory = history.summary;
   await scanCandidateDirectories(result.candidates, env, force);
   log.info('session import scan complete', {
     ms: Date.now() - startedAt,
@@ -323,22 +334,22 @@ async function runScan(scopeKey: string, force: boolean): Promise<ScanSnapshot> 
   return { scope: scopeKey, expiresAt: Date.now() + CACHE_TTL_MS, result, sessions, imported };
 }
 
-async function snapshot(force: boolean): Promise<ScanSnapshot> {
-  const s = scope();
+async function snapshot(force: boolean, official = false): Promise<ScanSnapshot> {
+  const s = scope(official);
   importExecution.getStore()?.preSend();
   if (!force && cached && cached.scope === s && cached.expiresAt > Date.now()) return cached;
   if (inFlight?.scope === s) {
     const active = inFlight;
     const snapshotResult = await active.promise;
-    if (force && !active.force && scope() === s && snapshotResult.result.candidates.some(c => c.missingDir === null)) {
-      return snapshot(true);
+    if (force && !active.force && scope(official) === s && snapshotResult.result.candidates.some(c => c.missingDir === null)) {
+      return snapshot(true, official);
     }
-    if (s !== scope()) throw Error('account changed during import scan');
+    if (s !== scope(official)) throw Error('account changed during import scan');
     importExecution.getStore()?.preSend();
     return snapshotResult;
   }
-  const promise = runScan(s, force).then((snap) => {
-    if (scope() !== s) throw Error('account changed during import scan');
+  const promise = runScan(s, force, official).then((snap) => {
+    if (scope(official) !== s) throw Error('account changed during import scan');
     importExecution.getStore()?.preSend();
     cached = snap;
     return snap;
@@ -349,9 +360,9 @@ async function snapshot(force: boolean): Promise<ScanSnapshot> {
   return promise;
 }
 
-export async function scanImportSources(force = false): Promise<ImportScanResult> {
+export async function scanImportSources(force = false, includeOfficial = false): Promise<ImportScanResult> {
   const owner = scope();
-  const snap = await snapshot(force);
+  const snap = await snapshot(force, includeOfficial && !importExecution.getStore());
   if (scope() !== owner) throw Error('account changed during import scan');
   importExecution.getStore()?.preSend();
   return snap.result;
@@ -363,8 +374,9 @@ export async function resolveSourceSessions(
 ): Promise<Map<string, SourceSession>> {
   const usable = (snap: ScanSnapshot, k: string) =>
     snap.sessions.has(k) && (options.includeImported === true || !snap.imported.has(k));
-  let snap = await snapshot(false);
-  if (keys.some((k) => !usable(snap, k))) snap = await snapshot(true);
+  const official = keys.some(isOfficialHistoryKey) && !importExecution.getStore();
+  let snap = await snapshot(false, official);
+  if (keys.some((k) => !usable(snap, k))) snap = await snapshot(true, official);
   const out = new Map<string, SourceSession>();
   for (const k of keys) {
     const s = snap.sessions.get(k);

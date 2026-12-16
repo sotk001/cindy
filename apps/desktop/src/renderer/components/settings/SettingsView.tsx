@@ -1,5 +1,4 @@
 import { generalSettings } from './GeneralSettings.settings-search';
-import { CustomizationSection } from './CustomizationSection';
 import { billingSettings } from './BillingSettings.settings-search';
 import { usageHistorySettings } from './usage/UsageHistorySection.settings-search';
 import { appearanceSettings } from './AppearanceSection.settings-search';
@@ -204,7 +203,7 @@ function SettingsViewContent() {
     if (raw === 'feishu-bot' || raw === 'slack-bot') return 'im-bot';
     if (raw === 'tina') return 'im-bot';
     if (raw === 'task-management') return 'storage';
-    if (raw === 'customization' && window.electronAPI.hostClientMode) return 'general';
+    if (raw === 'customization') return 'import';
     if (raw === 'billing' && !canAccessBilling) return 'general';
     if (raw === 'usage' && !canAccessUsage) return 'general';
     if (raw === 'agent-island' && !isMac) return 'general';
@@ -414,7 +413,6 @@ function SettingsViewContent() {
     () =>
       TAB_IDS.filter(
         (tabId) =>
-          (tabId !== 'customization' || !window.electronAPI.hostClientMode) &&
           (isMac || tabId !== 'agent-island') &&
           (canAccessBilling || tabId !== 'billing') &&
           (canAccessUsage || tabId !== 'usage'),
@@ -533,7 +531,6 @@ function SettingsViewContent() {
               activeTab === 'ghosts' && 'max-w-none px-0',
             )}
           >
-            {activeTab === 'customization' && <CustomizationSection />}
             {activeTab === 'general' && (
               <div
                 role="tabpanel"

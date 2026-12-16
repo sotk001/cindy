@@ -26,6 +26,7 @@ export interface SourceSession {
   updatedAt: number;
   archived: boolean;
   sizeBytes: number;
+  newMessages?: number;
   locator: string;
   dialogue?: boolean;
   unsupportedVersion?: string;

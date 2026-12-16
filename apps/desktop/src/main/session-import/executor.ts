@@ -18,6 +18,7 @@ import { checkImportDirectory } from './checkImportDirectory.js';
 import { buildImportHandoffMarker } from './handoff.js';
 import { invalidateImportScan, resolveSourceSessions } from './scan.js';
 import { adapterFor } from './sources/index.js';
+import { importOfficialHistory, isOfficialHistoryKey } from './officialHistory.js';
 import type {
   ImportItemIssue,
   ImportItemView,
@@ -258,6 +259,34 @@ async function importOne(
   checkDirectory: (cwd: string) => Promise<boolean | null>,
 ): Promise<void> {
   const item = itemView(job, key);
+  if (source.source === 'cindy-official') {
+    item.status = 'running';
+    item.step = 'copy';
+    emit(job);
+    try {
+      job.request.preSend();
+      const result = await importOfficialHistory(source.sourceSessionId);
+      job.request.preSend();
+      if (result?.status === 'done' && result.messages > 0) {
+        item.status = 'ready';
+        item.sessionId = 'cindypro-in-' + source.sourceSessionId;
+        item.messagesWritten = result.messages;
+        item.issue = null;
+      } else {
+        item.status = 'failed';
+        item.issue = result?.status === 'done' ? 'not-found' : 'read-failed';
+      }
+    } catch (error) {
+      if (error instanceof ImportAdmissionError || !importAdmitted(job)) throw error;
+      item.status = 'failed';
+      item.issue = 'read-failed';
+    } finally {
+      item.step = null;
+      persist(job);
+      emit(job);
+    }
+    return;
+  }
   const adapter = adapterFor(source.source);
   if (!adapter) {
     Object.assign(item, { status: 'failed', issue: 'read-failed' });
@@ -518,7 +547,10 @@ async function runJob(job: Job): Promise<void> {
   });
 }
 
-export async function startImport(keys: string[]): Promise<ImportJobView> {
+export async function startImport(keys: string[], options: { allowOfficial?: boolean } = {}): Promise<ImportJobView> {
+  if (keys.some(isOfficialHistoryKey) && (!options.allowOfficial || importExecution.getStore())) {
+    throw new ImportAdmissionError('Official history is only available from local task import');
+  }
   const request = captureImportRequest();
   const scope = JSON.stringify([request.owner, request.epoch]);
   const reservedKeys = reservations.get(scope) ?? new Set<string>();
