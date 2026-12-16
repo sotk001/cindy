@@ -5044,6 +5044,7 @@
           "cancel": "罷"
         }
       },
+      "addCustom": "增自定",
       "addProvider": "增供方",
       "detail": {
         "singleAgentNote": "唯支援 {{agent}}",

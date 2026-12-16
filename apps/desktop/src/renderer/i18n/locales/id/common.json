@@ -5092,6 +5092,7 @@
           "cancel": "Batal"
         }
       },
+      "addCustom": "Tambah khusus",
       "addProvider": "Tambah penyedia",
       "detail": {
         "singleAgentNote": "Hanya {{agent}}",

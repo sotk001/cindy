@@ -5044,6 +5044,7 @@
           "cancel": "取消"
         }
       },
+      "addCustom": "新增自訂",
       "addProvider": "新增供應商",
       "detail": {
         "singleAgentNote": "僅支援 {{agent}}",

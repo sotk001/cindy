@@ -5183,6 +5183,7 @@
           "cancel": "Annuler"
         }
       },
+      "addCustom": "Ajouter un personnalisé",
       "addProvider": "Ajouter un fournisseur",
       "detail": {
         "singleAgentNote": "{{agent}} uniquement",

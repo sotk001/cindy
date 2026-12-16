@@ -5044,6 +5044,7 @@
           "cancel": "取消"
         }
       },
+      "addCustom": "添加自定义",
       "addProvider": "添加供应商",
       "detail": {
         "singleAgentNote": "仅支持 {{agent}}",

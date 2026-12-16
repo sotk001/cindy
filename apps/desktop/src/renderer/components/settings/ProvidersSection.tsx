@@ -684,6 +684,25 @@ function ProviderProxyMenu({ provider }: { provider: ProviderView }) {
   );
 }
 
+type ProviderHeaderAction = { label: string; onClick: () => void; disabled?: boolean };
+
+function ProviderShortcut({ action, icon }: { action: ProviderHeaderAction; icon: ReactNode }) {
+  return (
+    <Tip text={action.label}>
+      <button
+        type="button"
+        data-settings-search-action="Edit or duplicate this provider connection"
+        aria-label={action.label}
+        disabled={action.disabled}
+        onClick={action.onClick}
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--text-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+      >
+        {icon}
+      </button>
+    </Tip>
+  );
+}
+
 function DetailHeader({
   children,
   icon,
@@ -693,6 +712,7 @@ function DetailHeader({
   status,
   primaryAction,
   editAction,
+  duplicateAction,
   deleteAction,
   provider,
   detail,
@@ -707,8 +727,9 @@ function DetailHeader({
   identityBadge?: ReactNode;
   subtitle: string;
   status?: { kind: 'connected' | 'reconnect-required' | 'neutral'; label?: string };
-  primaryAction?: { label: string; onClick: () => void; disabled?: boolean };
-  editAction?: { label: string; onClick: () => void; disabled?: boolean };
+  primaryAction?: ProviderHeaderAction;
+  editAction?: ProviderHeaderAction;
+  duplicateAction?: ProviderHeaderAction;
   deleteAction?: { label: string; onClick: () => void };
   provider?: ProviderView;
   detail?: ReactNode;
@@ -862,6 +883,12 @@ function DetailHeader({
         </>}
         usageStatus={taskHeader.usageStatus}
         overflowMenu={(collapsed) => <>
+            {showEdit && editAction && (
+              <div className="flex items-center gap-0.5">
+                <ProviderShortcut action={editAction} icon={<Pencil size={16} />} />
+                {duplicateAction && <ProviderShortcut action={duplicateAction} icon={<Copy size={16} />} />}
+              </div>
+            )}
             {provider && (hasMenuActions || taskHeader.menuItem(collapsed)) && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -901,6 +928,12 @@ function DetailHeader({
                     <DropdownMenuItem onClick={editAction.onClick} disabled={editAction.disabled}>
                       <Pencil size={18} className="mr-2.5" />
                       {editAction.label}
+                    </DropdownMenuItem>
+                  )}
+                  {duplicateAction && (
+                    <DropdownMenuItem onClick={duplicateAction.onClick} disabled={duplicateAction.disabled}>
+                      <Copy size={18} className="mr-2.5" />
+                      {duplicateAction.label}
                     </DropdownMenuItem>
                   )}
                   {menuItems}
@@ -1578,14 +1611,14 @@ function GenericOAuthHeader({
   provider,
   onChanged,
   onEdit,
-  menuItems,
+  duplicateAction,
   onDelete,
 }: {
   children?: ReactNode;
   provider: ProviderView;
   onChanged: () => void;
   onEdit?: () => void;
-  menuItems?: ReactNode;
+  duplicateAction?: ProviderHeaderAction;
   onDelete?: () => void;
 }) {
   const { api: pageApi, hooks: pageHooks, can } = useProvidersPageSource();
@@ -1745,7 +1778,7 @@ function GenericOAuthHeader({
       }
       status={status}
       primaryAction={(connected && !reconnectRequired ? can('disconnect') : can('setup')) ? primaryAction : undefined}
-      menuItems={menuItems}
+      duplicateAction={duplicateAction && { ...duplicateAction, disabled: busy || loggingIn || duplicateAction.disabled }}
       editAction={
         onEdit
           ? {
@@ -2347,12 +2380,9 @@ function CustomProviderHeader({
   };
   const isOAuth =
     provider.auth.method === 'oauth' && (!!provider.auth.oauth || !!provider.auth.native);
-  const duplicateItem = onDuplicate && can('setup') && !provider.auth.native && (
-    <DropdownMenuItem onClick={onDuplicate} disabled={disconnecting}>
-      <Copy size={18} className="mr-2.5" />
-      {t('settings.providers.custom.quickCopy')}
-    </DropdownMenuItem>
-  );
+  const duplicateAction = onDuplicate && can('setup') && !provider.auth.native
+    ? { label: t('settings.providers.custom.quickCopy'), onClick: onDuplicate, disabled: disconnecting }
+    : undefined;
   if (isOAuth)
     return (
       <GenericOAuthHeader
@@ -2361,7 +2391,7 @@ function CustomProviderHeader({
         provider={provider}
         onChanged={onChanged}
         onEdit={onEdit}
-        menuItems={duplicateItem}
+        duplicateAction={duplicateAction}
         onDelete={onDelete}
       />
     );
@@ -2381,18 +2411,16 @@ function CustomProviderHeader({
         ),
       }}
       primaryAction={
-        !provider.connected
-          ? can('setup') ? { label: t('settings.providers.custom.editAria'), onClick: onEdit } : undefined
-          : provider.auth.method === 'apiKey' && can('disconnect')
-            ? {
-                label: t('settings.providers.button.disconnect'),
-                onClick: () => void disconnect(),
-                disabled: disconnecting,
-              }
-            : undefined
+        provider.connected && provider.auth.method === 'apiKey' && can('disconnect')
+          ? {
+              label: t('settings.providers.button.disconnect'),
+              onClick: () => void disconnect(),
+              disabled: disconnecting,
+            }
+          : undefined
       }
-      editAction={{ label: t('settings.providers.custom.editAria'), onClick: onEdit }}
-      menuItems={duplicateItem}
+      editAction={{ label: t('settings.providers.custom.editAria'), onClick: onEdit, disabled: disconnecting }}
+      duplicateAction={duplicateAction}
       deleteAction={{ label: t('settings.providers.custom.deleteAria'), onClick: onDelete }}
       badge={
         isLocalRuntimeBetaProviderId(provider.id) ? (
@@ -2619,7 +2647,7 @@ export function ProvidersSection({ routing = false, onRoutingChange }: {
   const { entry: searchEntry, activation: searchActivation } = useSettingsSearchNavigation();
   useEffect(() => {
     if (searchEntry?.tab === 'providers') {
-      setRailOpen(searchEntry.id === providersSettings.addProvider.id || searchEntry.id === providersSettings.localImport.id);
+      setRailOpen(searchEntry.id === providersSettings.addProvider.id);
       setShareManageProviderId(null);
       setShareManageRemote(null);
       setShareManageRemoteEngine(null);
@@ -2713,9 +2741,13 @@ export function ProvidersSection({ routing = false, onRoutingChange }: {
   }>({ dataOwnerId, ids: new Set<string>() });
   const [speechProvider, setSpeechProvider] = useState<{ provider: ProviderView; owner: string | null; generation: number | null; mode?: 'realtime' } | null>(null);
   const [wizard, setWizard] = useState<null | { entry?: WizardEntry; detected?: DetectedProviderDraft }>(null);
+  const localImportAvailable = can('localAppImport');
+  useEffect(() => {
+    if (searchEntry?.id === providersSettings.localImport.id && localImportAvailable) setWizard({});
+  }, [searchEntry, searchActivation, localImportAvailable]);
   const [dialog, setDialog] = useState<
     | null
-    | { mode: 'create'; draft?: DetectedProviderDraft }
+    | { mode: 'create'; draft?: DetectedProviderDraft; direct?: boolean }
     | {
         mode: 'edit';
         config: CustomProviderConfig;
@@ -2730,6 +2762,10 @@ export function ProvidersSection({ routing = false, onRoutingChange }: {
     agent?: AgentKind;
   } | null>(null);
   const [providerImportId, setProviderImportId] = useState<string | string[] | null>(null);
+  const startWizardImport = (ids: string | string[]) => {
+    setWizard(null);
+    setProviderImportId(ids);
+  };
   const closeProviderImport = useCallback(() => setProviderImportId(null), []);
   const finishProviderImport = useCallback(
     (providerId: string) => {
@@ -2740,6 +2776,7 @@ export function ProvidersSection({ routing = false, onRoutingChange }: {
     [refetch, selectProvider],
   );
   const addProviderButtonRef = useRef<HTMLButtonElement>(null);
+  const addCustomButtonRef = useRef<HTMLButtonElement>(null);
   const [rediscovering, setRediscovering] = useState(false);
   const [refreshingProviderId, setRefreshingProviderId] = useState<string | null>(null);
   const refreshingProviderIdRef = useRef<string | null>(null);
@@ -4004,6 +4041,20 @@ export function ProvidersSection({ routing = false, onRoutingChange }: {
               className="flex flex-col gap-2 border-t p-2"
               style={{ borderColor: 'var(--settings-theme-card-border)' }}
             >
+              {can('setup') && <Button
+                data-settings-search-action="Open the custom provider connection form"
+                variant="secondary"
+                size="lg"
+                compact
+                ref={addCustomButtonRef}
+                type="button"
+                onClick={() => setDialog({ mode: 'create', direct: true })}
+                title={t('settings.providers.custom.dialog.createTitle')}
+                className="w-full min-w-0"
+              >
+                <Plus size={15} />
+                <span className="min-w-0 truncate">{t('settings.providers.addCustom')}</span>
+              </Button>}
               {can('setup') && <Button data-setting-id={providersSettings.addProvider.id}
                 variant="secondary"
                 size="lg"
@@ -4017,11 +4068,6 @@ export function ProvidersSection({ routing = false, onRoutingChange }: {
                 <Plus size={15} />
                 <span className="min-w-0 truncate">{t(providersSettings.addProvider.titleKey)}</span>
               </Button>}
-              {can('fileImport') && <ProviderImportFileButton
-                key={`${dataOwnerId}:${ownerGeneration}`}
-                onImported={setProviderImportId}
-              />}
-              {can('localAppImport') && <LocalProviderImportButton key={`local:${dataOwnerId}:${ownerGeneration}`} onImported={setProviderImportId} />}
             </div>
           </div>
 
@@ -4490,6 +4536,12 @@ export function ProvidersSection({ routing = false, onRoutingChange }: {
         <Suspense fallback={null}>
         <AddProviderWizard
           providers={providers}
+          importActions={!dialog && (can('fileImport') || localImportAvailable) ? (
+            <div className="flex min-w-0 flex-wrap items-center gap-2" key={`${dataOwnerId}:${ownerGeneration}`}>
+              {can('fileImport') && <div className="min-w-0"><ProviderImportFileButton onImported={startWizardImport} /></div>}
+              {localImportAvailable && <div className="min-w-0"><LocalProviderImportButton onImported={startWizardImport} /></div>}
+            </div>
+          ) : undefined}
           entry={wizard.entry}
           detected={wizard.detected}
           onReturnCustom={(draft) => { setWizard(null); setDialog({ mode: 'create', draft }); }}
@@ -4539,7 +4591,7 @@ export function ProvidersSection({ routing = false, onRoutingChange }: {
             p.source === 'user' && storedCustomProviderId(p.id) === dialog.config.id)?.models : undefined}
           focusAgent={dialog.mode === 'edit' ? dialog.focusAgent : undefined}
           existingIds={providers.map((p) => p.id)}
-          returnFocusRef={dialog.mode === 'create' ? addProviderButtonRef : undefined}
+          returnFocusRef={dialog.mode === 'create' ? (dialog.direct ? addCustomButtonRef : addProviderButtonRef) : undefined}
           onClose={() => setDialog(null)}
           onSaved={(newId) => {
             setDialog(null);

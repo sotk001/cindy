@@ -5044,6 +5044,7 @@
           "cancel": "キャンセル"
         }
       },
+      "addCustom": "カスタム追加",
       "addProvider": "プロバイダーを追加",
       "detail": {
         "singleAgentNote": "{{agent}} のみ対応",

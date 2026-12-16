@@ -94,6 +94,7 @@ import type {
 export type WizardEntry = ProviderSearchTarget;
 
 interface AddProviderWizardProps {
+  importActions?: React.ReactNode;
   detected?: DetectedProviderDraft;
   onReturnCustom?: (draft: DetectedProviderDraft) => void;
   providers: ProviderView[];
@@ -291,6 +292,7 @@ function builtinChoice(choice: SubscriptionSignInTarget, providerId: string): bo
 }
 
 export function AddProviderWizard({
+  importActions,
   detected,
   onReturnCustom,
   providers,
@@ -2426,7 +2428,8 @@ export function AddProviderWizard({
           )}
         </div>
 
-        <div className="flex items-center justify-between px-4 pb-4 pt-2">
+        <div className="flex items-center justify-between gap-2 px-4 pb-4 pt-2">
+          {step === 1 ? (importActions ?? <span />) : (
           <button
             type="button"
             data-settings-search-action="Return to the previous wizard step or custom provider form"
@@ -2493,14 +2496,12 @@ export function AddProviderWizard({
                 setStep(1);
               }
             }}
-            className={cn(
-              'text-13 font-medium transition-opacity hover:opacity-80',
-              step === 1 && 'invisible',
-            )}
+            className="text-13 font-medium transition-opacity hover:opacity-80"
             style={{ color: 'var(--text-secondary)' }}
           >
             {t('settings.providers.wizard.back')}
           </button>
+          )}
           <div className="flex items-center gap-2.5">
             <Button variant="secondary" size="lg" type="button" onClick={handleClose} disabled={saving}>
               {t('settings.providers.wizard.cancel')}
