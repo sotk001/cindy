@@ -4091,6 +4091,17 @@
       }
     },
     "sessionImport": {
+      "remove": {
+        "hint": "A importação mantém os originais. Clique com o botão direito numa tarefa ou pasta para eliminar os originais locais.",
+        "title": "Eliminar permanentemente os originais locais ({{total}})?",
+        "group": "Serão eliminadas apenas as tarefas desta pasta visíveis com os filtros atuais, independentemente das caixas selecionadas.",
+        "warning": "As tarefas completas serão eliminadas da origem, incluindo as mensagens já importadas. Esta ação é irreversível. As cópias importadas, as pastas e os arquivos do projeto serão mantidos.",
+        "confirm": "Eliminar permanentemente",
+        "done": "Originais locais eliminados ({{total}})",
+        "partial": "Eliminados {{deleted}}, falhas {{skipped}}. Feche o aplicativo de origem e verifique novamente.",
+        "changed": "Os originais foram alterados, estão protegidos ou não podem ser eliminados. Feche o aplicativo de origem e verifique novamente.",
+        "busy": "Importação ou eliminação em curso. Tente novamente mais tarde."
+      },
       "official": {
         "name": "Cindy (oficial)",
         "pending": "Novas mensagens: {{messages}}",

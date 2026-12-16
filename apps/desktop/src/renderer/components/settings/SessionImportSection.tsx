@@ -170,6 +170,7 @@ export function SessionImportSection() {
   const [open, setOpen] = useState<Set<string> | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [shareWizardOpen, setShareWizardOpen] = useState(false);
   const jobIdRef = useRef<string | null>(null);
 
@@ -178,8 +179,8 @@ export function SessionImportSection() {
     setScanFailed(false);
     try {
       const includeOfficial = CINDY_PRO_BUILD && !window.electronAPI.hostClientMode && window.electronAPI.platform === 'win32';
-      const result = await window.electronAPI.localDb.sessionImport.scan({ force, includeOfficial });
-      cachedScan = result.officialHistory ? null : result;
+      const result = await window.electronAPI.localDb.sessionImport.scan({ force, includeOfficial, forSettings: !window.electronAPI.hostClientMode });
+      cachedScan = result.officialHistory || result.deletionToken ? null : result;
       setScan(result);
       setSelected((prev) => {
         const keys = new Set(result.candidates.map((c) => c.key));
@@ -191,6 +192,34 @@ export function SessionImportSection() {
       setScanning(false);
     }
   }, []);
+
+  const deleteOriginals = useCallback(async (items: ImportCandidate[], group: boolean) => {
+    const token = scan?.deletionToken;
+    if (!token || starting || deleting || scanning || !items.length) return;
+    setDeleting(true);
+    try {
+      const result = await window.electronAPI.localDb.sessionImport.deleteOriginals({ token, group, keys: items.map(c => c.key) });
+      if (result.status === 'cancelled') return;
+      if (result.status === 'busy') {
+        toast.error(t('settings.sessionImport.remove.busy'));
+        return;
+      }
+      if (result.status === 'done' && !result.skipped) {
+        toast.success(t('settings.sessionImport.remove.done', { total: result.deleted }));
+      } else if (result.status === 'done' && result.deleted) {
+        toast.error(t('settings.sessionImport.remove.partial', result));
+      } else {
+        toast.error(t('settings.sessionImport.remove.changed'));
+      }
+      cachedScan = null;
+      await runScan(true);
+    } catch {
+      toast.error(t('settings.sessionImport.remove.changed'));
+      await runScan(true);
+    } finally {
+      setDeleting(false);
+    }
+  }, [deleting, runScan, scan, scanning, starting, t]);
 
   const initialScanStartedRef = useRef(false);
   useEffect(() => {
@@ -463,6 +492,7 @@ export function SessionImportSection() {
                   selected={selected}
                   onToggleOpen={() => toggleGroupOpen(g.key)}
                   onToggleKeys={toggleKeys}
+                  onDelete={scan?.deletionToken ? deleteOriginals : undefined}
                 />
               ))}
             </>
@@ -480,7 +510,7 @@ export function SessionImportSection() {
             size="lg"
             type="button"
             loading={starting}
-            disabled={selectedList.length === 0 || starting}
+            disabled={selectedList.length === 0 || starting || deleting}
             onClick={requestImport}
           >
             {selectedList.length > 0
@@ -497,7 +527,7 @@ export function SessionImportSection() {
       <header className="shrink-0">
         <SettingsPageHeader
           title={t('settings.sessionImport.title')}
-          description={t('settings.sessionImport.description')}
+          description={scan?.deletionToken ? t('settings.sessionImport.remove.hint') : t('settings.sessionImport.description')}
           action={
             <div className="flex shrink-0 items-center gap-2 select-none">
               <Button variant="secondary" size="lg" type="button" onClick={() => setShareWizardOpen(true)}>
@@ -511,7 +541,7 @@ export function SessionImportSection() {
                   type="button"
                   compact
                   aria-label={t('settings.sessionImport.rescan')}
-                  disabled={scanning || !!job}
+                  disabled={scanning || deleting || !!job}
                   onClick={() => void runScan(true)}
                   className="w-9 px-0"
                 >
@@ -684,6 +714,7 @@ function ImportGroup({
   selected,
   onToggleOpen,
   onToggleKeys,
+  onDelete,
 }: {
   group: Group;
   first: boolean;
@@ -691,6 +722,7 @@ function ImportGroup({
   selected: Set<string>;
   onToggleOpen: () => void;
   onToggleKeys: (keys: string[], on: boolean) => void;
+  onDelete?: (items: ImportCandidate[], group: boolean) => void;
 }) {
   const { t } = useTranslation();
   const selectable = group.items.filter((c) => !c.unsupportedVersion);
@@ -698,7 +730,14 @@ function ImportGroup({
   const name = group.dialogue ? t('settings.sessionImport.dialogue') : group.name;
   return (
     <div className={cn(!first && 'border-t border-[var(--settings-input-border)]')}>
-      <div className="grid h-11 grid-cols-[16px_minmax(0,1fr)] items-center gap-x-2.5 pl-4 transition-colors duration-[var(--motion-fast)] hover:bg-[var(--settings-menu-bg-hover)]">
+      <div
+        className="grid h-11 grid-cols-[16px_minmax(0,1fr)] items-center gap-x-2.5 pl-4 transition-colors duration-[var(--motion-fast)] hover:bg-[var(--settings-menu-bg-hover)]"
+        onContextMenu={onDelete && (event => {
+          event.preventDefault();
+          event.stopPropagation();
+          onDelete(group.items, true);
+        })}
+      >
         <Tip text={t('settings.sessionImport.selectGroup')}>
           <label className="-m-2 flex cursor-pointer rounded-lg p-2">
             <Checkbox
@@ -751,6 +790,7 @@ function ImportGroup({
           <ImportRow
             key={c.key}
             item={c}
+            onDelete={onDelete && (() => onDelete([c], false))}
             checked={selected.has(c.key)}
             onToggle={() => onToggleKeys([c.key], !selected.has(c.key))}
           />
@@ -760,13 +800,18 @@ function ImportGroup({
   );
 }
 
-function ImportRow({ item, checked, onToggle }: { item: ImportCandidate; checked: boolean; onToggle: () => void }) {
+function ImportRow({ item, checked, onToggle, onDelete }: { item: ImportCandidate; checked: boolean; onToggle: () => void; onDelete?: () => void }) {
   const { t } = useTranslation();
   const disabled = !!item.unsupportedVersion;
   const title = item.title || t('settings.sessionImport.untitled');
   const tag = disabled ? t('settings.sessionImport.unsupported') : item.archived ? t('settings.sessionImport.archived') : '';
   return (
     <label
+      onContextMenu={onDelete && (event => {
+        event.preventDefault();
+        event.stopPropagation();
+        onDelete();
+      })}
       className={cn(
         'grid h-9 w-full grid-cols-[16px_16px_16px_minmax(0,1fr)_auto_84px] items-center gap-x-2.5 px-4 text-left transition-colors duration-[var(--motion-fast)] select-none',
         disabled ? 'cursor-default' : 'cursor-pointer hover:bg-[var(--settings-menu-bg-hover)]',

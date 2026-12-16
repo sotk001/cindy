@@ -203,6 +203,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
               updatedAt,
               archived: archivedCol ? Boolean(row[archivedCol]) : false,
               sizeBytes: Math.max(1024, Math.floor((estimatedBytes / Math.max(1, sampleRows.length)) * cnt)),
+              originalDatabase: dbPath,
               locator: JSON.stringify({ dbPath, sessionTable, messageTable, sessionIdCol, msgSessionFk, sessionId: rawId } satisfies OrcaLocator),
               dialogue: !cwd,
               ...(ranByCindy ? { ranByCindy: true } : {}),

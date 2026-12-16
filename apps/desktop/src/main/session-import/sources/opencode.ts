@@ -4,7 +4,7 @@ import path from 'node:path';
 import type Database from 'better-sqlite3';
 
 import { createBetterSqliteDatabase } from '../../localDb/betterSqliteFactory.js';
-import type { NormalizedImage, NormalizedMessage, ReadContext, ScanContext, SourceAdapter, SourceListResult, SourceSession } from '../types.js';
+import type { NormalizedImage, NormalizedMessage, OriginalFile, ReadContext, ScanContext, SourceAdapter, SourceListResult, SourceSession } from '../types.js';
 import {
   envDir,
   firstNonEmpty,
@@ -181,7 +181,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
   const seen = new Set<string>();
   let internalCount = 0;
   let unreadableCount = 0;
-  const push = (row: ListedRow, locator: OpenCodeLocator) => {
+  const push = (row: ListedRow, locator: OpenCodeLocator, originalFiles?: OriginalFile[]) => {
     if (!row.id || seen.has(row.id)) return;
     seen.add(row.id);
     if (row.parent) {
@@ -197,6 +197,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
       updatedAt: row.updated || row.created,
       archived: row.archived,
       sizeBytes: row.size,
+      ...(locator.kind === 'db' ? { originalDatabase: locator.db } : { originalFiles }),
       locator: JSON.stringify(locator),
     });
   };
@@ -213,6 +214,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
   for (const f of files) {
     const info = await readJson(f.file);
     const id = str(info.id) || path.basename(f.file, '.json');
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) continue;
     const time = isRecord(info.time) ? info.time : {};
     const messages = await walkFiles(path.join(storage, 'message', id), (n) => n.endsWith('.json'), { maxDepth: 0 });
     if (messages.length === 0) continue;
@@ -225,7 +227,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
       updated: toMs(time.updated) || Math.floor(f.mtimeMs),
       archived: !!time.archived,
       size: messages.reduce((acc, m) => acc + m.size, 0),
-    }, { kind: 'json', storage, id });
+    }, { kind: 'json', storage, id }, path.basename(f.file) === id + '.json' ? [f, ...messages] : undefined);
   }
   return { sessions, internalCount, unreadableCount };
 }

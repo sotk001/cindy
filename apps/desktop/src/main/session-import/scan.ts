@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 
@@ -71,10 +72,12 @@ interface ScanSnapshot {
 }
 
 let cached: ScanSnapshot | null = null;
+let localViews = new WeakMap<object, { token: string; snapshot: ScanSnapshot; official: boolean }>();
 let inFlight: { scope: string; force: boolean; promise: Promise<ScanSnapshot> } | null = null;
 
 export function invalidateImportScan(): void {
   cached = null;
+  localViews = new WeakMap();
 }
 
 function scope(official = false): string {
@@ -360,12 +363,27 @@ async function snapshot(force: boolean, official = false): Promise<ScanSnapshot>
   return promise;
 }
 
-export async function scanImportSources(force = false, includeOfficial = false): Promise<ImportScanResult> {
+export async function scanImportSources(force = false, includeOfficial = false, localView?: object): Promise<ImportScanResult> {
   const owner = scope();
   const snap = await snapshot(force, includeOfficial && !importExecution.getStore());
   if (scope() !== owner) throw Error('account changed during import scan');
   importExecution.getStore()?.preSend();
+  if (localView && !importExecution.getStore()) {
+    const token = randomUUID();
+    localViews.set(localView, { token, snapshot: snap, official: includeOfficial });
+    return { ...snap.result, deletionToken: token };
+  }
   return snap.result;
+}
+
+export function resolveLocalOriginals(sender: object, token: string, keys: string[]) {
+  const view = localViews.get(sender);
+  if (!view || view.token !== token || importExecution.getStore() || scope(view.official) !== view.snapshot.scope) return null;
+  const { result, sessions } = view.snapshot;
+  const requested = new Set(keys);
+  const items = result.candidates.filter(c => requested.has(c.key));
+  if (!items.length || items.length !== keys.length || items.some(c => c.groupKey !== items[0].groupKey)) return null;
+  return { items, sessions, scannedAt: result.scannedAt, sources: result.sources };
 }
 
 export async function resolveSourceSessions(

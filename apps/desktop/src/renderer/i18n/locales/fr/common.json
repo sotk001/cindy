@@ -4091,6 +4091,17 @@
       }
     },
     "sessionImport": {
+      "remove": {
+        "hint": "L’importation conserve les originaux. Faites un clic droit sur une tâche ou un dossier pour supprimer les originaux locaux.",
+        "title": "Supprimer définitivement les originaux locaux ({{total}}) ?",
+        "group": "Seules les tâches affichées dans ce dossier avec les filtres actuels seront supprimées, quelles que soient les cases cochées.",
+        "warning": "Les tâches entières, y compris les messages déjà importés, seront supprimées de la source. Cette action est irréversible. Les copies importées, les dossiers et les fichiers du projet seront conservés.",
+        "confirm": "Supprimer définitivement",
+        "done": "Originaux locaux supprimés ({{total}})",
+        "partial": "Suppressions réussies ({{deleted}}), échecs ({{skipped}}). Fermez l’application source et relancez l’analyse.",
+        "changed": "Les originaux ont changé, sont protégés ou ne peuvent pas être supprimés. Fermez l’application source et relancez l’analyse.",
+        "busy": "Importation ou suppression en cours. Réessayez plus tard."
+      },
       "official": {
         "name": "Cindy (officiel)",
         "pending": "Nouveaux messages : {{messages}}",

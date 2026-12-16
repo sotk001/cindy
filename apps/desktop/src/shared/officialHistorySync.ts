@@ -7,9 +7,13 @@ export interface OfficialHistoryCandidate {
   archived: boolean;
   sizeBytes: number;
   newMessages: number;
+  revision: string;
 }
 
-export type OfficialHistoryAction = { action: 'scan' } | { action: 'import'; sessionId: string };
+export type OfficialHistoryAction =
+  | { action: 'scan' }
+  | { action: 'import'; sessionId: string }
+  | { action: 'delete'; originals: Array<{ id: string; revision: string }> };
 
 export type OfficialHistorySyncResult =
   | { status: 'scanned'; candidates: OfficialHistoryCandidate[]; skipped: number; current: number }

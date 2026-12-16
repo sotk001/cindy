@@ -186,6 +186,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
         updatedAt: toMs(state.meta.lastUpdated) || toMs(header.lastUpdated) || Math.floor(f.mtimeMs),
         archived: false,
         sizeBytes: f.size,
+        originalFiles: [f],
         locator: JSON.stringify({ file: f.file } satisfies GeminiLocator),
       });
     } catch {

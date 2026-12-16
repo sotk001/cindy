@@ -36,6 +36,7 @@ export function syncOfficialHistory(
   path: typeof import('node:path'),
   nativeBinding?: string,
   assertCommit?: () => void,
+  sqliteVecExtPath?: string,
 ): OfficialHistorySyncResult {
   const { ownerId, appData } = input;
   if (!ownerId || path.win32.basename(ownerId) !== ownerId || /[:\/\\\x00]/.test(ownerId) || !path.isAbsolute(appData)) {
@@ -59,14 +60,15 @@ export function syncOfficialHistory(
       return { status: 'unavailable' };
     }
     const Sqlite = db.constructor as typeof Database;
+    const deleting = input.action === 'delete';
     const official = new Sqlite(source, {
-      readonly: true, fileMustExist: true, timeout: 1500, ...(nativeBinding ? { nativeBinding } : {}),
+      readonly: !deleting, fileMustExist: true, timeout: 1500, ...(nativeBinding ? { nativeBinding } : {}),
     });
     reader = official;
     official.pragma('trusted_schema = OFF');
-    official.pragma('query_only = ON');
+    if (!deleting) official.pragma('query_only = ON');
     const scanning = input.action === 'scan';
-    if (!scanning && (input.action !== 'import' || !input.sessionId)) return { status: 'unavailable' };
+    if (!scanning && !deleting && (input.action !== 'import' || !input.sessionId)) return { status: 'unavailable' };
     const chats = official.prepare<[string | null, string | null], SourceSession>(
       `SELECT id, title, working_dir, project_dir, workspace_kind, model, agent_kind, status,
          created_at, updated_at, user_send_at, archived_at FROM sessions
@@ -85,6 +87,41 @@ export function syncOfficialHistory(
            AND (substr(m.client_id, 1, 12) != 'cindypro-in-' OR m.rewind_at IS NOT NULL))) AS blocked
        FROM sessions WHERE id = ?`,
     );
+    const stats = official.prepare<[string]>(
+      'SELECT count(*), max(rowid), max(created_at), sum(length(CAST(content AS BLOB))) FROM messages WHERE session_id = ?',
+    );
+    const revision = (chat: SourceSession) => JSON.stringify([chat, stats.get(chat.id)]);
+    if (deleting) {
+      const { originals } = input;
+      if (!originals.length || new Set(originals.map(row => row.id)).size !== originals.length) return { status: 'failed' };
+      official.pragma('foreign_keys = ON');
+      const hasTable = (name: string) => !!official.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+      if (sqliteVecExtPath && hasTable('chat_messages_vec_v1')) official.loadExtension(sqliteVecExtPath);
+      return official.transaction((): OfficialHistorySyncResult => {
+        const child = official.prepare('SELECT 1 FROM sessions WHERE parent_session_id = ? LIMIT 1');
+        for (const row of originals) {
+          const chat = chats.get(row.id, row.id);
+          if (!chat || revision(chat) !== row.revision || child.get(row.id) || existing.get('cindypro-in-' + row.id)?.blocked) {
+            return { status: 'failed' };
+          }
+        }
+        const jobs = "source = 'chat' AND source_id IN (SELECT id FROM messages WHERE session_id = ?)";
+        const vectors = hasTable('embedding_jobs') && hasTable('chat_messages_vec_v1')
+          ? official.prepare('DELETE FROM chat_messages_vec_v1 WHERE rowid IN (SELECT rowid FROM embedding_jobs WHERE ' + jobs + ')') : null;
+        const embeddings = hasTable('embedding_jobs') ? official.prepare('DELETE FROM embedding_jobs WHERE ' + jobs) : null;
+        const removeMessages = official.prepare('DELETE FROM messages WHERE session_id = ?');
+        const removeChat = official.prepare('DELETE FROM sessions WHERE id = ?');
+        let messages = 0;
+        for (const row of originals) {
+          vectors?.run(row.id);
+          embeddings?.run(row.id);
+          messages += removeMessages.run(row.id).changes;
+          if (removeChat.run(row.id).changes !== 1) throw Error('Original task changed');
+        }
+        assertCommit?.();
+        return { status: 'done', sessions: originals.length, messages, skipped: 0 };
+      }).immediate();
+    }
     if (scanning) {
       const sizes = official.prepare<[string], { id: string; bytes: number }>(
         `SELECT id, length(CAST(content AS BLOB)) AS bytes ${messageFilter}`,
@@ -116,7 +153,7 @@ export function syncOfficialHistory(
           candidates.push({
             id: chat.id, title: chat.title ?? '', archived: chat.status === 'archived',
             cwd: chat.workspace_kind === 'project' ? chat.working_dir ?? chat.project_dir : null,
-            createdAt: chat.created_at, updatedAt: chat.updated_at, newMessages, sizeBytes,
+            createdAt: chat.created_at, updatedAt: chat.updated_at, newMessages, sizeBytes, revision: revision(chat),
           });
         }
         return { status: 'scanned', candidates, skipped, current };

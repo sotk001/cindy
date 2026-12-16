@@ -18,6 +18,7 @@ import { isZstdPath, parseJsonLine, readFirstLine, readLines } from '../lineRead
 import type {
   NativeMaterialization,
   NormalizedMessage,
+  OriginalFile,
   ReadContext,
   SourceAdapter,
   SourceListResult,
@@ -68,7 +69,7 @@ export function codexRolloutIdentity(file: string): { threadId: string; rolloutI
   return m ? { threadId: m[1]!.toLowerCase(), rolloutId: (m[2] ?? m[1])!.toLowerCase() } : null;
 }
 
-async function collectRollouts(home: string): Promise<Array<{ file: string; mtimeMs: number; size: number }>> {
+async function collectRollouts(home: string): Promise<OriginalFile[]> {
   const match = (name: string) => ROLLOUT_NAME.test(name);
   const [live, archived] = await Promise.all([
     walkFiles(path.join(home, 'sessions'), match),
@@ -163,7 +164,7 @@ async function list(): Promise<SourceListResult> {
     const projectless = readProjectlessThreadIds(home);
     const index = readSessionIndex(home);
     const files = await collectRollouts(home);
-    const byThread = new Map<string, Array<{ file: string; mtimeMs: number; size: number }>>();
+    const byThread = new Map<string, OriginalFile[]>();
     for (const f of files) {
       const id = codexRolloutIdentity(f.file)?.threadId;
       if (!id) continue;
@@ -193,6 +194,8 @@ async function list(): Promise<SourceListResult> {
         model: thread.model,
         tokensUsed: thread.tokensUsed,
       };
+      const rollouts = byThread.get(id);
+      const matched = rollouts?.some(r => path.resolve(r.file) === path.resolve(file.file));
       sessions.set(id, {
         source: 'codex',
         sourceSessionId: id,
@@ -202,6 +205,7 @@ async function list(): Promise<SourceListResult> {
         updatedAt: thread.updatedAt,
         archived: thread.archived,
         sizeBytes: file.size,
+        ...(matched ? { originalFiles: rollouts, originalDatabase: thread.sourceDbPath ?? undefined } : {}),
         locator: JSON.stringify(locator),
         dialogue: thread.workspaceKind === 'dialogue' || !thread.cwd,
         ...(ranByCindy ? { ranByCindy: true } : {}),

@@ -108,6 +108,7 @@ async function list(ctx: ScanContext, decode: (name: string) => Promise<string |
           updatedAt: Math.floor(f.mtimeMs),
           archived: false,
           sizeBytes: f.size,
+          originalFiles: [f],
           locator: JSON.stringify({ file: f.file } satisfies WorkBuddyLocator),
         });
       } catch {

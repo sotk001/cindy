@@ -4043,6 +4043,17 @@
       }
     },
     "sessionImport": {
+      "remove": {
+        "hint": "Beim Import bleiben Originale erhalten. Per Rechtsklick auf eine Aufgabe oder einen Ordner lassen sich lokale Originale dauerhaft löschen.",
+        "title": "Lokale Originale endgültig löschen ({{total}})?",
+        "group": "Nur die aktuell gefilterten Aufgaben in diesem Ordner werden gelöscht, unabhängig von den Kontrollkästchen.",
+        "warning": "Die vollständigen Aufgaben einschließlich bereits importierter Nachrichten werden unwiderruflich aus der Quelle gelöscht. Importierte Kopien, Projektordner und Dateien bleiben erhalten.",
+        "confirm": "Endgültig löschen",
+        "done": "Lokale Originale gelöscht ({{total}})",
+        "partial": "Gelöscht {{deleted}}, fehlgeschlagen {{skipped}}. Quell-App schließen und erneut scannen.",
+        "changed": "Originale geändert, geschützt oder nicht löschbar. Quell-App schließen und erneut scannen.",
+        "busy": "Import oder Löschen läuft. Bitte später erneut versuchen."
+      },
       "official": {
         "name": "Cindy (offiziell)",
         "pending": "Neue Nachrichten: {{messages}}",

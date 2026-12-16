@@ -135,6 +135,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
         updatedAt: Math.max(lastAt, Math.floor(f.mtimeMs)),
         archived: false,
         sizeBytes: f.size,
+        originalFiles: [f],
         locator: JSON.stringify({ file: f.file } satisfies DeepSeekLocator),
         ...(Number(header.version) > 4 ? { unsupportedVersion: `v${Number(header.version)}` } : {}),
       });

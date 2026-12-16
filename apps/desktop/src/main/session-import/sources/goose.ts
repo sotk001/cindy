@@ -119,6 +119,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
               updatedAt,
               archived: false,
               sizeBytes: Math.max(1024, Number(row.total_bytes ?? 0)),
+              originalDatabase: dbPath,
               locator: JSON.stringify({ kind: 'db', dbPath, id } satisfies GooseLocator),
               dialogue: !cwd,
             });
@@ -172,6 +173,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
           updatedAt: Math.floor(f.mtimeMs),
           archived: false,
           sizeBytes: f.size,
+          originalFiles: [f],
           locator: JSON.stringify({ kind: 'jsonl', file: f.file } satisfies GooseLocator),
           dialogue: !cwd,
         });

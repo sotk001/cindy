@@ -181,6 +181,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
           updatedAt: Math.max(ws.updatedAt, Math.floor(f.mtimeMs)),
           archived: false,
           sizeBytes: f.size,
+          originalFiles: [f],
           locator: JSON.stringify({ kind: 'cli', file: f.file } satisfies CopilotLocator),
           dialogue: !cwd,
         });
@@ -226,6 +227,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
           updatedAt: Math.max(toMs(doc.lastMessageDate), Math.floor(f.mtimeMs)),
           archived: false,
           sizeBytes: f.size,
+          originalFiles: [f],
           locator: JSON.stringify({ kind: 'vscode', file: f.file } satisfies CopilotLocator),
           dialogue: !cwd,
         });

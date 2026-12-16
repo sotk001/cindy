@@ -595,7 +595,7 @@ function dispatchTransaction(readyDb, payload, admitted) {
       return recentWorkdirsRemoveWindowsIdentity(readyDb, request.args);
     case 'pluginUsage.execute': return runPluginUsageTransaction(readyDb, request.args);
     case 'sessionImport.execute': return runSessionImportTransaction(readyDb, request.args);
-    case 'officialHistory.sync': return syncOfficialHistory(readyDb, request.args, fs, path, workerData?.nativeBinding);
+    case 'officialHistory.sync': return syncOfficialHistory(readyDb, request.args, fs, path, workerData?.nativeBinding, undefined, workerData?.sqliteVecExtPath);
     case 'taskTags.execute': return runTaskTagsTransaction(readyDb, request.args);
     case 'projectAliases.replaceIdentity':
       return projectAliasesReplaceIdentity(readyDb, request.args);

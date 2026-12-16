@@ -59,6 +59,7 @@ interface Job {
 const jobs = new Map<string, Job>();
 const recoveredOwners = new Set<string>();
 const reservations = new Map<string, Set<string>>();
+let deletingOriginals = false;
 
 function receiptDir(): string {
   return ownerScopedUserDataPath('session-imports');
@@ -548,6 +549,7 @@ async function runJob(job: Job): Promise<void> {
 }
 
 export async function startImport(keys: string[], options: { allowOfficial?: boolean } = {}): Promise<ImportJobView> {
+  if (deletingOriginals) throw new ImportAdmissionError('Source deletion in progress');
   if (keys.some(isOfficialHistoryKey) && (!options.allowOfficial || importExecution.getStore())) {
     throw new ImportAdmissionError('Official history is only available from local task import');
   }
@@ -708,6 +710,16 @@ export function beginImportRecovery() {
 export function hasRunningImport(): boolean {
   for (const job of jobs.values()) if (ownerCurrent(job) && job.view.status === 'running') return true;
   return false;
+}
+
+export async function whileImportsIdle<T>(action: () => Promise<T>): Promise<T | null> {
+  if (deletingOriginals || reservations.size || hasRunningImport()) return null;
+  deletingOriginals = true;
+  try {
+    return await action();
+  } finally {
+    deletingOriginals = false;
+  }
 }
 
 export async function relocateImportedSession(sessionId: string, workingDir: string): Promise<void> {

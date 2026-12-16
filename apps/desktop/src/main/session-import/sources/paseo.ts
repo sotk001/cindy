@@ -122,6 +122,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
         updatedAt,
         archived: doc.archived === true,
         sizeBytes: f.size,
+        originalFiles: [f],
         locator: JSON.stringify({ file: f.file } satisfies PaseoLocator),
         dialogue: !cwd,
         ...(ranByCindy ? { ranByCindy: true } : {}),

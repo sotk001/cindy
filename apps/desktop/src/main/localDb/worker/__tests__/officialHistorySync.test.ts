@@ -44,6 +44,16 @@ it.runIf(supportsBundledSqliteVec)('imports a chat from schema 178 into 179 thro
       INSERT INTO messages (id,client_id,session_id,role,content,created_at) VALUES ('m','c','chat','user','hello',1)`);
     expect(tx(databases[1], { name: 'officialHistory.sync', args: { appData, ownerId: 'local-v1', action: 'import', sessionId: 'chat' } }))
       .toEqual({ status: 'done', sessions: 1, messages: 1, skipped: 0 });
+    databases[0].exec("INSERT INTO messages (id,client_id,session_id,role,content,created_at) VALUES ('n','n','chat','assistant','later',2)");
+    const input = { appData, ownerId: 'local-v1' };
+    const result = syncOfficialHistory(databases[1], { ...input, action: 'scan' }, fs, path);
+    if (result.status !== 'scanned') throw Error('scan failed');
+    const vec = path.resolve(__dirname, '../../../../..', 'native', 'sqlite-vec', process.platform + '-' + process.arch,
+      process.platform === 'win32' ? 'vec0.dll' : process.platform === 'darwin' ? 'vec0.dylib' : 'vec0.so');
+    expect(syncOfficialHistory(databases[1], { ...input, action: 'delete', originals: result.candidates }, fs, path, undefined, undefined, vec))
+      .toEqual({ status: 'done', sessions: 1, messages: 2, skipped: 0 });
+    expect(databases[0].prepare('SELECT id FROM sessions').all()).toEqual([]);
+    expect(databases[1].prepare('SELECT content FROM messages').pluck().all()).toEqual(['hello']);
   } finally {
     databases.forEach(db => db.close());
     fs.rmSync(appData, { recursive: true, force: true });
@@ -124,6 +134,32 @@ describe('CindyPro local history import', () => {
     expect(run()).toEqual({ status: 'done', sessions: 0, messages: 0, skipped: 1 });
     expect(scan()).toMatchObject({ status: 'scanned', candidates: [], skipped: 1 });
     expect(count()).toBe(3);
+  });
+
+  it('removes only the complete original, preserving the imported copy and other originals', () => {
+    run();
+    append();
+    source.exec("INSERT INTO sessions(id,title) VALUES ('b','Other')");
+    const result = scan();
+    if (result.status !== 'scanned') throw Error('scan failed');
+    expect(syncOfficialHistory(target, { appData, ownerId: 'local-v1', action: 'delete', originals: result.candidates }, fs, path))
+      .toEqual({ status: 'done', sessions: 1, messages: 4, skipped: 0 });
+    expect(source.prepare('SELECT id FROM sessions').pluck().all()).toEqual(['b']);
+    expect(source.prepare('SELECT id FROM messages').all()).toEqual([]);
+    expect(count()).toBe(2);
+  });
+
+  it('keeps a changed or newly active original and rolls back if ownership changes', () => {
+    const result = scan();
+    if (result.status !== 'scanned') throw Error('scan failed');
+    const request = { appData, ownerId: 'local-v1', action: 'delete' as const, originals: result.candidates };
+    expect(syncOfficialHistory(target, request, fs, path, undefined, () => { throw Error('owner changed'); })).toEqual({ status: 'failed' });
+    source.exec('UPDATE sessions SET active_turn_started_at=1');
+    expect(syncOfficialHistory(target, request, fs, path)).toEqual({ status: 'failed' });
+    source.exec('UPDATE sessions SET active_turn_started_at=NULL');
+    append();
+    expect(syncOfficialHistory(target, request, fs, path)).toEqual({ status: 'failed' });
+    expect(source.prepare('SELECT count(*) FROM messages').pluck().get()).toBe(4);
   });
 
   it.each(["status='deleted'", 'hidden_at=2', 'active_turn_started_at=1', "source='scheduler'", 'cleared_at=3'])(

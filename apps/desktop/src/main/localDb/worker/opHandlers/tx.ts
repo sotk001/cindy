@@ -169,7 +169,7 @@ function dispatchTransaction(db: Database.Database, args: unknown, assertCommit?
     case 'pluginUsage.execute': return runPluginUsageTransaction(db, txArgs);
     case 'sessionImport.execute': return runSessionImportTransaction(db, txArgs);
     case 'officialHistory.sync':
-      return syncOfficialHistory(db, txArgs as OfficialHistoryRequest, fs, path, workerData?.nativeBinding, assertCommit);
+      return syncOfficialHistory(db, txArgs as OfficialHistoryRequest, fs, path, workerData?.nativeBinding, assertCommit, workerData?.sqliteVecExtPath);
     case 'taskTags.execute':
       return runTaskTagsTransaction(db, txArgs);
     case 'projectAliases.replaceIdentity':

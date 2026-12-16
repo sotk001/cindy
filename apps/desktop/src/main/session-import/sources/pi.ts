@@ -167,6 +167,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
         updatedAt: Math.floor(f.mtimeMs),
         archived: false,
         sizeBytes: f.size,
+        originalFiles: [f],
         locator: JSON.stringify({ file: f.file } satisfies PiLocator),
         ...(version > 3 ? { unsupportedVersion: `v${version}` } : {}),
         ...(ranByCindy ? { ranByCindy: true } : {}),

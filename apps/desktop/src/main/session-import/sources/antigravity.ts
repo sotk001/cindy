@@ -24,6 +24,7 @@ import {
   isRecord,
   makeTitle,
   num,
+  originalFile,
   str,
   stringifyOutput,
   toMs,
@@ -94,12 +95,13 @@ function antigravityRoots(ctx: ScanContext): string[] {
   return [...out];
 }
 
-async function resolveTranscriptFile(root: string, id: string): Promise<{ file: string; size: number; mtimeMs: number } | null> {
+async function resolveTranscriptFile(root: string, id: string) {
+  if (!id || path.win32.basename(id) !== id || id.includes(':') || id === '.' || id === '..') return null;
   const logsDir = path.join(root, 'brain', id, '.system_generated', 'logs');
   for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
     const full = path.join(logsDir, name);
     const stat = await fsp.stat(full).catch(() => null);
-    if (stat?.isFile() && stat.size > 0) return { file: full, size: stat.size, mtimeMs: stat.mtimeMs };
+    if (stat?.isFile() && stat.size > 0) return originalFile(full, stat);
   }
   return null;
 }
@@ -264,6 +266,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
         updatedAt,
         archived: false,
         sizeBytes: transcript.size,
+        originalFiles: [transcript],
         locator: JSON.stringify({ transcript: transcript.file } satisfies AntigravityLocator),
         dialogue: !meta?.cwd,
         ...(head.ranByCindy ? { ranByCindy: true } : {}),

@@ -143,6 +143,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
           updatedAt: Math.max(Math.floor(f.mtimeMs), loaded.lastAt),
           archived: f.file.includes(`${path.sep}chats${path.sep}archive${path.sep}`),
           sizeBytes: f.size,
+          originalFiles: [f],
           locator: JSON.stringify({ file: f.file } satisfies QwenLocator),
         });
       } catch {

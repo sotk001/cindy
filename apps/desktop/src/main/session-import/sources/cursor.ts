@@ -138,6 +138,7 @@ async function list(ctx: ScanContext, decode: (name: string) => Promise<string |
       updatedAt: Math.floor(f.mtimeMs),
       archived: false,
       sizeBytes: f.size,
+      originalFiles: [f],
       locator: JSON.stringify({ kind: 'jsonl', file: f.file, mtimeMs: f.mtimeMs } satisfies CursorLocator),
       dialogue: project === 'empty-window',
     });
@@ -199,6 +200,8 @@ async function list(ctx: ScanContext, decode: (name: string) => Promise<string |
             updatedAt,
             archived: doc.isArchived === true,
             sizeBytes: estimatedSize,
+            originalDatabase: dbPath,
+            originalFiles: cliPrev?.originalFiles,
             locator: JSON.stringify({ kind: 'vscdb', dbPath, composerId } satisfies CursorLocator),
             dialogue: !cwd && (cliPrev ? cliPrev.dialogue === true : true),
           });

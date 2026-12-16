@@ -6168,7 +6168,8 @@ interface ElectronAPI {
       onChanged: (cb: () => void) => () => void;
     };
     sessionImport: {
-      scan: (request?: { force?: boolean; includeOfficial?: boolean }) => Promise<import('../shared/sessionImport').ImportScanResult>;
+      scan: (request?: { force?: boolean; includeOfficial?: boolean; forSettings?: boolean }) => Promise<import('../shared/sessionImport').ImportScanResult>;
+      deleteOriginals: (request: import('../shared/sessionImport').DeleteImportOriginalsRequest) => Promise<import('../shared/sessionImport').DeleteImportOriginalsResult>;
       start: (keys: string[]) => Promise<import('../shared/sessionImport').ImportJobView>;
       status: (requestId?: string) => Promise<import('../shared/sessionImport').ImportJobView | null>;
       cancel: (requestId: string) => Promise<boolean>;

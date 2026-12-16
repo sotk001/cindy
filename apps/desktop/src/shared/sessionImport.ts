@@ -58,6 +58,7 @@ export interface ImportCandidate {
 }
 
 export interface ImportScanResult {
+  deletionToken?: string;
   officialHistory?: { status: 'scanned' | 'missing' | 'failed' | 'busy'; skipped: number; current: number };
   candidates: ImportCandidate[];
   hiddenCounts: { cindy: number; temp: number; internal: number; imported: number };
@@ -65,6 +66,16 @@ export interface ImportScanResult {
   sourceErrors: Array<{ id: ImportSourceId; message: string }>;
   scannedAt: number;
 }
+
+export interface DeleteImportOriginalsRequest {
+  token: string;
+  group: boolean;
+  keys: string[];
+}
+
+export type DeleteImportOriginalsResult =
+  | { status: 'cancelled' | 'busy' | 'changed' }
+  | { status: 'done'; deleted: number; skipped: number };
 
 export function canQuickImport(candidate: ImportCandidate): boolean {
   return !candidate.hidden && !candidate.unsupportedVersion && candidate.missingDir === false;

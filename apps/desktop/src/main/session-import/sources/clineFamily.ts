@@ -10,6 +10,7 @@ import {
   firstNonEmpty,
   isRecord,
   makeTitle,
+  originalFile,
   str,
   toMs,
 } from './common.js';
@@ -136,6 +137,7 @@ function makeClineAdapter(variant: ClineVariant): SourceAdapter {
             updatedAt: Math.max(idxMeta?.ts ?? 0, Math.floor(stat.mtimeMs)),
             archived: false,
             sizeBytes: stat.size,
+            originalFiles: [originalFile(historyFile, stat)],
             locator: JSON.stringify({ historyFile } satisfies ClineLocator),
             dialogue: !cwd,
           });

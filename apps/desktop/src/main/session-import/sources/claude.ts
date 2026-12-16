@@ -280,6 +280,7 @@ async function list(): Promise<SourceListResult> {
       updatedAt: Math.floor(f.mtimeMs),
       archived: false,
       sizeBytes: f.size + (await sidecarSize(f.file)),
+      originalFiles: [f],
       locator: JSON.stringify({ file: f.file } satisfies ClaudeLocator),
       ...(head.cindy ? { ranByCindy: true } : {}),
     });

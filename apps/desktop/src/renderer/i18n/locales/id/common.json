@@ -4040,6 +4040,17 @@
       }
     },
     "sessionImport": {
+      "remove": {
+        "hint": "Impor menyimpan data asli. Klik kanan tugas atau folder untuk menghapus data asli lokal secara permanen.",
+        "title": "Hapus {{total}} tugas asli lokal secara permanen?",
+        "group": "Hanya tugas yang ditampilkan di folder ini dengan filter saat ini yang akan dihapus, terlepas dari pilihan centang.",
+        "warning": "Seluruh tugas akan dihapus dari sumber, termasuk pesan yang pernah diimpor. Tindakan ini tidak dapat dibatalkan. Salinan impor, folder dan berkas proyek tetap ada.",
+        "confirm": "Hapus permanen",
+        "done": "{{total}} tugas asli lokal dihapus",
+        "partial": "{{deleted}} dihapus, {{skipped}} gagal. Tutup aplikasi sumber dan pindai ulang.",
+        "changed": "Data asli berubah, dilindungi, atau tidak dapat dihapus. Tutup aplikasi sumber dan pindai ulang.",
+        "busy": "Impor atau penghapusan sedang berlangsung. Coba lagi nanti."
+      },
       "official": {
         "name": "Cindy (resmi)",
         "pending": "Pesan baru: {{messages}}",

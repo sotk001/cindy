@@ -6812,8 +6812,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
       onChanged: (cb: () => void) => fanOutProjectAliasesChanged(cb as IpcCallback),
     },
     sessionImport: {
-      scan: (request?: { force?: boolean; includeOfficial?: boolean }): Promise<unknown> =>
+      scan: (request?: { force?: boolean; includeOfficial?: boolean; forSettings?: boolean }): Promise<unknown> =>
         ipcRenderer.invoke('local-db:session-import:scan', request),
+      deleteOriginals: (request: import('../shared/sessionImport').DeleteImportOriginalsRequest) =>
+        ipcRenderer.invoke('dialog:delete-session-import-originals', request),
       start: (keys: string[]): Promise<unknown> =>
         ipcRenderer.invoke('local-db:session-import:start', { keys }),
       status: (requestId?: string): Promise<unknown> =>

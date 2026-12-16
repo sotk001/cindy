@@ -17,6 +17,14 @@ export {
   type NativeHarness,
 } from '../../shared/sessionImport.js';
 
+export interface OriginalFile {
+  file: string;
+  size: number;
+  mtimeMs: number;
+  dev: number;
+  ino: number;
+}
+
 export interface SourceSession {
   source: ImportSourceId;
   sourceSessionId: string;
@@ -28,6 +36,8 @@ export interface SourceSession {
   sizeBytes: number;
   newMessages?: number;
   locator: string;
+  originalFiles?: OriginalFile[];
+  originalDatabase?: string;
   dialogue?: boolean;
   unsupportedVersion?: string;
   ranByCindy?: boolean;

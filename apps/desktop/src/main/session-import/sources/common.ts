@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type Database from 'better-sqlite3';
 
 import { createBetterSqliteDatabase } from '../../localDb/betterSqliteFactory.js';
-import type { NormalizedMessage } from '../types.js';
+import type { NormalizedMessage, OriginalFile } from '../types.js';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -135,12 +135,16 @@ export function cleanUserText(text: string): string {
   return out.includes('<user_query>') ? out.replace(USER_QUERY_WRAPPER, '$1').trim() : out;
 }
 
+export function originalFile(file: string, { size, mtimeMs, dev, ino }: import('node:fs').Stats): OriginalFile {
+  return { file, size, mtimeMs, dev, ino };
+}
+
 export async function walkFiles(
   root: string,
   match: (name: string, full: string) => boolean,
   opts: { maxDepth?: number; skipDir?: (name: string) => boolean } = {},
-): Promise<Array<{ file: string; mtimeMs: number; size: number }>> {
-  const out: Array<{ file: string; mtimeMs: number; size: number }> = [];
+): Promise<OriginalFile[]> {
+  const out: OriginalFile[] = [];
   const maxDepth = opts.maxDepth ?? 6;
   const visit = async (dir: string, depth: number): Promise<void> => {
     if (depth > maxDepth) return;
@@ -157,7 +161,7 @@ export async function walkFiles(
         await visit(full, depth + 1);
       } else if (entry.isFile() && match(entry.name, full)) {
         const stat = await fsp.stat(full).catch(() => null);
-        if (stat) out.push({ file: full, mtimeMs: stat.mtimeMs, size: stat.size });
+        if (stat) out.push(originalFile(full, stat));
       }
     }
   };

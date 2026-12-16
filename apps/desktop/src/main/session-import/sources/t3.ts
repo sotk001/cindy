@@ -192,6 +192,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
             updatedAt,
             archived: row.archived_at !== null && row.archived_at !== undefined && str(row.archived_at) !== '',
             sizeBytes: Math.max(1024, Number(row.total_bytes ?? 0)),
+            originalDatabase: dbPath,
             locator: JSON.stringify({ dbPath, threadId } satisfies T3Locator),
             dialogue: !cwd,
             ...(ranByCindy ? { ranByCindy: true } : {}),

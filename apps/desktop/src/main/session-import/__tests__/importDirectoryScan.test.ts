@@ -7,6 +7,8 @@ import { utilityProcess } from 'electron';
 import { afterEach, expect, it, vi } from 'vitest';
 import { gitMarkers, inspectDirectory } from '../importDirectoryProcess';
 import { invalidateImportScan, scanImportSources } from '../scan';
+import { deleteLocalOriginals } from '../deleteOriginalsCore';
+import { walkFiles } from '../sources/common';
 import type { SourceSession } from '../types';
 import { installImportRuntime } from '../sessionImportOwnership';
 import { installOfficialHistoryImport } from '../officialHistory';
@@ -44,13 +46,47 @@ it('includes pending official messages only for the task import page', async () 
   fixtures.sessions = [];
   installOfficialHistoryImport(async () => ({
     status: 'scanned', current: 2, skipped: 1,
-    candidates: [{ id: 's', title: 'Chat', cwd: null, createdAt: 1, updatedAt: 2, sizeBytes: 42, newMessages: 3, archived: false }],
+    candidates: [{ id: 's', title: 'Chat', cwd: null, createdAt: 1, updatedAt: 2, sizeBytes: 42, newMessages: 3, archived: false, revision: 's1' }],
   }));
   expect((await scanImportSources()).candidates).toEqual([]);
   const result = await scanImportSources(false, true);
   expect(result.officialHistory).toEqual({ status: 'scanned', current: 2, skipped: 1 });
   expect(result.candidates).toMatchObject([{ key: 'cindy-official:s', newMessages: 3, hidden: null, dialogue: true }]);
   expect((await scanImportSources()).candidates).toEqual([]);
+});
+
+it('confirms only the listed originals from the local view, then invalidates the selection', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'cindy-delete-test-'));
+  try {
+    for (const name of ['a', 'b', 'filtered', 'imported']) await writeFile(path.join(root, name + '.jsonl'), name);
+    await writeFile(path.join(root, 'project.txt'), 'keep');
+    const files = await walkFiles(root, name => name.endsWith('.jsonl'));
+    fixtures.sessions = files.map(file => ({
+      source: 'codex', sourceSessionId: path.basename(file.file, '.jsonl'), title: 'Test', cwd: null, dialogue: true,
+      createdAt: 0, updatedAt: 0, archived: false, sizeBytes: file.size, locator: '', originalFiles: [file],
+    }));
+    const sender = {};
+    const scan = await scanImportSources(true, false, sender);
+    const selection = { token: scan.deletionToken!, keys: ['codex:a', 'codex:b'], group: true };
+    expect(JSON.stringify(scan)).not.toContain('originalFiles');
+    expect((await scanImportSources()).deletionToken).toBeUndefined();
+    const confirm = vi.fn(async () => true);
+    expect(await deleteLocalOriginals({}, selection, confirm)).toEqual({ status: 'changed' });
+    expect(await deleteLocalOriginals(sender, { ...selection, keys: ['codex:imported'] }, confirm)).toEqual({ status: 'changed' });
+    expect(await deleteLocalOriginals(sender, { ...selection, group: false }, confirm)).toEqual({ status: 'changed' });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(await deleteLocalOriginals(sender, { ...selection, group: false, keys: ['codex:a'] }, async prompt => {
+      expect(prompt.count).toBe(1);
+      return false;
+    })).toEqual({ status: 'cancelled' });
+    expect(await readFile(path.join(root, 'a.jsonl'), 'utf8')).toBe('a');
+    expect(await deleteLocalOriginals(sender, selection, confirm)).toEqual({ status: 'done', deleted: 2, skipped: 0 });
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ count: 2, group: true }));
+    expect((await fs.readdir(root)).sort()).toEqual(['filtered.jsonl', 'imported.jsonl', 'project.txt']);
+    expect(await deleteLocalOriginals(sender, selection, confirm)).toEqual({ status: 'changed' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 it('distinguishes missing directories, ordinary repositories and linked worktrees on disk', async () => {

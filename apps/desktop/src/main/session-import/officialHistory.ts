@@ -23,12 +23,18 @@ export async function scanOfficialHistory(): Promise<{
   }
   return {
     summary: { status: 'scanned', skipped: result.skipped, current: result.current },
-    sessions: result.candidates.map(({ id, ...data }) => ({
-      ...data, source: 'cindy-official', sourceSessionId: id, locator: id, dialogue: data.cwd === null,
+    sessions: result.candidates.map(({ id, revision, ...data }) => ({
+      ...data, source: 'cindy-official', sourceSessionId: id, locator: revision, dialogue: data.cwd === null,
     })),
   };
 }
 
 export async function importOfficialHistory(sessionId: string) {
   return handle?.({ action: 'import', sessionId });
+}
+
+export async function deleteOfficialOriginals(sessions: SourceSession[]) {
+  const originals = sessions.map(s => ({ id: s.sourceSessionId, revision: s.locator }));
+  const result = await handle?.({ action: 'delete', originals });
+  return result?.status === 'done' ? result.sessions : 0;
 }

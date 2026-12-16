@@ -4043,6 +4043,17 @@
       }
     },
     "sessionImport": {
+      "remove": {
+        "hint": "Import keeps originals. Right-click a task or folder to permanently delete local originals.",
+        "title": "Permanently delete local originals ({{total}})?",
+        "group": "Only tasks listed in this folder with the current filters will be deleted, regardless of checkboxes.",
+        "warning": "This permanently removes entire tasks from the source, including previously imported messages. Imported copies, project folders and files are kept. This cannot be undone.",
+        "confirm": "Delete permanently",
+        "done": "Local originals deleted ({{total}})",
+        "partial": "Deleted {{deleted}}. Could not delete {{skipped}}. Close the source app and rescan.",
+        "changed": "Originals changed, are protected or cannot be deleted. Close the source app and rescan.",
+        "busy": "An import or deletion is in progress. Try again later."
+      },
       "official": {
         "name": "Cindy (official)",
         "pending": "New messages: {{messages}}",

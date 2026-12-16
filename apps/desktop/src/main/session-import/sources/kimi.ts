@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { parseJsonLine, readLines } from '../lineReader.js';
 import type { NormalizedImage, NormalizedMessage, ReadContext, ScanContext, SourceAdapter, SourceListResult, SourceSession } from '../types.js';
-import { envDir, firstNonEmpty, isInjectedContextText, isRecord, makeTitle, parseDataUrl, parseMaybeJson, str, stringifyOutput, toMs, walkFiles } from './common.js';
+import { envDir, firstNonEmpty, isInjectedContextText, isRecord, makeTitle, originalFile, parseDataUrl, parseMaybeJson, str, stringifyOutput, toMs, walkFiles } from './common.js';
 
 type KimiLocator = { kind: 'code'; dir: string } | { kind: 'cli'; dir: string };
 
@@ -146,6 +146,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
           updatedAt: toMs(state.updatedAt) || Math.floor(mtimeMs),
           archived: state.archived === true,
           sizeBytes: size,
+          originalFiles: [originalFile(path.join(dir, 'agents', 'main', 'wire.jsonl'), wire)],
           locator: JSON.stringify({ kind: 'code', dir } satisfies KimiLocator),
         });
       } catch {
@@ -183,6 +184,7 @@ async function list(ctx: ScanContext): Promise<SourceListResult> {
           updatedAt: Math.floor(context.mtimeMs),
           archived: false,
           sizeBytes: context.size,
+          originalFiles: [originalFile(path.join(dir, 'context.jsonl'), context)],
           locator: JSON.stringify({ kind: 'cli', dir } satisfies KimiLocator),
         });
       } catch {

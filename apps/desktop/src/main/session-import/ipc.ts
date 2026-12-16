@@ -1,5 +1,8 @@
-import { ipcMain } from 'electron';
+import { BrowserWindow, dialog, ipcMain } from 'electron';
 
+import { t } from '../i18n.desktop.js';
+import { isHostClientMode } from '../host-client-mode.js';
+import { deleteLocalOriginals } from './deleteOriginalsCore.js';
 import { throwIpcError } from '../utils/ipcValidate.js';
 import { assertTrustedAppRendererEvent } from '../security/trustedAppRenderer.js';
 import { isOfficialHistoryKey } from './officialHistory.js';
@@ -10,6 +13,7 @@ import {
   beginImportRecovery, recoverInterruptedImports,
   relocateImportedSession,
   startImport,
+  whileImportsIdle,
 } from './executor.js';
 import { registerSessionImportRemoteResource } from './remoteResource.js';
 import { invalidateImportScan, scanImportSources } from './scan.js';
@@ -34,11 +38,40 @@ export function registerSessionImportIpc(): void {
   invalidateImportScan();
   registerSessionImportRemoteResource();
 
-  ipcMain.handle('local-db:session-import:scan', async (event, request?: { force?: unknown; includeOfficial?: unknown }): Promise<ImportScanResult> => {
+  ipcMain.handle('local-db:session-import:scan', async (event, request?: { force?: unknown; includeOfficial?: unknown; forSettings?: unknown }): Promise<ImportScanResult> => {
     const official = request?.includeOfficial === true;
-    if (official) assertTrustedAppRendererEvent(event);
+    const local = request?.forSettings === true && !isHostClientMode();
+    if (official || local) assertTrustedAppRendererEvent(event);
     beginImportRecovery();
-    return scanImportSources(request?.force === true, official);
+    return scanImportSources(request?.force === true, official, local ? event.sender : undefined);
+  });
+
+  ipcMain.handle('dialog:delete-session-import-originals', async (event, request?: { token?: unknown; group?: unknown; keys?: unknown }) => {
+    assertTrustedAppRendererEvent(event);
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || isHostClientMode()) throwIpcError('PRECONDITION_FAILED', 'Local desktop required');
+    const keys = keysOf(request);
+    if (typeof request?.token !== 'string' || typeof request.group !== 'boolean' || !Array.isArray(request.keys) || keys.length !== request.keys.length) {
+      throwIpcError('INVALID_PARAMS', 'Invalid selection');
+    }
+    const selection = { token: request.token, group: request.group, keys };
+    const result = await whileImportsIdle(() => deleteLocalOriginals(event.sender, selection, async prompt => {
+      const labels = [...prompt.sources].map(([id, entry]) =>
+        (id === 'cindy-official' ? t('settings.sessionImport.official.name') : entry.label) + ' × ' + entry.count);
+      const name = prompt.target || (prompt.group ? t('settings.sessionImport.dialogue') : t('settings.sessionImport.untitled'));
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'warning', noLink: true, defaultId: 0, cancelId: 0,
+        title: t('settings.sessionImport.title'),
+        message: t('settings.sessionImport.remove.title').replace('{{total}}', String(prompt.count)),
+        detail: [name.replace(/[\x00-\x1f\u202a-\u202e]/g, ' ').slice(0, 180), labels.join(' · '),
+          prompt.group ? t('settings.sessionImport.remove.group') : '', t('settings.sessionImport.remove.warning')].filter(Boolean).join('\n\n'),
+        buttons: [t('settings.sessionImport.confirm.cancel'), t('settings.sessionImport.remove.confirm')],
+      });
+      if (response !== 1 || win.isDestroyed()) return false;
+      assertTrustedAppRendererEvent(event);
+      return true;
+    }));
+    return result ?? { status: 'busy' };
   });
 
   ipcMain.handle('local-db:session-import:start', async (event, request: unknown): Promise<ImportJobView> => {
