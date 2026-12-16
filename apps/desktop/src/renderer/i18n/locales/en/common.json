@@ -4043,6 +4043,8 @@
       }
     },
     "sessionImport": {
+      "openFolder": "Open record folder",
+      "openFolderFailed": "Could not locate the original. Scan again.",
       "remove": {
         "hint": "Import keeps originals. Right-click a task or folder to permanently delete local originals.",
         "title": "Permanently delete local originals ({{total}})?",

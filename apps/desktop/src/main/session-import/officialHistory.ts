@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { OfficialHistoryAction, OfficialHistorySyncResult } from '../../shared/officialHistorySync.js';
 import type { ImportScanResult, SourceSession } from './types.js';
 
@@ -10,6 +11,11 @@ export function installOfficialHistoryImport(handler: OfficialHistoryHandler) {
 
 export function isOfficialHistoryKey(key: string) {
   return key.startsWith('cindy-official:');
+}
+
+export function officialHistoryDatabase(appData: string | null, ownerId: string | null | undefined) {
+  if (!appData || !ownerId || path.win32.basename(ownerId) !== ownerId || ownerId.includes(':')) return undefined;
+  return path.join(appData, 'Cindy', 'cindy-' + ownerId + '.db');
 }
 
 export async function scanOfficialHistory(): Promise<{

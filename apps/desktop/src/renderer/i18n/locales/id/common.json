@@ -4040,6 +4040,8 @@
       }
     },
     "sessionImport": {
+      "openFolder": "Buka folder rekaman",
+      "openFolderFailed": "Data asli tidak ditemukan. Pindai ulang.",
       "remove": {
         "hint": "Impor menyimpan data asli. Klik kanan tugas atau folder untuk menghapus data asli lokal secara permanen.",
         "title": "Hapus {{total}} tugas asli lokal secara permanen?",

@@ -67,14 +67,14 @@ export interface ImportScanResult {
   scannedAt: number;
 }
 
-export interface DeleteImportOriginalsRequest {
+export interface ImportOriginalsSelection {
   token: string;
   group: boolean;
   keys: string[];
 }
 
-export type DeleteImportOriginalsResult =
-  | { status: 'cancelled' | 'busy' | 'changed' }
+export type ImportOriginalsMenuResult =
+  | { status: 'cancelled' | 'busy' | 'changed' | 'opened' | 'open-failed' }
   | { status: 'done'; deleted: number; skipped: number };
 
 export function canQuickImport(candidate: ImportCandidate): boolean {

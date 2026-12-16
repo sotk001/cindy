@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { DeleteImportOriginalsRequest, DeleteImportOriginalsResult } from '../../shared/sessionImport.js';
+import type { ImportOriginalsSelection, ImportOriginalsMenuResult } from '../../shared/sessionImport.js';
 import { deleteOfficialOriginals } from './officialHistory.js';
 import { planOriginalRemoval } from './originalStorageCore.js';
 import { invalidateImportScan, resolveLocalOriginals } from './scan.js';
@@ -15,9 +15,9 @@ export interface OriginalDeletionPrompt {
 
 export async function deleteLocalOriginals(
   sender: object,
-  request: DeleteImportOriginalsRequest,
+  request: ImportOriginalsSelection,
   confirm: (prompt: OriginalDeletionPrompt) => Promise<boolean>,
-): Promise<DeleteImportOriginalsResult> {
+): Promise<ImportOriginalsMenuResult> {
   const { keys, group, token } = request;
   const view = resolveLocalOriginals(sender, token, keys);
   if (!view || (!group && keys.length !== 1)) return { status: 'changed' };

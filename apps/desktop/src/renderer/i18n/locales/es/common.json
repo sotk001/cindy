@@ -4091,6 +4091,8 @@
       }
     },
     "sessionImport": {
+      "openFolder": "Abrir carpeta de registros",
+      "openFolderFailed": "No se encontró el original. Vuelve a analizar.",
       "remove": {
         "hint": "Al importar se conservan los originales. Haz clic derecho en una tarea o carpeta para eliminar los originales locales.",
         "title": "¿Eliminar permanentemente los originales locales ({{total}})?",

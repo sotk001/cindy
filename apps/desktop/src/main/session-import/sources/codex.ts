@@ -195,7 +195,7 @@ async function list(): Promise<SourceListResult> {
         tokensUsed: thread.tokensUsed,
       };
       const rollouts = byThread.get(id);
-      const matched = rollouts?.some(r => path.resolve(r.file) === path.resolve(file.file));
+      const matched = rollouts?.find(r => path.resolve(r.file) === path.resolve(file.file));
       sessions.set(id, {
         source: 'codex',
         sourceSessionId: id,
@@ -205,7 +205,9 @@ async function list(): Promise<SourceListResult> {
         updatedAt: thread.updatedAt,
         archived: thread.archived,
         sizeBytes: file.size,
-        ...(matched ? { originalFiles: rollouts, originalDatabase: thread.sourceDbPath ?? undefined } : {}),
+        ...(matched && rollouts ? {
+          originalFiles: [matched, ...rollouts.filter(r => r !== matched)], originalDatabase: thread.sourceDbPath ?? undefined,
+        } : {}),
         locator: JSON.stringify(locator),
         dialogue: thread.workspaceKind === 'dialogue' || !thread.cwd,
         ...(ranByCindy ? { ranByCindy: true } : {}),

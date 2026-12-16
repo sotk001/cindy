@@ -4043,6 +4043,8 @@
       }
     },
     "sessionImport": {
+      "openFolder": "Ordner der Aufzeichnung öffnen",
+      "openFolderFailed": "Original nicht gefunden. Bitte erneut scannen.",
       "remove": {
         "hint": "Beim Import bleiben Originale erhalten. Per Rechtsklick auf eine Aufgabe oder einen Ordner lassen sich lokale Originale dauerhaft löschen.",
         "title": "Lokale Originale endgültig löschen ({{total}})?",

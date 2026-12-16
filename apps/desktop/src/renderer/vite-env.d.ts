@@ -6169,7 +6169,7 @@ interface ElectronAPI {
     };
     sessionImport: {
       scan: (request?: { force?: boolean; includeOfficial?: boolean; forSettings?: boolean }) => Promise<import('../shared/sessionImport').ImportScanResult>;
-      deleteOriginals: (request: import('../shared/sessionImport').DeleteImportOriginalsRequest) => Promise<import('../shared/sessionImport').DeleteImportOriginalsResult>;
+      showOriginalsMenu: (request: import('../shared/sessionImport').ImportOriginalsSelection) => Promise<import('../shared/sessionImport').ImportOriginalsMenuResult>;
       start: (keys: string[]) => Promise<import('../shared/sessionImport').ImportJobView>;
       status: (requestId?: string) => Promise<import('../shared/sessionImport').ImportJobView | null>;
       cancel: (requestId: string) => Promise<boolean>;

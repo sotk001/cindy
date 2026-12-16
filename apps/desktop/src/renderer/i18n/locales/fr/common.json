@@ -4091,6 +4091,8 @@
       }
     },
     "sessionImport": {
+      "openFolder": "Ouvrir le dossier des enregistrements",
+      "openFolderFailed": "Original introuvable. Relancez l’analyse.",
       "remove": {
         "hint": "L’importation conserve les originaux. Faites un clic droit sur une tâche ou un dossier pour supprimer les originaux locaux.",
         "title": "Supprimer définitivement les originaux locaux ({{total}}) ?",

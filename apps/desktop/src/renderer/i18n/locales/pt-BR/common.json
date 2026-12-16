@@ -4091,6 +4091,8 @@
       }
     },
     "sessionImport": {
+      "openFolder": "Abrir pasta de registros",
+      "openFolderFailed": "Não foi possível localizar o original. Verifique novamente.",
       "remove": {
         "hint": "A importação mantém os originais. Clique com o botão direito numa tarefa ou pasta para eliminar os originais locais.",
         "title": "Eliminar permanentemente os originais locais ({{total}})?",

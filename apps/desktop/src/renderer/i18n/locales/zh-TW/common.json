@@ -4005,6 +4005,8 @@
       }
     },
     "sessionImport": {
+      "openFolder": "開啟記錄資料夾",
+      "openFolderFailed": "無法找到原始記錄，請重新掃描。",
       "remove": {
         "hint": "匯入會保留原始記錄。右鍵點選任務或目錄可永久刪除本機原始記錄。",
         "title": "永久刪除 {{total}} 筆本機原始任務？",

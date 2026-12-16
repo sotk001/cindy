@@ -26,6 +26,24 @@ function inspect(file: string, protectedRoots: string[]) {
   return stat;
 }
 
+export function originalRecordFolders(sessions: SourceSession[], officialDatabase?: string) {
+  const folders = new Map<string, { folder: string; file: string; source: SourceSession['source'] }>();
+  for (const session of sessions) {
+    const file = session.source === 'cindy-official' ? officialDatabase
+      : session.originalFiles?.[0]?.file ?? session.originalDatabase;
+    if (!file || !path.isAbsolute(file)) continue;
+    const folder = path.dirname(file);
+    const key = process.platform === 'win32' ? folder.toLowerCase() : folder;
+    if (!folders.has(key)) folders.set(key, { folder, file, source: session.source });
+  }
+  return [...folders.values()];
+}
+
+export function revealOriginalRecord(file: string, reveal: (file: string) => void) {
+  inspect(file, []);
+  reveal(file);
+}
+
 function checkFile(original: OriginalFile, protectedRoots: string[]) {
   const stat = inspect(original.file, protectedRoots);
   requireMatch(stat.dev === original.dev && stat.ino === original.ino && stat.size === original.size && stat.mtimeMs === original.mtimeMs);
