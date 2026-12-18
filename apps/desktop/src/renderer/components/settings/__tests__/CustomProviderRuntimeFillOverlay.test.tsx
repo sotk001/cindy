@@ -75,6 +75,19 @@ function renderOverlay(value: RuntimeFillDialogState, onClose = vi.fn()) {
 }
 
 describe('CustomProviderRuntimeFillOverlay', () => {
+  it('closes without filling when no runtime is selected', () => {
+    const onClose = vi.fn();
+    renderOverlay(state({
+      targets: [{ agent: 'pi', draft: draft(), diffs: [{ field: 'models', targetState: 'empty' }] }],
+      selected: {},
+    }), onClose);
+    const checkbox = screen.getByRole('checkbox', { name: 'Pi' }) as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    expect(checkbox.closest('label')?.textContent).toContain('settings.providers.custom.runtimeFill.status.ready');
+    fireEvent.click(screen.getByRole('button', { name: 'settings.providers.custom.runtimeFill.apply' }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it('keeps the dialog open after an outside pointer press', () => {
     const onClose = vi.fn();
     renderOverlay(state(), onClose);

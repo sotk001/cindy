@@ -112,7 +112,7 @@ export function CustomProviderRuntimeFillOverlay({
   onClose: () => void;
   onContinue: () => void;
   onBack: () => void;
-  onToggleField: (agent: RuntimeFillAgent, field: RuntimeFillField) => void;
+  onToggleField: (agent: RuntimeFillAgent, field?: RuntimeFillField) => void;
   onApply: () => void;
 }) {
   const { t } = useTranslation();
@@ -255,6 +255,8 @@ export function CustomProviderRuntimeFillOverlay({
 
             <div className="flex flex-col gap-4">
               {state.targets.map((target) => {
+                const selectedFields = state.selected[target.agent];
+                if (state.stage === 'confirm' && !selectedFields) return null;
                 const targetName = runtimeNames[target.agent];
                 const conflictCount = target.diffs.filter(
                   (diff) => diff.targetState === 'conflict',
@@ -287,13 +289,24 @@ export function CustomProviderRuntimeFillOverlay({
                                 })}
                         </p>
                       </div>
-                      <span className="shrink-0 text-11 font-medium text-[var(--text-secondary)]">
+                      <label className="flex shrink-0 items-center gap-2 text-11 font-medium text-[var(--text-secondary)] has-[input]:cursor-pointer">
+                        {state.stage === 'review' && actionableCount > 0 && (
+                          <Checkbox
+                            data-settings-search-action="Select this runtime for filling"
+                            aria-label={targetName}
+                            checked={!!selectedFields?.length}
+                            indeterminate={!!selectedFields?.length && rows.some((row) =>
+                              !row.fields.every((field) => selectedFields.includes(field)),
+                            )}
+                            onChange={() => onToggleField(target.agent)}
+                          />
+                        )}
                         {actionableCount === 0 && incompatibleCount > 0
                           ? t('settings.providers.custom.runtimeFill.status.incompatible')
                           : conflictCount > 0
                             ? t('settings.providers.custom.runtimeFill.status.needsConfirm')
                             : t('settings.providers.custom.runtimeFill.status.ready')}
-                      </span>
+                      </label>
                     </div>
 
                     {state.stage === 'review' ? (
@@ -421,8 +434,7 @@ export function CustomProviderRuntimeFillOverlay({
               compact
               ref={primaryButtonRef}
               type="button"
-              onClick={state.stage === 'review' ? onContinue : onApply}
-              disabled={!hasSelection}
+              onClick={!hasSelection ? onClose : state.stage === 'review' ? onContinue : onApply}
             >
               {state.stage === 'review'
                 ? hasSelectedOverwrite

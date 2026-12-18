@@ -869,6 +869,11 @@ describe('ProviderConnectionDialog accessibility', () => {
     await user.clear(screen.getByLabelText('settings.providers.custom.fields.baseUrl'));
     await user.type(screen.getByLabelText('settings.providers.custom.fields.baseUrl'), nextSource);
     await user.click(screen.getByRole('button', { name: 'settings.providers.custom.runtimeFill.action' }));
+    const review = screen.getByRole('dialog', { name: 'settings.providers.custom.runtimeFill.reviewTitle' });
+    for (const checkbox of within(review).getAllByRole('checkbox')) {
+      expect((checkbox as HTMLInputElement).checked).toBe(false);
+      await user.click(checkbox);
+    }
     const overwrite = screen.queryByRole('button', { name: 'settings.providers.custom.runtimeFill.continue' });
     if (overwrite) {
       await user.click(overwrite);
@@ -961,6 +966,7 @@ describe('ProviderConnectionDialog accessibility', () => {
     await waitForInitialDialogFocus();
     await screen.findByText('settings.providers.custom.fields.apiKeySaved');
     await user.click(screen.getByRole('button', { name: 'settings.providers.custom.runtimeFill.action' }));
+    await user.click(screen.getByRole('checkbox', { name: 'settings.providers.custom.protocol.codex' }));
     await user.click(screen.getByRole('button', { name: 'settings.providers.custom.runtimeFill.continue' }));
     await user.click(screen.getByRole('checkbox', { name: /settings.providers.custom.runtimeFill.fields.endpointBundle/ }));
     await user.click(screen.getByRole('button', { name: 'settings.providers.custom.runtimeFill.applyOverwrite' }));

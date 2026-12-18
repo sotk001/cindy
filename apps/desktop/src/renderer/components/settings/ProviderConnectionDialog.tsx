@@ -1322,15 +1322,6 @@ export function ProviderConnectionDialog({
       return;
     }
 
-    const selected: Partial<Record<DialogAgentKind, RuntimeFillField[]>> = {};
-    for (const target of targets) {
-      selected[target.agent] = normalizeRuntimeFillSelection(
-        target.diffs
-          .filter((diff) => diff.targetState === 'empty' || diff.targetState === 'conflict')
-          .map((diff) => diff.field),
-        target.diffs,
-      );
-    }
     childLayerRef.current = null;
     setChildLayer(null);
     setRuntimeFill({
@@ -1340,7 +1331,7 @@ export function ProviderConnectionDialog({
       oauthPiUnavailable,
       stage: 'review',
       targets,
-      selected,
+      selected: {},
     });
   }, [activeTab, keyHydrationFailed, keyHydrationReady, picker, t, checkCopiedHeaders]);
 
@@ -1446,12 +1437,23 @@ export function ProviderConnectionDialog({
     else applyRuntimeFill();
   }, [applyRuntimeFill, runtimeFill]);
 
-  const toggleRuntimeFillField = useCallback((agent: DialogAgentKind, field: RuntimeFillField) => {
+  const toggleRuntimeFillField = useCallback((agent: DialogAgentKind, field?: RuntimeFillField) => {
     setRuntimeFill((prev) => {
       if (!prev) return prev;
       const target = prev.targets.find((candidate) => candidate.agent === agent);
       if (!target) return prev;
       const current = prev.selected[agent] ?? [];
+      if (!field) {
+        const selected = { ...prev.selected };
+        if (current.length) delete selected[agent];
+        else selected[agent] = normalizeRuntimeFillSelection(
+          target.diffs
+            .filter((diff) => diff.targetState === 'empty' || diff.targetState === 'conflict')
+            .map((diff) => diff.field),
+          target.diffs,
+        );
+        return { ...prev, selected };
+      }
       const toggledFields = runtimeFillFieldsForToggle(field, target.diffs);
       const allSelected = toggledFields.every((candidate) => current.includes(candidate));
       const nextFields = allSelected
