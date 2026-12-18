@@ -1,7 +1,7 @@
 import { clearGlmFlashDiscovery } from '../../../shared/glmRealtimeDiscovery';
 import { isLegacySub2apiCatalog } from '../../../shared/sub2apiCatalog';
 import { useFirstRunGuideConnectionDialog } from '@/features/first-run-guide/firstRunGuideStore';
-import { withSpeechApiPresets } from '../../../shared/speechProviderSetup';
+import { isRealtimeModel, withSpeechApiPresets } from '../../../shared/speechProviderSetup';
 import { ProviderNameSearch } from './ProviderNameSearch';
 import { providerSearchChoices, type ProviderSearchTarget } from './providerSearch';
 import { useDialogExit } from '@/hooks/useDialogExit';
@@ -110,6 +110,7 @@ import {
 import type {
   AgentKind,
   CustomProviderConfig,
+  CustomProviderRuntimeConfig,
   ProviderPreset,
   ProviderRuntimeModelConfig,
   ProviderView,
@@ -198,6 +199,17 @@ interface ImageGenerationReloadConfirmation {
 }
 
 type ModelRow = ProviderRuntimeModelConfig;
+
+function copyReasoningSettings(model?: ModelRow) {
+  if (model?.reasoning === undefined) return {};
+  const { reasoning, reasoningEfforts, reasoningDefaultEffort } = model;
+  return {
+    reasoning,
+    ...(reasoningEfforts !== undefined ? { reasoningEfforts: [...reasoningEfforts] } : {}),
+    ...(reasoningDefaultEffort ? { reasoningDefaultEffort } : {}),
+  };
+}
+
 interface ModelPickerState {
   agent: DialogAgentKind;
   models: ModelRow[];
@@ -217,12 +229,26 @@ interface RuntimeFields extends RuntimeFillDraft {
   models: ModelRow[];
   modelRouteBaseUrl?: string;
   headers: HeaderRow[];
+  copiedHeaderReview?: 'pending' | 'approved';
   modelsUrl: string;
   piCatalogProviderId?: string;
   catalogPresetId?: string;
   supportsImageGeneration: boolean;
   imageApi?: 'openai-images';
   videoApi?: ProviderVideoApi;
+}
+
+const PUBLIC_REQUEST_HEADERS = new Set([
+  'accept', 'accept-language', 'content-type', 'user-agent', 'anthropic-version', 'anthropic-beta', 'openai-beta',
+]);
+
+function needsCopiedHeaderReview(saved: CustomProviderRuntimeConfig, draft: RuntimeFields): boolean {
+  if (!saved.headers || !draft.baseUrl.trim()) return false;
+  if (draft.baseUrl.trim() === saved.baseUrl.trim() && draft.modelsUrl.trim() === (saved.modelsUrl ?? '').trim()) return false;
+  const privateValues = new Set(Object.entries(saved.headers)
+    .filter(([name]) => !PUBLIC_REQUEST_HEADERS.has(name.trim().toLowerCase()))
+    .map(([, value]) => value.trim()).filter(Boolean));
+  return draft.headers.some(({ name, value }) => name.trim() && privateValues.has(value.trim()));
 }
 
 function followsDefaultConnection(agent: DialogAgentKind, value: RuntimeFields, source: RuntimeFields): boolean {
@@ -759,9 +785,17 @@ export function ProviderConnectionDialog({
         const updated = { ...fn(prev) };
         if (initial) {
           for (const agent of AGENTS) {
+            const saved = initial.runtimes[agent];
+            if (!saved?.headers) continue;
             const next = updated[agent];
-            if (initial.runtimes[agent]?.headers && next.headers === prev[agent].headers &&
-                runtimeFillEndpointUrlsChanged(prev[agent], next)) {
+            const endpointChanged = runtimeFillEndpointUrlsChanged(prev[agent], next);
+            if (duplicate && (endpointChanged || next.headers !== prev[agent].headers)) {
+              updated[agent] = {
+                ...next,
+                headersState: undefined,
+                copiedHeaderReview: needsCopiedHeaderReview(saved, next) ? 'pending' : undefined,
+              };
+            } else if (endpointChanged && next.headers === prev[agent].headers) {
               updated[agent] = { ...next, headers: [{ name: '', value: '' }], headersState: undefined };
             }
           }
@@ -800,7 +834,7 @@ export function ProviderConnectionDialog({
         return normalized;
       });
     },
-    [rowId, simpleAdding, activeTab, initial],
+    [rowId, simpleAdding, activeTab, initial, duplicate],
   );
 
   const loadedKeyRef = useRef<Record<DialogAgentKind, string>>({
@@ -1222,12 +1256,20 @@ export function ProviderConnectionDialog({
     [restoreHydratedKey, setRtSynced],
   );
 
+  const checkCopiedHeaders = useCallback((agent: DialogAgentKind) => {
+    if (rt[agent].copiedHeaderReview !== 'pending') return true;
+    setActiveTab(agent);
+    reportFieldError(`${agent}:reuseHeaders`, t('settings.providers.custom.reviewHeaders'));
+    return false;
+  }, [rt, reportFieldError, t]);
+
   const openRuntimeFill = useCallback(() => {
     if (modelFetchInFlightRef.current || picker) {
       toast.info(t('settings.providers.custom.runtimeFill.modelsBusy'));
       return;
     }
     const source = activeTab;
+    if (!checkCopiedHeaders(source)) return;
     const usesApiKey = authModeRef.current === 'apiKey';
     if (usesApiKey && !keyHydrationReady) {
       toast.info(t('settings.providers.custom.runtimeFill.loadingKeys'));
@@ -1300,7 +1342,7 @@ export function ProviderConnectionDialog({
       targets,
       selected,
     });
-  }, [activeTab, keyHydrationFailed, keyHydrationReady, picker, t]);
+  }, [activeTab, keyHydrationFailed, keyHydrationReady, picker, t, checkCopiedHeaders]);
 
   const applyRuntimeFill = useCallback(() => {
     if (!runtimeFill) return;
@@ -1443,6 +1485,11 @@ export function ProviderConnectionDialog({
   const fixedTemplateEndpoint = activeTab !== 'pi' && templateBound && !endpointTemplate?.includes('{');
   const displayedBaseUrl = fixedTemplateEndpoint && f.catalogPresetId === 'google-gemini-api'
     ? resolveProviderConnectionProbeRoute(activeTab, f, presets)?.baseUrl ?? f.baseUrl : f.baseUrl;
+  const realtimeBaseUrl = authMode === 'apiKey' ? URL.parse(displayedBaseUrl) : null;
+  const showRealtimeHttpsHint = realtimeBaseUrl?.protocol === 'http:' &&
+    !realtimeBaseUrl.username && !realtimeBaseUrl.password && !realtimeBaseUrl.search && !realtimeBaseUrl.hash &&
+    !isLoopbackProviderUrl(displayedBaseUrl) &&
+    f.models.some(model => model.id.trim() && !model.missingUpstream && isRealtimeModel(model));
   const canShowImageGenerationAdvanced =
     activeTab === 'codex' && canRuntimeUseNativeImageGeneration(f);
   useEffect(() => {
@@ -1498,6 +1545,7 @@ export function ProviderConnectionDialog({
       toast.error(t('settings.providers.custom.errors.baseUrlInvalid'));
       return;
     }
+    if (!checkCopiedHeaders(agent)) return;
     const headers: Record<string, string> = {};
     for (const h of rf.headers) {
       const n = h.name.trim();
@@ -1595,7 +1643,7 @@ export function ProviderConnectionDialog({
         ...(useSaved ? {} : { modelId: firstModel }) } }));
       if (ipc?.message) toast.error(ipc.message);
     }
-  }, [activeTab, authMode, rt, t, savedBaselineFor, initial, presets, matchesEndpointTemplate, catalogModels, simpleAdding, setRtSynced, picker, draft, setupSource, duplicate]);
+  }, [activeTab, authMode, rt, t, savedBaselineFor, initial, presets, matchesEndpointTemplate, catalogModels, simpleAdding, setRtSynced, picker, draft, setupSource, duplicate, checkCopiedHeaders]);
 
   const anyFetching = fetchingModels['claude-code'] || fetchingModels.codex || fetchingModels.pi;
 
@@ -1626,6 +1674,7 @@ export function ProviderConnectionDialog({
       toast.error(t('settings.providers.custom.errors.baseUrlInvalid'));
       return;
     }
+    if (!checkCopiedHeaders(agent)) return;
     const headers: Record<string, string> = {};
     for (const h of rf.headers) {
       const n = h.name.trim();
@@ -1694,15 +1743,7 @@ export function ProviderConnectionDialog({
             ...(m.supportsImageInput !== undefined
               ? { supportsImageInput: m.supportsImageInput }
               : {}),
-            ...(m.reasoning !== undefined
-              ? {
-                  reasoning: m.reasoning,
-                  reasoningEfforts: [...(m.reasoningEfforts ?? [])],
-                  ...(m.reasoningDefaultEffort
-                    ? { reasoningDefaultEffort: m.reasoningDefaultEffort }
-                    : {}),
-                }
-              : {}),
+            ...copyReasoningSettings(m),
           }))
           .filter((m) => m.id.length > 0);
         const glmFlashUnavailable = 'glmFlashProbe' in result && result.glmFlashProbe === 'unavailable';
@@ -1741,15 +1782,7 @@ export function ProviderConnectionDialog({
               ...(cur?.supportsImageInput !== undefined
                 ? { supportsImageInput: cur.supportsImageInput }
                 : {}),
-              ...(cur?.reasoning !== undefined
-                ? {
-                    reasoning: cur.reasoning,
-                    reasoningEfforts: [...(cur.reasoningEfforts ?? [])],
-                    ...(cur.reasoningDefaultEffort
-                      ? { reasoningDefaultEffort: cur.reasoningDefaultEffort }
-                      : {}),
-                  }
-                : {}),
+              ...copyReasoningSettings(cur),
             };
           }),
         ];
@@ -1783,7 +1816,7 @@ export function ProviderConnectionDialog({
       modelFetchInFlightRef.current = false;
       setFetchingModels((prev) => ({ ...prev, [agent]: false }));
     }
-  }, [activeTab, authMode, rt, fetchingModels, initial, picker, runtimeFill, savedBaselineFor, t, matchesEndpointTemplate, setRtSynced, setupSource, duplicate]);
+  }, [activeTab, authMode, rt, fetchingModels, initial, picker, runtimeFill, savedBaselineFor, t, matchesEndpointTemplate, setRtSynced, setupSource, duplicate, checkCopiedHeaders]);
 
   const applyPicker = useCallback(() => {
     if (!picker) return;
@@ -1800,14 +1833,9 @@ export function ProviderConnectionDialog({
       const contextWindow = latest?.contextWindow ?? m.contextWindow;
       const defaultEnabled = latest?.defaultEnabled ?? m.defaultEnabled;
       const supportsImageInput = latest ? latest.supportsImageInput : m.supportsImageInput;
-      const reasoning = latest ? latest.reasoning : m.reasoning;
-      const reasoningEfforts = latest ? latest.reasoningEfforts : m.reasoningEfforts;
       const interfaceId = latest ? latest.interfaceId : m.interfaceId;
       const api = latest ? latest.api : m.api;
       const piApi = latest ? latest.piApi : m.piApi;
-      const reasoningDefaultEffort = latest
-        ? latest.reasoningDefaultEffort
-        : m.reasoningDefaultEffort;
       return {
         id: m.id,
         name: latest?.name.trim() ? latest.name.trim() : m.name,
@@ -1829,13 +1857,7 @@ export function ProviderConnectionDialog({
         ...(contextWindow !== undefined ? { contextWindow } : {}),
         ...(typeof defaultEnabled === 'boolean' ? { defaultEnabled } : {}),
         ...(supportsImageInput !== undefined ? { supportsImageInput } : {}),
-        ...(reasoning !== undefined
-          ? {
-              reasoning,
-              reasoningEfforts: [...(reasoningEfforts ?? [])],
-              ...(reasoningDefaultEffort ? { reasoningDefaultEffort } : {}),
-            }
-          : {}),
+        ...copyReasoningSettings(latest ?? m),
       };
     });
     for (const m of previousModels) {
@@ -1864,15 +1886,7 @@ export function ProviderConnectionDialog({
           ...(m.supportsImageInput !== undefined
             ? { supportsImageInput: m.supportsImageInput }
             : {}),
-          ...(m.reasoning !== undefined
-            ? {
-                reasoning: m.reasoning,
-                reasoningEfforts: [...(m.reasoningEfforts ?? [])],
-                ...(m.reasoningDefaultEffort
-                  ? { reasoningDefaultEffort: m.reasoningDefaultEffort }
-                  : {}),
-              }
-            : {}),
+          ...copyReasoningSettings(m),
         });
       }
     }
@@ -1988,15 +2002,7 @@ export function ProviderConnectionDialog({
           ...(m.supportsImageInput !== undefined
             ? { supportsImageInput: m.supportsImageInput }
             : {}),
-          ...(m.reasoning !== undefined
-            ? {
-                reasoning: m.reasoning,
-                reasoningEfforts: [...(m.reasoningEfforts ?? [])],
-                ...(m.reasoningDefaultEffort
-                  ? { reasoningDefaultEffort: m.reasoningDefaultEffort }
-                  : {}),
-              }
-            : {}),
+          ...copyReasoningSettings(m),
         }))
         .filter((m) => m.id && m.name);
       const requestPath = a === 'pi' ? '' : rf.requestPath.trim();
@@ -2022,6 +2028,7 @@ export function ProviderConnectionDialog({
         const n = h.name.trim();
         if (n) headers[n] = h.value.trim();
       }
+      if (!checkCopiedHeaders(a)) return;
       const savedHeaders = authMode === 'none' ? stripCredentialHeaders(headers) : headers;
       const defaultProtocol = defaultWireFor(a);
       const savedWireProtocol = customProviderWireProtocolForSave(
@@ -2203,6 +2210,7 @@ export function ProviderConnectionDialog({
     draft,
     rowId,
     reportFieldError,
+    checkCopiedHeaders,
     keyHydrationReady,
     keySync,
     keySyncTargetsFor,
@@ -2608,6 +2616,7 @@ export function ProviderConnectionDialog({
                 id={fieldId(`${activeTab}:baseUrl`)}
                 label={t('settings.providers.custom.fields.baseUrl')}
                 error={errorFor(`${activeTab}:baseUrl`)}
+                hint={showRealtimeHttpsHint ? t('settings.providers.connection.realtimeHttpsRequired') : undefined}
                 labelAction={!simpleAdding && !templateBound && (
                   <Button data-settings-search-action="Open runtime fill for this connection draft"
                     ref={runtimeFillTriggerRef}
@@ -2639,6 +2648,27 @@ export function ProviderConnectionDialog({
                 )}
               </FormField>
             </div>
+
+            {f.copiedHeaderReview && (
+              <div className="flex flex-col gap-1.5">
+                <label className="flex cursor-pointer items-center gap-2 text-13 text-[var(--settings-section-title)]">
+                  <Checkbox
+                    data-settings-search-action="Approve copied request headers for the changed endpoint"
+                    id={fieldId(`${activeTab}:reuseHeaders`)}
+                    checked={f.copiedHeaderReview === 'approved'}
+                    disabled={saving}
+                    onChange={event => {
+                      const checked = event.currentTarget.checked;
+                      patch(activeTab, current => ({ ...current, copiedHeaderReview: checked ? 'approved' : 'pending' }));
+                    }}
+                  />
+                  {t('settings.providers.custom.reuseHeaders')}
+                </label>
+                {errorFor(`${activeTab}:reuseHeaders`) && (
+                  <p role="alert" className="text-12 text-[var(--error-fg)]">{errorFor(`${activeTab}:reuseHeaders`)}</p>
+                )}
+              </div>
+            )}
 
             {(simpleAdding || authMode === 'apiKey') && (
               <div className="flex flex-col gap-1.5">

@@ -27,7 +27,7 @@ function profile(appData: string, app: string) {
   return db;
 }
 
-it.runIf(supportsBundledSqliteVec)('imports a chat from schema 178 into 179 through the worker', () => {
+it.runIf(supportsBundledSqliteVec)('imports a chat from schema 178 into the current schema through the worker', () => {
   const appData = fs.mkdtempSync(path.join(os.tmpdir(), 'cindypro-replay-'));
   const drizzleDir = path.resolve(__dirname, '../../../../..', 'drizzle');
   const databases: Database.Database[] = [];
@@ -37,8 +37,9 @@ it.runIf(supportsBundledSqliteVec)('imports a chat from schema 178 into 179 thro
       const db = new Database(path.join(appData, app, 'cindy-local-v1.db'));
       databases.push(db);
       loadSqliteVec(db);
-      const max = app === 'Cindy' ? 178 : 179;
-      runMigrationReplay(db, { drizzleDir, pending: listPendingMigrations(drizzleDir, -1).filter(m => m.seq <= max) });
+      const migrations = listPendingMigrations(drizzleDir, -1);
+      const pending = app === 'Cindy' ? migrations.filter(m => m.seq <= 178) : migrations;
+      runMigrationReplay(db, { drizzleDir, pending });
     }
     databases[0].exec(`INSERT INTO sessions (id,title,created_at,updated_at) VALUES ('chat','Test',1,1);
       INSERT INTO messages (id,client_id,session_id,role,content,created_at) VALUES ('m','c','chat','user','hello',1)`);

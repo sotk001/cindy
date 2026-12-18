@@ -345,6 +345,7 @@ export interface SchedulerOptions {
   runStallMs?: number;
   runStallAbortGraceMs?: number;
   suspendGapMs?: number;
+  didSystemSuspendSince?: (sinceMs: number) => boolean | undefined;
   notifyForcedFailure?: (input: {
     scheduleId: string;
     runId: string;
@@ -589,6 +590,7 @@ export class Scheduler extends EventEmitter {
   private readonly runStallMs: number;
   private readonly runStallAbortGraceMs: number;
   private readonly suspendGapMs: number;
+  private readonly didSystemSuspendSince?: (sinceMs: number) => boolean | undefined;
   private readonly schedulerInstanceId: string;
   private readonly processId?: number;
   private readonly preGateStorageTimeoutMs: number;
@@ -658,6 +660,7 @@ export class Scheduler extends EventEmitter {
       opts.runStallAbortGraceMs ?? RUN_STALL_ABORT_GRACE_MS,
     );
     this.suspendGapMs = Math.max(0, opts.suspendGapMs ?? SUSPEND_GAP_MS);
+    this.didSystemSuspendSince = opts.didSystemSuspendSince;
     this.schedulerInstanceId = opts.instanceId ?? `scheduler-${defaultGenerateId()}`;
     this.processId = opts.processId;
     this.preGateStorageTimeoutMs =
@@ -3990,12 +3993,22 @@ export class Scheduler extends EventEmitter {
       attempt.startedAt += gap;
       shifted += 1;
     }
-    this.logger?.info?.('scheduler: absorbed system-suspend gap into stall accounting', {
+    const suspended = this.didSystemSuspendSince?.(last);
+    const cause = suspended === false ? 'event-loop-stall' : suspended === true ? 'system-suspend' : 'unobserved';
+    const meta = {
       schedulerInstanceId: this.schedulerInstanceId,
       processId: this.processId,
       gapMs: gap,
       shiftedRuns: shifted,
-    });
+      cause,
+    };
+    if (cause === 'event-loop-stall') {
+      this.logger?.warn?.('scheduler: absorbed event-loop stall gap into stall accounting', meta);
+    } else if (cause === 'system-suspend') {
+      this.logger?.info?.('scheduler: absorbed system-suspend gap into stall accounting', meta);
+    } else {
+      this.logger?.info?.('scheduler: absorbed unobserved gap into stall accounting', meta);
+    }
   }
 
   private countSlotsInUse(): number {

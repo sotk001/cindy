@@ -93,10 +93,14 @@ function normalizeOwnerId(ownerId: string | null | undefined): string | null {
   return typeof ownerId === 'string' && ownerId.trim().length > 0 ? ownerId : null;
 }
 
-function slotPrefix(ownerId: string | null = activeDataOwnerId): string {
+function ownerPrefix(ownerId: string | null = activeDataOwnerId): string {
   return ownerId
-    ? `${STORAGE_KEY}:owner:${encodeURIComponent(ownerId)}:dir:`
-    : `${STORAGE_KEY}:anon:dir:`;
+    ? `${STORAGE_KEY}:owner:${encodeURIComponent(ownerId)}:`
+    : `${STORAGE_KEY}:anon:`;
+}
+
+function slotPrefix(ownerId: string | null = activeDataOwnerId): string {
+  return ownerPrefix(ownerId) + 'dir:';
 }
 
 export function workdirModelSlotStorageKey(
@@ -334,13 +338,36 @@ function enforceFallbackLruCap(prefix: string): void {
 export function getWorkdirModelChoice(workingDir: string | null | undefined): WorkdirModelChoice | null {
   const key = normalizeWorkdirMemoryKey(workingDir);
   if (!key) return null;
-  const fullKey = `${slotPrefix()}${encodeURIComponent(key)}`;
+  return readModelChoice(`${slotPrefix()}${encodeURIComponent(key)}`);
+}
+
+function readModelChoice(fullKey: string): WorkdirModelChoice | null {
   const storage = getLocalStorage();
   if (storage) {
     const read = readSlotFromStorageWithStatus(storage, fullKey);
     return read.status === 'ok' ? read.slot.choice : null;
   }
   return fallbackSlots.get(fullKey)?.choice ?? null;
+}
+
+export function getLastSentModelChoice(): WorkdirModelChoice | null {
+  return readModelChoice(ownerPrefix() + 'lastSent');
+}
+
+export function rememberLastSentModel(choice: WorkdirModelChoice): void {
+  const sanitized = sanitizeChoice(choice);
+  if (!sanitized) return;
+  const key = ownerPrefix() + 'lastSent';
+  const slot = { choice: sanitized, updatedAt: Date.now() };
+  const storage = getLocalStorage();
+  if (!storage) {
+    fallbackSlots.set(key, slot);
+    return;
+  }
+  try {
+    storage.setItem(key, JSON.stringify(slot));
+  } catch {
+  }
 }
 
 export function setWorkdirModelChoice(
@@ -529,6 +556,19 @@ export function isWorkdirModelChoiceSelectable(
   return evaluateWorkdirModelChoiceSelectability(choice, context) === 'selectable';
 }
 
+export function evaluateLastSentModelChoice(
+  choice: WorkdirModelChoice,
+  context: WorkdirModelSelectabilityContext,
+  isEnabled: typeof import('./modelVisibilityPrefs').isModelEnabled,
+): WorkdirModelSelectability {
+  const status = evaluateWorkdirModelChoiceSelectability(choice, context);
+  if (status !== 'selectable' || choice.kind !== 'builtin') return status;
+  const agent = dbToMakerAgentKind(normalizeDbAgentKind(choice.vendor));
+  const provider = context.providers.find((item) => item.id === choice.providerId);
+  const model = provider && getModel(provider, choice.model, agent);
+  return provider && model && isEnabled(agent, provider.id, model) ? 'selectable' : 'unavailable';
+}
+
 export function formatWorkdirModelCueSignature(input: {
   pluginEngine?: { providerId: string; deviceId?: string | null; modelId: string; effort?: string | null } | null;
   pluginModel?: { pluginId: string; id: string } | null;
@@ -568,7 +608,7 @@ export function buildBuiltinWorkdirModelChoice(input: WorkdirBuiltinChoiceFields
 
 export interface RestoredWorkdirDraftState {
   ownerGeneration: number;
-  workdirKey: string;
+  workdirKey: string | null;
   kind: WorkdirModelChoice['kind'];
   builtin?: WorkdirBuiltinChoiceFields;
   modelGroup?: ModelGroupSelection | null;
@@ -582,7 +622,7 @@ export function getRestoredWorkdirDraftState(
   ownerGeneration: number,
   workdirKey: string | null,
 ): RestoredWorkdirDraftState | null {
-  if (!workdirKey || !activeRestoredWorkdirOverlay) return null;
+  if (!activeRestoredWorkdirOverlay) return null;
   if (
     activeRestoredWorkdirOverlay.ownerGeneration !== ownerGeneration ||
     activeRestoredWorkdirOverlay.workdirKey !== workdirKey

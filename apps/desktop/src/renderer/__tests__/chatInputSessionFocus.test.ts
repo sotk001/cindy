@@ -225,8 +225,8 @@ describe('ChatInput session switch focus contract', () => {
     );
 
     expect(chatInputSource).toContain('findGhostByCommand(eligibleGhosts, ghostCommandToken.word, ghostCommandToken.namespace)');
-    expect(chatInputSource).toContain('onAccepted: markRecentPluginUsage');
-    expect(successfulSendBlock).toContain('markRecentPluginUsage();');
+    expect(chatInputSource).toContain('onAccepted: markRecentUsage');
+    expect(successfulSendBlock).toContain('markRecentUsage();');
     expect(newMakerDraftRouteSource.match(/opts\?\.onAccepted\?\.\(\);/g)).toHaveLength(10);
     expect(newMakerDraftRouteSource).toContain('if (accepted) opts?.onAccepted?.();\n              else restoreEngineFirstMessageDraft();');
     expect(newMakerDraftRouteSource).toContain(
@@ -434,12 +434,13 @@ describe('ChatInput session switch focus contract', () => {
     expect(sendMessageBlock).toContain('return makerChatStore.sendMessage(');
   });
 
-  it('keeps MRU ordering scoped to the installed shortcut row and subscribes to updates', () => {
-    expect(pluginPageSource).toContain(
-      'window.electronAPI.ghosts.onRecentUsageChanged(({ ids }) => {',
+  it('sorts installed items purely by latest timestamp without MRU or unread flags', () => {
+    expect(pluginPageSource).not.toContain('window.electronAPI.ghosts.onRecentUsageChanged');
+    expect(pluginPageSource).toMatch(
+      /sortInstalledForDisplay\(searchedInstalledItems, \{ locale: marketLocale \}\)/,
     );
-    expect(pluginPageSource).toMatch(/sortInstalledForDisplay\(searchedInstalledItems, \{/);
-    expect(pluginPageSource).toContain('recentIds: recentGhostIds');
+    expect(pluginPageSource).not.toContain('recentIds: recentGhostIds');
+    expect(pluginPageSource).not.toContain('unreadAtById');
     expect(pluginPageSource).not.toContain('sortInstalledForDisplay(ghosts');
     expect(pluginPageSource).not.toContain('sortInstalledForDisplay(installedItems');
   });

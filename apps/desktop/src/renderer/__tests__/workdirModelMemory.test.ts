@@ -98,6 +98,19 @@ const EMPTY_MODEL_GROUPS: ModelGroupsConfig = {
 };
 
 describe('workdirModelMemory · 存储、路径归一化与跨窗口安全', () => {
+  it('最近发送的模型与供应商按账号保存，不受项目内点选的影响', () => {
+    const sent = { kind: 'builtin', vendor: 'cc', model: 'claude-sonnet-4-6', providerId: 'anthropic' } as const;
+    m.setWorkdirModelMemoryOwner('a');
+    m.rememberLastSentModel({ ...sent, providerId: 'previous' });
+    m.rememberLastSentModel(sent);
+    m.setWorkdirModelChoice('/work/project', { ...sent, providerId: 'unsent' });
+    m.setWorkdirModelMemoryOwner('b');
+    expect(m.getLastSentModelChoice()).toBeNull();
+    m.setWorkdirModelMemoryOwner('a');
+    expect(m.getLastSentModelChoice()).toEqual(sent);
+    expect(m.getWorkdirModelChoice('/work/project')?.kind).toBe('builtin');
+  });
+
   it('空目录（对话）不落盘；本机项目路径去尾斜杠并将托管 worktree 归并到主仓库槽位', () => {
     m.setWorkdirModelChoice(null, {
       kind: 'builtin',
@@ -427,6 +440,19 @@ describe('workdirModelMemory · 三态目录可用性校验与提示签名', () 
       },
     ],
   };
+
+  it('新任务等待最近发送的模型加载，供应商缺失或模型已隐藏时回退', () => {
+    const choice = { kind: 'builtin', vendor: 'cc', model: 'claude-sonnet-4-6', providerId: 'anthropic' } as const;
+    const context = {
+      providers: [makeProvider()], availableVendors: ['cc'] as const, availableAgentsLoaded: true,
+      modelGroupsAllowed: false, modelGroupsConfig: EMPTY_MODEL_GROUPS,
+      pluginModelsAllowed: false, pluginModels: [], pluginEnginesAllowed: false, pluginEngines: [],
+    };
+    expect(m.evaluateLastSentModelChoice(choice, { ...context, providersLoaded: false, providers: [] }, () => true)).toBe('loading');
+    expect(m.evaluateLastSentModelChoice(choice, context, () => true)).toBe('selectable');
+    expect(m.evaluateLastSentModelChoice(choice, context, () => false)).toBe('unavailable');
+    expect(m.evaluateLastSentModelChoice({ ...choice, providerId: 'removed' }, context, () => true)).toBe('unavailable');
+  });
 
   it('区分 loading 与 unavailable，且绝不恢复已断开、已停用、发现失败或模型退役的历史记忆（model-selector-unified §0.1）', () => {
     const baseContext = {
