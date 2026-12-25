@@ -116,7 +116,7 @@ function FileBrowserBodyWithWorkdir({
   const renderingHtml = !!state.selectedFilePath && state.previewHtmlPath === state.selectedFilePath
     && isHtmlFilePath(state.selectedFilePath);
   const fileContent = useFileContent(workdir, renderingHtml ? null : state.selectedFilePath, remoteHostId, deviceId, visible);
-  const [treeOpen, setTreeOpen] = useState(false);
+  const [treeOpen, setTreeOpen] = useState(true);
   const [previousEntry, setPreviousEntry] = useState<string | null>(null);
   const [directoryFilter, setDirectoryFilter] = useState('');
   const [grid, setGrid] = useState(false);
@@ -552,8 +552,8 @@ function FileBrowserBodyWithWorkdir({
           </Button>
         )}
       </div>
-      <div className={cn('flex min-h-0 min-w-0 flex-1', stackedTree && 'flex-col')}>
-        {!activeRelPath ? (
+      <div className={cn('flex min-h-0 min-w-0 flex-1', stackedTree && activeRelPath && 'flex-col')}>
+        {!activeRelPath && !treeOpen ? (
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             {tree.loadError || (!tree.entries.has(directory) && !tree.initialLoading && !tree.loadingPaths.has(directory)) ? (
               <TreeLoadErrorPlaceholder kind={tree.loadError ?? 'load-failed'} onRetry={tree.refresh} />
@@ -574,7 +574,7 @@ function FileBrowserBodyWithWorkdir({
               />
             )}
           </div>
-        ) : (
+        ) : activeRelPath ? (
           <div className="rsb-fbody-compact flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             {renderingHtml && !externalFile ? <InlineHtmlPreview
               key={JSON.stringify([activeRelPath, deviceId, remoteHostId])}
@@ -596,9 +596,9 @@ function FileBrowserBodyWithWorkdir({
               onSaved={externalFile ? undefined : fileContent.setLocal}
             />}
           </div>
-        )}
+        ) : null}
         <div
-          className={cn("relative h-full w-px shrink-0 cursor-col-resize bg-[var(--border-default)]", (!treeOpen || stackedTree) && "hidden")}
+          className={cn("relative h-full w-px shrink-0 cursor-col-resize bg-[var(--border-default)]", (!treeOpen || stackedTree || !activeRelPath) && "hidden")}
           onPointerDown={handleTreeDragStart}
           onDoubleClick={resetTreeWidth}
           role="separator"
@@ -616,9 +616,10 @@ function FileBrowserBodyWithWorkdir({
           </div>
         </div>
         <div
-          className={cn('rsb-fbody-tree-pane flex min-h-0 shrink-0 flex-col overflow-hidden',
-            stackedTree && 'order-first border-b border-[var(--border-default)]', !treeOpen && 'hidden')}
-          style={stackedTree ? { height: '38%' } : { width: treeWidth }}
+          className={cn('rsb-fbody-tree-pane flex min-h-0 flex-col overflow-hidden',
+            activeRelPath ? 'shrink-0' : 'flex-1',
+            stackedTree && activeRelPath && 'order-first border-b border-[var(--border-default)]', !treeOpen && 'hidden')}
+          style={!activeRelPath ? undefined : stackedTree ? { height: '38%' } : { width: treeWidth }}
         >
           <TreeHeader
             workdir={workdir}

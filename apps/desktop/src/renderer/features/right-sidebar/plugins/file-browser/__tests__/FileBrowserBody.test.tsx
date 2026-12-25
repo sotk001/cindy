@@ -49,6 +49,7 @@ it('retries from the displayed subdirectory when the root read failed', async ()
   });
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   const view = mountBrowser(workdir, { selectedFilePath: null, revealDirPath: 'docs' });
+  fireEvent.click(view.getByRole('button', { name: i18n.t('ccAgent.workdirBrowse.projectTree') }));
   await waitFor(() => expect(listDir).toHaveBeenCalledWith(expect.objectContaining({ relPath: 'docs' })));
   failRoot = true;
   act(() => {
@@ -61,6 +62,19 @@ it('retries from the displayed subdirectory when the root read failed', async ()
   fireEvent.click(within(error.parentElement!).getByRole('button'));
   await waitFor(() => expect(listDir.mock.calls.map(([args]) => args.relPath).sort()).toEqual(['', 'docs']));
   expect(view.queryByText(errorText)).toBeNull();
+  view.unmount();
+});
+
+it('opens the project tree by default and hides the directory list', async () => {
+  vi.stubGlobal('electronAPI', {
+    fileBrowser: { listDir: async () => [], onEvent: () => () => {}, startWatch: vi.fn(), stopWatch: vi.fn() },
+    search: { onEvent: () => () => {} },
+  });
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const view = mountBrowser('/project-tree-default', { selectedFilePath: null });
+  const toggle = await view.findByRole('button', { name: i18n.t('ccAgent.workdirBrowse.projectTree') });
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect(view.queryByPlaceholderText(i18n.t('ccAgent.workdirBrowse.filterDirectory'))).toBeNull();
   view.unmount();
 });
 
@@ -109,14 +123,16 @@ it.each([
   let view: ReturnType<typeof mountBrowser> | undefined;
   try {
     view = mountBrowser(`/unicode-${form}`, { selectedFilePath: null }, save);
-    await view.findByText(filename);
-    const input = view.getByPlaceholderText(i18n.t('ccAgent.workdirBrowse.filterDirectory'));
+    fireEvent.click(view.getByRole('button', { name: i18n.t('ccAgent.workdirBrowse.projectTree') }));
+    const directory = within(view.getByRole('heading', { name: `unicode-${form}` }).parentElement!.parentElement!);
+    await directory.findByText(filename);
+    const input = directory.getByPlaceholderText(i18n.t('ccAgent.workdirBrowse.filterDirectory'));
     fireEvent.change(input, { target: { value: 'cafe' } });
-    expect(view.queryByText(filename)).toBeNull();
-    expect(view.getByText(plain)).toBeTruthy();
+    expect(directory.queryByText(filename)).toBeNull();
+    expect(directory.getByText(plain)).toBeTruthy();
     fireEvent.change(input, { target: { value: query } });
-    expect(view.queryByText(plain)).toBeNull();
-    fireEvent.click(view.getByText(filename));
+    expect(directory.queryByText(plain)).toBeNull();
+    fireEvent.click(directory.getByText(filename));
     await waitFor(() => expect(readFile).toHaveBeenCalledWith(expect.objectContaining({ relPath: filename })));
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ selectedFilePath: filename }));
   } finally {
