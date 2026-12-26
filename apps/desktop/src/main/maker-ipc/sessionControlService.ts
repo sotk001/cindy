@@ -135,6 +135,9 @@ export type SessionContextWindowSetResult =
 
 export interface SessionControlLiveSession {
   agentKind: EngineKind;
+  readonly sdkSessionId?: string;
+  readonly agentDeviceId?: string | null;
+  readonly remoteHostId?: string | null;
   capabilities: {
     sameTurnSteer: { supported: boolean };
     permissionModes?: readonly { id: PermissionMode }[];
@@ -174,6 +177,7 @@ export type SessionControlRemoteSteerSender =
     };
 
 export interface SessionControlServiceDeps {
+  closeIdleSession?(sessionId: string, expected: SessionControlLiveSession): Promise<boolean>;
   getPluginCaller?(): { source: NonNullable<AgentInputQueuedMessage['sourcePlugin']>; assertCurrent(): void } | undefined;
   runSessionAction?(params: {
     targetSessionId: string;
@@ -310,6 +314,26 @@ export function createSessionControlService(deps: SessionControlServiceDeps) {
   }
 
   return {
+    async releaseIdleSession({ targetSessionId: id, threadId }: {
+      targetSessionId: string; threadId: string;
+    }): Promise<{ ok: true; result: { status: 'released' } } | Failure<string>> {
+      const plugin = deps.getPluginCaller?.();
+      if (!plugin || !deps.closeIdleSession || id.includes('::'))
+        return { ok: false, errorCode: 'UNSUPPORTED_CAPABILITY', message: '仅支持已获授权的插件释放本机空闲会话。' };
+      plugin.assertCurrent();
+      const live = deps.getLiveSession(id);
+      if (!live || live.agentKind !== 'codex' || live.agentDeviceId || live.remoteHostId || !threadId || live.sdkSessionId !== threadId)
+        return { ok: false, errorCode: 'PRECONDITION_FAILED', message: '本机运行实例与所选日志不匹配，未释放。' };
+      const generation = live.getTurnGeneration();
+      await deps.assertExternalInputAllowed(id);
+      const queue = await deps.getQueueSnapshot(id);
+      plugin.assertCurrent();
+      if (queue.pendingQueue.length || queue.consumingClientIds.length || deps.getLiveSession(id) !== live ||
+          live.sdkSessionId !== threadId || live.getTurnGeneration() !== generation || live.isTurnRunning() ||
+          live.getTurnControlSnapshot().active || !await deps.closeIdleSession(id, live))
+        return { ok: false, errorCode: 'SESSION_RUNNING', message: '任务正在运行、排队或状态发生变化，未释放。' };
+      return { ok: true, result: { status: 'released' } };
+    },
     async controlSession(params: {
       targetSessionId: string;
       action: 'pause' | 'resume' | 'retry' | 'compact';

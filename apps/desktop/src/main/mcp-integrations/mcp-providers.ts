@@ -1623,6 +1623,8 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
           service.listSessionQueuedCounts(sessionIds)),
       },
       sessionControl: {
+        releaseIdleSession: wrap((service, params: { targetSessionId: string; threadId: string }) =>
+          service.releaseIdleSession(params)),
         controlSession: async (params) => {
           const target = splitControlTarget(params.targetSessionId);
           if (!target.ok) return { ok: false as const, errorCode: 'INVALID_ARGS' as const, message: target.message };

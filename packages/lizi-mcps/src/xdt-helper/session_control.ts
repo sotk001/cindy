@@ -142,6 +142,10 @@ export interface SessionControlDeps {
     { changed: boolean; effectiveBoundary: 'next_send'; contextWindow: SessionContextWindowSnapshot },
     'NOT_FOUND' | 'INVALID_ARGS' | 'UNSUPPORTED_CAPABILITY' | RemoteSessionControlErrorCode
   >>;
+  releaseIdleSession?(params: {
+    targetSessionId: string;
+    threadId: string;
+  }): Promise<ControlResult<{ result: unknown }, string>>;
   controlSession?(params: {
     callerSessionId?: string;
     targetSessionId: string;
@@ -286,6 +290,7 @@ function mapControlFailure(result: { ok: false; errorCode: string; message: stri
 
 export function registerControlSessionTool(registry: XdtHelperToolRegistry, deps: SessionControlDeps): void {
   if (!deps.controlSession) return;
+  const canRelease = !!deps.releaseIdleSession && deps.getSessionContext().hostCaller?.kind === 'plugin';
   registry.register({
     name: 'control_session', category: 'control',
     description: '控制本机或同账号已授权电脑上的指定任务（本机传 session_id 或 local::sessionId，跨电脑传 deviceId::sessionId）：' +
@@ -295,19 +300,29 @@ export function registerControlSessionTool(registry: XdtHelperToolRegistry, deps
       'retry 请求重试原错误，requested 仅表示已请求，请用 get_session_runtime 和 list_session_queue 核实结果。' +
       'compact 使用目标引擎的原生手动压缩。仅 Pi 任务支持附加 instructions。' +
       '送达未知的消息不会自动重放；显式 resume/retry 沿用用户继续／重试入口，调用前须核实投递状态。' +
-      '原生能力或目标电脑版本不支持时明确报错。Agent 与声明 control 的插件共用原生产事务。',
+      '原生能力或目标电脑版本不支持时明确报错。Agent 与声明 control 的插件共用原生产事务。' +
+      (canRelease ? 'release_idle 按 thread_id 释放本机空闲 Codex 运行实例，保留任务和历史。' : ''),
     inputShape: {
       session_id: z.string().min(1).describe('目标 session id；跨电脑传 deviceId::sessionId。'),
-      action: z.enum(['pause', 'resume', 'retry', 'compact']),
+      action: z.enum(['pause', 'resume', 'retry', 'compact', ...(canRelease ? ['release_idle' as const] : [])] as const),
+      ...(canRelease ? { thread_id: z.string().uuid().optional() } : {}),
       instructions: z.string().max(32768).optional().describe(
         '仅当 action 为 compact 且目标任务使用 Pi 时可传入压缩说明。Codex 原生压缩不支持自定义说明，请省略此参数。',
       ),
     },
-    handler: async ({ session_id, action, instructions }) => {
+    handler: async ({ session_id, action, instructions, thread_id }) => {
       if (instructions !== undefined && action !== 'compact')
         return errorPayload('INVALID_ARGS', 'instructions is only supported for compact');
       const normalized = normalizeControlSessionId(session_id);
       if (!normalized.ok) return errorPayload('INVALID_ARGS', normalized.message);
+      if (action === 'release_idle') {
+        if (normalized.remote || typeof thread_id !== 'string' || !thread_id) return errorPayload('INVALID_ARGS', '需要本机任务和对应的原生 thread_id。');
+        if (!canRelease || !deps.releaseIdleSession || deps.getSessionContext().hostCaller?.kind !== 'plugin')
+          return errorPayload('UNSUPPORTED_CAPABILITY', '当前调用不支持释放空闲会话。');
+        const result = await deps.releaseIdleSession({ targetSessionId: normalized.sessionId, threadId: thread_id });
+        return result.ok ? okPayload({ session_id: normalized.sessionId, action, result: result.result }) : mapControlFailure(result);
+      }
+      if (thread_id !== undefined) return errorPayload('INVALID_ARGS', 'thread_id is only supported for release_idle');
       const callerSessionId = requireCallerSession(deps);
       if (normalized.remote && !hasCallerContext(deps)) {
         return errorPayload('NO_SESSION_CONTEXT', '当前 MCP 调用没有绑定 session，无法跨电脑控制任务。');

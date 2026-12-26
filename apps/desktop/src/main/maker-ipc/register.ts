@@ -4604,6 +4604,7 @@ type SendToSessionResult = SendToSessionInternalResult;
 interface OrcaCollabService {
   workerApprovalCatalog?: OrcaWorkerApprovalContext['catalogLookups'];
   controlSession: ReturnType<typeof createSessionControlService>['controlSession'];
+  releaseIdleSession: ReturnType<typeof createSessionControlService>['releaseIdleSession'];
   listSessionQueue: (
     sessionId: string,
   ) => Promise<
@@ -22601,6 +22602,12 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   const readLiveContextTokens = (sessionId: string) => maker.getSession(sessionId)?.getUsageSnapshot?.().contextTokens;
   const sessionControlService = createSessionControlService({
     readQueueBlock,
+    closeIdleSession: async (id, expected) => {
+      const live = maker.getSession(id);
+      if (!live || live !== expected || !inputCoordinator.isQueueRestored(id) || inputCoordinator.getQueueInspection(id).length ||
+          inputCoordinator.shouldQueueNewTurn(id) || isSessionInTurn(id) || agentSwitchPending.get(id)) return false;
+      return (await maker.closeSessionIfCurrent(live, 'runtime-refresh', { onlyIfIdle: true })) === 'closed';
+    },
     runSessionAction: params => runSessionExecutionAction(params, {
       coordinator: inputCoordinator, persist: awaitAgentInputQueueSnapshotPersistence,
       interactions: sessionExecutionInteractions,
@@ -23282,6 +23289,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       }
     },
     updateSessionQueuedMessage: (params) => sessionControlService.updateQueuedMessage(params),
+    releaseIdleSession: (params) => sessionControlService.releaseIdleSession(params),
     controlSession: (params) => sessionControlService.controlSession(params),
     cancelSessionQueuedMessage: (params) => sessionControlService.cancelQueuedMessage(params),
     steerSessionQueuedMessage: (params) => sessionControlService.steerQueuedMessage(params),

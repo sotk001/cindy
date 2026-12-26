@@ -105,6 +105,21 @@ function setup(opts?: { sessionId?: string | undefined }) {
 }
 
 describe('cindy_helper session control tools', () => {
+  it('routes release_idle only for a local plugin request bound to a thread', async () => {
+    const { deps, registry } = setup({ sessionId: undefined });
+    deps.getSessionContext = () => ({ agentKind: 'codex', workingDir: '', hostCaller: {
+      kind: 'plugin', pluginId: 'p', dataOwnerId: 'owner', ownerGeneration: 1,
+    } });
+    const releaseIdleSession = vi.fn(async () => ({ ok: true as const, result: { status: 'released' } }));
+    registerControlSessionTool(registry, { ...deps, controlSession: vi.fn(), releaseIdleSession });
+    const args = { session_id: 'target', action: 'release_idle', thread_id: '01a12345-1234-7123-8123-123456789abc' };
+    expect(parse(await registry.call('control_session', { ...args, session_id: 'device::target' }))).toMatchObject({ ok: false });
+    expect(parse(await registry.call('control_session', { ...args, thread_id: undefined }))).toMatchObject({ ok: false });
+    expect(releaseIdleSession).not.toHaveBeenCalled();
+    expect(parse(await registry.call('control_session', args))).toMatchObject({ ok: true, result: { status: 'released' } });
+    expect(releaseIdleSession).toHaveBeenCalledWith({ targetSessionId: 'target', threadId: args.thread_id });
+  });
+
   it('exposes shared execution actions only when the Host provides them', async () => {
     const { deps, registry } = setup();
     expect(parse(await registry.call('control_session', { session_id: 'target', action: 'pause' }))).toMatchObject({ ok: false });

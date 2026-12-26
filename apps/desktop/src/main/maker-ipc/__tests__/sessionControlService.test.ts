@@ -307,6 +307,26 @@ function setup(opts?: {
 }
 
 describe('session control domain service', () => {
+  it('releases only the matching idle local Codex instance through plugin control', async () => {
+    const { deps, live } = setup({ running: false });
+    const threadId = '01a12345-1234-7123-8123-123456789abc';
+    Object.assign(live, { sdkSessionId: threadId });
+    live.getTurnControlSnapshot.mockReturnValue({ ...live.getTurnControlSnapshot(), active: false });
+    const closeIdleSession = vi.fn(async () => true);
+    const service = createSessionControlService({ ...deps, closeIdleSession });
+    const request = { targetSessionId: 'target', threadId };
+    expect(await service.releaseIdleSession(request)).toMatchObject({ ok: false });
+    deps.getPluginCaller.mockReturnValue({ source: { pluginId: 'p' }, assertCurrent: vi.fn() });
+    expect(await service.releaseIdleSession({ ...request, threadId: 'other' })).toMatchObject({ ok: false });
+    expect(await service.releaseIdleSession(request)).toMatchObject({ errorCode: 'SESSION_RUNNING' });
+    deps.getQueueSnapshot.mockResolvedValue({ pendingQueue: [], consumingClientIds: [] });
+    live.isTurnRunning.mockReturnValueOnce(true);
+    expect(await service.releaseIdleSession(request)).toMatchObject({ errorCode: 'SESSION_RUNNING' });
+    expect(closeIdleSession).not.toHaveBeenCalled();
+    expect(await service.releaseIdleSession(request)).toMatchObject({ ok: true, result: { status: 'released' } });
+    expect(closeIdleSession).toHaveBeenCalledWith('target', live);
+  });
+
   it('retains control admission authority after the action scope has ended', async () => {
     const { deps, service } = setup();
     let current = true, delayed: (() => Promise<void>) | undefined;
