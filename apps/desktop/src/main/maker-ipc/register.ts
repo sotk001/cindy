@@ -81,6 +81,7 @@ import { prepareRestoredOrcaReportAcceptance } from '../maker-host/index.js';
 import { createKeepSessionTaskChoice, createSessionControlRuntimeWriter, resolveCatalogRuntimeAxes } from './sessionControlRuntimeWriter.js';
 import { createLocalSessionRuntimeReader } from './localSessionRuntimeReader.js';
 import { createRuntimePluginTaskPrompt, createPrepareTaskRuntimePluginTurn, createRuntimePluginSettingsHandler, createRuntimePluginInputHooks, createCompanionPayloadPluginHandler } from './runtimePluginTaskBindings.js';
+import { prepareNativeHandoff } from './runtimeModelRequestCore.js';
 import { RuntimePluginControlError } from '../cindy-brain/runtimeControl.js';
 import { readTaskRuntimePluginSettings, writeRuntimePluginSettings } from '../maker-host/runtime-plugin-settings.js';
 import { resolveGhostControlPointPlugin, getGhostRuntimePluginControl, composeGhostRuntimeContext, ghostTaskSystemPrompt, isPluginModelRouteAvailableNow, getGhostNodeRuntimeBroker, getGhostRuntimeStates } from '../cindy-brain/index.js';
@@ -7167,6 +7168,17 @@ async function prepareSessionAccountsAndHistory(
   freshInputClientId?: string,
   userInitiatedRecovery = false,
 ): Promise<boolean> {
+  if (retry && 'turnLimit' in retry && retry.turnLimit) {
+    const owner = captureSessionRuntimeControlOwnerEpoch();
+    const generation = getSessionRuntimeControlSnapshot(sessionId).generation;
+    const assertCurrent = () => {
+      if (owner !== captureSessionRuntimeControlOwnerEpoch() || generation !== getSessionRuntimeControlSnapshot(sessionId).generation) {
+        throw new Error('Task changed during turn limit recovery');
+      }
+    };
+    await subscriptionAccountRecoveryDeps.rebuild(sessionId, assertCurrent, retry);
+    return true;
+  }
   const accountRecovery = retry ? {
     ...subscriptionAccountRecoveryDeps,
     rebuild: (id: string, assertCurrent: () => void) => subscriptionAccountRecoveryDeps.rebuild(id, assertCurrent, retry),
@@ -24737,6 +24749,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       eq: (left, right) => eq(left, right),
     }, sessionId);
   contextOverflowRolloverHolder = createContextOverflowRollover({
+    prepareNativeHandoff: (id, route, request, signal) => prepareNativeHandoff(runtimePluginControl, id, route, request, signal),
     sendToSessionHint: confirmedSendToSessionHint,
     needsSharedAccountIndexRebuild: (id, row) =>
       sharedNativeSessionNeedsAccountIndexScrub(id, row, isSessionSharedTaskActive(id)),

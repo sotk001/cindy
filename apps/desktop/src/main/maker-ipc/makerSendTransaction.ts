@@ -240,6 +240,7 @@ type MakerSendOptions = {
   readonly [AUTO_REVIEW_DELEGATED_CONTINUATION]?: true;
   readonly [AUTO_REVIEW_INTERRUPTED_CONTINUATION]?: true;
   retryUserClientId?: string;
+  turnLimitRetry?: import('./turnLimitRecoveryCore.js').TurnLimitRetry;
   userInitiatedRecovery?: boolean;
   cleanSafetyRebuild?: true | { retryClientId?: string; refusedTurnClientId?: string };
   toolsDisabled?: boolean;
@@ -515,7 +516,7 @@ export interface MakerSendTransactionDeps {
   onModelDispatched?(sessionId: string, clientId: string): void;
   prepareUnhealthySession?(
     sessionId: string,
-    retry?: { userClientId: string; onHandoff(full: string, forRetry: string): void },
+    retry?: { userClientId: string; turnLimit?: 'replay' | 'continue'; onHandoff(full: string, forRetry: string): void },
     freshInputClientId?: string,
     userInitiatedRecovery?: boolean,
   ): Promise<boolean | void>;
@@ -1513,7 +1514,11 @@ export function createMakerSendTransaction(deps: MakerSendTransactionDeps): Make
         await noteSharedChannelSession(sessionId);
       }
       let retryHandoff: { full: string; forRetry: string } | undefined;
-      const retrySource = requestedSendOpts.persistUserMessage?.automaticReplaySourceClientId;
+      const turnLimit = requestedSendOpts.turnLimitRetry;
+      if (turnLimit && (isSharedTask || isAutoResume || !requestedSendOpts.userInitiatedRecovery || !deps.prepareUnhealthySession)) {
+        throw new Error('Turn limit recovery requires a local manual retry');
+      }
+      const retrySource = turnLimit?.sourceClientId ?? requestedSendOpts.persistUserMessage?.automaticReplaySourceClientId;
       const inputOrigin = requestedSendOpts[MAIN_OWNED_SEND_CONTEXT]?.origin ?? sendOrigin;
       const freshInputClientId = clientId && !retrySource && !requestedSendOpts.retryUserClientId &&
         !isAutoResume && !isSharedTask && !requestedSendOpts.directSessionRecovery &&
@@ -1525,8 +1530,10 @@ export function createMakerSendTransaction(deps: MakerSendTransactionDeps): Make
       try {
         await deps.prepareUnhealthySession?.(sessionId, retrySource ? {
           userClientId: retrySource,
+          ...(turnLimit ? { turnLimit: turnLimit.continuing ? 'continue' as const : 'replay' as const } : {}),
           onHandoff: (full, forRetry) => { retryHandoff = { full, forRetry }; },
         } : undefined, freshInputClientId, requestedSendOpts.userInitiatedRecovery === true && !isAutoResume);
+        if (turnLimit && !retryHandoff) throw new Error('Turn limit recovery did not prepare a handoff');
       } catch (error) {
         if (!(error instanceof SharedMemoryScrubBlockedError)) throw error;
         return toCompatibleMakerSendResult(createHostSendFailure('SEND_FAILED', error.message));
@@ -1914,6 +1921,9 @@ export function createMakerSendTransaction(deps: MakerSendTransactionDeps): Make
               ?? requestedSendOpts.persistUserMessage?.automaticReplaySourceClientId ?? requestedSendOpts.retryUserClientId,
           )) ?? null
         : null;
+      if (requestedSendOpts.turnLimitRetry && (!retryHandoff || !fullPendingHandoff?.endsWith(retryHandoff.full))) {
+        throw new Error('Turn limit recovery handoff changed before dispatch');
+      }
       const pendingHandoff = retryHandoff?.full && fullPendingHandoff?.endsWith(retryHandoff.full)
         ? fullPendingHandoff.slice(0, -retryHandoff.full.length) + retryHandoff.forRetry
         : fullPendingHandoff;

@@ -2152,6 +2152,34 @@ describe('local-application visible task host', () => {
 });
 
 describe('Desktop recovery assembly ordering and fences', () => {
+  it.each([false, true])('marks only manual Codex turn limit retries with the original input (progress %s)', async progress => {
+    const id = 'local-retry';
+    const send = vi.fn<AgentInputCoordinatorDeps['sendToAgent']>(async (_id, _message, _opts, options) => {
+      options.onVendorTurnReserved?.(1);
+      await options.persistUserMessage?.onPersisted?.();
+      return { kind: 'session-dispatch', source: 'fixture', dispatched: true };
+    });
+    const coordinator = new AgentInputCoordinator({
+      sendToAgent: send, steerToAgent: vi.fn(), abortSession: vi.fn(), isTurnRunning: () => false,
+      hasPendingInteraction: () => false, hasAssistantProgressAfter: async () => progress,
+      getAgentKind: () => 'codex', getSdkSessionId: async () => undefined,
+      createUserMessage: vi.fn(), touchUserSend: vi.fn(async () => {}), emitProjection: vi.fn(),
+    });
+    coordinator.enqueue(id, {
+      clientId: 'original', text: 'fixture question', persistedContent: 'fixture question', model: 'm', effort: 'medium', permissionMode: 'default', workingDir: '/fixture',
+      chatMessage: { clientId: 'original', role: 'user', content: 'fixture question', isStreaming: false, createdAt: '2026-01-01T00:00:00Z' },
+      createOpts: { agentKind: 'codex', workingDir: '/fixture', model: 'm', effort: 'medium', permissionMode: 'default',
+        userPrompt: '', makerMemoryEnabled: true, displayReasoning: 'summarized' },
+    });
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(send.mock.calls[0]![3].turnLimitRetry).toBeUndefined();
+    coordinator.onTurnEvent(id, 'error', JSON.stringify({ error: { code: 'session_turn_limit_exceeded' } }));
+    await coordinator.retryLastError(id);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1]![3]).toMatchObject({ userInitiatedRecovery: true,
+      turnLimitRetry: { sourceClientId: 'original', continuing: progress } });
+  });
+
   it.each([
     'history', 'unused', 'dismissed', 'automatic', 'automatic-omitted', 'manual', 'manual-noop', 'manual-error', 'continue',
   ])('keeps the failed input available for one manual retry across account selection (%s)', async mode => {

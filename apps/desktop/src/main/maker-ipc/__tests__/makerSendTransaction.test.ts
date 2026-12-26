@@ -9896,6 +9896,23 @@ describe('repeatable environment notes are sent only when they change', () => {
     expect(sentAt(session, 1)).toBe('again');
   });
 
+  it('uses the filtered handoff once for a manual turn limit retry', async () => {
+    const { transaction, session } = setup({
+      peekPendingHandoff: async () => 'previous topic and last question',
+      prepareUnhealthySession: async (_id, retry) => {
+        expect(retry).toMatchObject({ userClientId: 'failed', turnLimit: 'replay' });
+        retry!.onHandoff('previous topic and last question', 'previous topic');
+        return true;
+      },
+    });
+    await transaction.sendToAgentAccepted('session-1', 'last question', undefined, {
+      persistUserMessage: { clientId: 'next', content: 'last question' },
+      userInitiatedRecovery: true, retryUserClientId: 'failed', turnLimitRetry: { sourceClientId: 'failed', continuing: false },
+    });
+    expect(sentAt(session, 0)).toContain('previous topic');
+    expect(sentAt(session, 0).split('last question')).toHaveLength(2);
+  });
+
   it('matches the failed attempt on an automatic retry while rebuilding from its visible input', async () => {
     const peekPendingHandoff = vi.fn(async () => 'earlier history');
     const prepareUnhealthySession = vi.fn(async () => false);

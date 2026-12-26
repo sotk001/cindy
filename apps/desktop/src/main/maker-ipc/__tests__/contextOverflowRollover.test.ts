@@ -1,3 +1,4 @@
+import { isSessionTurnLimitError } from '../turnLimitRecoveryCore.js';
 import { acceptedAttachmentReplay } from '../attachmentReplay.js';
 import { contextRecoveryRebuilt, replayContextRecoveryWithPorts, type ReplayContextRecoveryPorts } from '../contextRecoveryAssembly.js';
 import { createWireNoteMemory } from '../wireNoteMemory.js';
@@ -896,6 +897,53 @@ describe('createContextOverflowRollover', () => {
     expect(needsNativeSessionHandoff).not.toHaveBeenCalled();
     expect(deps.commitRebuild).not.toHaveBeenCalled();
     expect(deps.setPendingHandoff).not.toHaveBeenCalled();
+  });
+
+  it('requires a structured limit code and rejects echoed prose and other errors', () => {
+    const code = 'session_turn_limit_exceeded';
+    expect(isSessionTurnLimitError({ message: JSON.stringify({ error: { code } }) })).toBe(true);
+    expect(isSessionTurnLimitError('discussion of ' + code)).toBe(false);
+    expect(isSessionTurnLimitError({ error: { code: 'other', message: code } })).toBe(false);
+  });
+
+  it('separates the input on a turn limit retry and retains the route', async () => {
+    const deps = makeDeps([msg('user', 'previous topic', 'prior', 1), msg('user', 'last question', 'failed', 2)], 'codex');
+    const commitRebuild = vi.fn<ContextOverflowRolloverDeps['commitRebuild']>(async () => undefined);
+    const onHandoff = vi.fn();
+    await createContextOverflowRollover({ ...deps, commitRebuild }).prepareNativeSessionRecovery('s1', 'retain-route', vi.fn(), undefined,
+      { userClientId: 'failed', turnLimit: 'replay', onHandoff });
+    expect(commitRebuild).toHaveBeenCalledOnce();
+    const [id, full, meta] = commitRebuild.mock.calls[0]!;
+    expect(id).toBe('s1');
+    expect(full).toContain('last question');
+    expect(meta).not.toHaveProperty('replacementRoute');
+    expect(onHandoff).toHaveBeenCalledWith(full, expect.stringContaining('previous topic'));
+    expect(onHandoff.mock.calls[0]![1]).not.toContain('last question');
+  });
+
+  it('keeps the live session for a stale turn limit retry or a blocked handoff', async () => {
+    const deps = makeDeps([msg('user', 'last question', 'failed', 1)], 'codex');
+    const prepareNativeHandoff = vi.fn(async () => { throw new Error('blocked'); });
+    const recovery = createContextOverflowRollover({ ...deps, prepareNativeHandoff });
+    for (const userClientId of ['stale', 'failed']) {
+      await expect(recovery.prepareNativeSessionRecovery('s1', 'retain-route', vi.fn(), undefined,
+        { userClientId, turnLimit: 'replay', onHandoff: vi.fn() })).rejects.toThrow(userClientId === 'stale' ? /no longer matches/ : /blocked/);
+    }
+    expect(prepareNativeHandoff).toHaveBeenCalledOnce();
+    expect(deps.commitRebuild).not.toHaveBeenCalled();
+    expect(deps.closeSession).not.toHaveBeenCalled();
+  });
+
+  it('uses the plugin handoff with recorded progress when continuing after a turn limit', async () => {
+    const deps = makeDeps([msg('user', 'question', 'failed', 1), msg('assistant', 'progress', 'reply', 2)], 'codex');
+    const onHandoff = vi.fn();
+    await createContextOverflowRollover({ ...deps, prepareNativeHandoff: async (_id, _route, request) => {
+      expect(request.input).toContain('progress');
+      expect(request.replayInput).toBeUndefined();
+      return { input: 'updated history' };
+    } }).prepareNativeSessionRecovery('s1', 'retain-route', vi.fn(), undefined, { userClientId: 'failed', turnLimit: 'continue', onHandoff });
+    expect(onHandoff).toHaveBeenCalledWith('updated history', 'updated history');
+    expect(deps.setPendingHandoff).toHaveBeenCalledWith('s1', 'updated history', 3);
   });
 
   it('keeps full saved context but omits the exact input from its account retry handoff', async () => {

@@ -566,6 +566,8 @@ export class GhostSubscriptionGateway {
       ? this.deps.findGhostForDelivery(target.pluginId)
       : findInstalledGhostByInstanceId(this.deps.listGhosts(), target.pluginId);
     const ghost = findTarget();
+    if (point === 'will-model-request' && 'stage' in data && data.stage === 'native-handoff'
+      && (target.payloadScope || ghost?.manifest.subscribe?.nativeHandoff !== true)) return { action: 'allow' };
     const failed = (ghostId: string, ghostName: string, why: string): GhostRuntimeControlPointResult => {
       this.deps.onControlPointFailure?.('rejected');
       this.deps.log?.warn('control point unanswered', { ghostId, point, onFailure: target.onFailure, why });

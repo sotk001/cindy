@@ -539,6 +539,7 @@ export type GhostSubscribeHook = GhostMessageHook | GhostControlPointId;
 export interface GhostSubscribeNeeds {
   topics?: GhostSubscribeTopic[];
   hooks?: GhostSubscribeHook[];
+  nativeHandoff?: true;
   defaultOn?: true;
 }
 
@@ -4777,7 +4778,7 @@ function validateGhostManifestInput(
       return { ok: false, reason: '声明了 subscribe 订阅详单但 slots 未包含 "subscribe"' };
     }
     const subRaw = raw.subscribe as Record<string, unknown>;
-    subscribe = unknownDeclarationFields(subRaw, ['topics', 'hooks', 'defaultOn']);
+    subscribe = unknownDeclarationFields(subRaw, ['topics', 'hooks', 'defaultOn', 'nativeHandoff']);
     for (const field of ['topics', 'hooks'] as const) {
       const listRaw = subRaw[field];
       if (listRaw === undefined) continue;
@@ -4799,6 +4800,12 @@ function validateGhostManifestInput(
       }
       if (field === 'topics') subscribe.topics = list as GhostSubscribeTopic[];
       else subscribe.hooks = list as GhostSubscribeHook[];
+    }
+    if (subRaw.nativeHandoff !== undefined) {
+      if (subRaw.nativeHandoff !== true || !subscribe.hooks?.includes('will-model-request')) {
+        return { ok: false, reason: 'subscribe.nativeHandoff requires true and will-model-request' };
+      }
+      subscribe.nativeHandoff = true;
     }
     if (subRaw.defaultOn !== undefined) {
       const validDefaultOn = subRaw.defaultOn === true && !!subscribe.hooks?.length &&
@@ -7268,6 +7275,7 @@ export interface GhostRuntimePointData {
 
 export interface GhostModelPayloadPointData extends Omit<GhostRuntimePointData, 'route' | 'phase'> {
   phase: 'payload';
+  stage?: 'native-handoff';
   requestId?: string;
   requestStartedAt?: number;
   route: GhostModelRoute | { agentKind: 'acp'; harnessId: string; providerId: string; model: string; agentDeviceId?: never };

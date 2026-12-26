@@ -110,6 +110,27 @@ function activeModelPayloadTokens(retention: ToolResultRetention, sessionId: str
   return keep;
 }
 
+export async function prepareNativeHandoff(
+  control: ReturnType<typeof createRuntimePluginControl>, sessionId: string,
+  route: { agentKind: 'codex'; model: string; providerId: string },
+  request: { input: string; replayInput?: string }, signal?: AbortSignal,
+) {
+  const pending = control.run<GhostModelPayloadPointData>('will-model-request', sessionId,
+    async () => ({ sessionId, route, phase: 'payload', stage: 'native-handoff', request: { ...request } }),
+    async (result, data) => {
+      if (result.action !== 'transform') return;
+      const { input, replayInput } = result.request;
+      const valid = (text: unknown): text is string => typeof text === 'string' && !!text.trim() && text.length <= 250_000;
+      if (!valid(input) || (request.replayInput === undefined ? replayInput !== undefined : !valid(replayInput))) {
+        throw new Error('Invalid native handoff');
+      }
+      return { ...data, request: { input, ...(typeof replayInput === 'string' ? { replayInput } : {}) } };
+    }, signal, undefined, control.requestBudget(), { taskSelectionOnly: true, independentTurnBudget: true });
+  if (!pending) return;
+  const processed = await pending;
+  return processed.request as typeof request;
+}
+
 export function createModelRequestPayloadRunner(deps: ModelRequestPayloadRunnerDeps) {
   const retention = deps.retention ?? getToolResultRetention();
   const resolveRoot = () => deps.rootDir ?? defaultRetentionRoot();

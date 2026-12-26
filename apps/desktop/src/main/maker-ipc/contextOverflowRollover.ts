@@ -449,6 +449,8 @@ export function findLatestRebuildableError(
 }
 
 export interface ContextOverflowRolloverDeps {
+  prepareNativeHandoff?(sessionId: string, route: { agentKind: 'codex'; model: string; providerId: string },
+    request: { input: string; replayInput?: string }, signal?: AbortSignal): Promise<{ input: string; replayInput?: string } | undefined>;
   sendToSessionHint?(sessionId: string): AgentSendToSessionHint | undefined | Promise<AgentSendToSessionHint | undefined>;
   getSessionRow(sessionId: string): Promise<{
     status: string;
@@ -657,7 +659,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
     target: NativeSessionRecoveryTarget | 'retain-route' | null,
     assertCanCommit: () => void,
     signal?: AbortSignal,
-    retry?: { userClientId: string; onHandoff(full: string, forRetry: string): void }
+    retry?: { userClientId: string; turnLimit?: 'replay' | 'continue'; onHandoff(full: string, forRetry: string): void }
       | { accountSelection: true; replay?: UserReplayTarget },
   ): Promise<void>;
   prepareModelWindowSwitch(
@@ -1336,6 +1338,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
     async prepareNativeSessionRecovery(sessionId, target, assertCanCommit, signal, retry) {
       if (inFlight.has(sessionId)) throw new Error('Native session recovery is already in progress');
       const selection = retry && 'accountSelection' in retry;
+      const turnLimit = retry && !selection ? retry.turnLimit : undefined;
       const onRebuilt = () => selection ? deps.onRebuilt?.(sessionId, 'account-selection') : deps.onRebuilt?.(sessionId);
       const controller = target === 'retain-route' ? new AbortController() : undefined;
       if (controller) signal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
@@ -1353,6 +1356,11 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
           const generation = deps.readPendingHandoffGeneration?.(sessionId);
           let page = await readReplay(sessionId);
           let source = page.messages.filter((message) => message.role !== 'error');
+          if (turnLimit && retry && !selection && (target !== 'retain-route' || row.status !== 'active'
+            || row.agentKind !== 'codex' || row.agentDeviceId || (row.source && row.source !== 'desktop')
+            || [...source].reverse().find(message => message.role === 'user' && !message.historyOnly)?.clientId !== retry.userClientId)) {
+            throw new Error('Turn limit recovery no longer matches the active local Codex input');
+          }
           if (source.length === 0 && row.contextTokens !== 0) {
             throw new Error('Cindy history is unavailable for native session recovery');
           }
@@ -1362,7 +1370,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
           if (target && (runtime?.isTurnRunning() || (runtime?.listBackgroundTasks?.().length ?? 0) > 0)) {
             throw new Error('Native session recovery cannot interrupt a running turn or background task');
           }
-          if (runtime) await deps.closeSession(sessionId);
+          if (runtime && !turnLimit) await deps.closeSession(sessionId);
           assertReady();
           if (!target) {
             await deps.drainPersistQueue();
@@ -1407,9 +1415,22 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
             companion: companionChat,
             ...(await companionRecall(sessionId, companionChat)),
           };
-          const { handoff, handoffCoverage } = buildHandoff(source, handoffOptions);
-          const replay = target === 'retain-route' && retry
+          const { handoff: original, handoffCoverage } = buildHandoff(source, handoffOptions);
+          const originalReplay = target === 'retain-route' && retry && turnLimit !== 'continue'
             ? buildUserReplayHandoff(source, handoffOptions, selection ? retry.replay : retry.userClientId) : undefined;
+          if (turnLimit === 'replay' && !originalReplay) throw new Error('Turn limit recovery could not isolate the failed input');
+          const processed = row.agentKind === 'codex' && !row.remoteHostId && !row.agentDeviceId && (!row.source || row.source === 'desktop')
+            ? await deps.prepareNativeHandoff?.(sessionId, {
+                agentKind: 'codex', model: row.model ?? '', providerId: row.providerId ?? '',
+              }, { input: original, ...(originalReplay ? { replayInput: originalReplay.text } : {}) }, signal)
+            : undefined;
+          const handoff = processed?.input ?? original;
+          const replay = originalReplay && { ...originalReplay, text: processed?.replayInput ?? originalReplay.text };
+          if (turnLimit && runtime) {
+            assertReady();
+            if (runtime.isTurnRunning() || (runtime.listBackgroundTasks?.().length ?? 0) > 0) throw new Error('Task is running');
+            await deps.closeSession(sessionId);
+          }
           assertReady();
           const commitArgs: Parameters<ContextOverflowRolloverDeps['commitRebuild']> = [sessionId, handoff, {
             reason: 'native-session-recovery',
@@ -1428,7 +1449,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
           const { accountReplay } = commitArgs[2];
           if (accountReplay) deps.setPendingHandoff(sessionId, handoff, generation, accountReplay);
           else deps.setPendingHandoff(sessionId, handoff, generation);
-          if (replay && retry && !selection) retry.onHandoff(handoff, replay.text);
+          if (retry && !selection && (replay || turnLimit)) retry.onHandoff(handoff, replay?.text ?? handoff);
           onRebuilt();
         });
       } finally {

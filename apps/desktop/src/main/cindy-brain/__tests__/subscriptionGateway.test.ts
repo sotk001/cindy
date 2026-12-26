@@ -28,7 +28,7 @@ import {
   type GhostPipeEventPush,
   type InstalledGhost,
 } from '../../../shared/ghost';
-import { createModelRequestPayloadRunner } from '../../maker-ipc/runtimeModelRequestCore.js';
+import { createModelRequestPayloadRunner, prepareNativeHandoff } from '../../maker-ipc/runtimeModelRequestCore.js';
 import { createToolResultRetention } from '../toolResultRetention.js';
 import { installedGhostStoragePart } from '../../../shared/pluginIdentity.js';
 import { createGhostProductionCallbacks } from './ghostProductionCallbacksFixture.js';
@@ -2626,6 +2626,34 @@ describe('control points', () => {
     expect(await response).toMatchObject({ action: 'route', ghostId: 'r1', route });
     expect(listGhosts).not.toHaveBeenCalled();
     expect(findGhostForDelivery.mock.calls).toEqual([['r1'], ['r1']]);
+  });
+
+  it('delivers a native handoff only to the selected plugin declaring support', async () => {
+    const point = 'will-model-request' as const;
+    const plugins = ['legacy', 'selected', 'default'].map(id => {
+      const entry = ghost(id, { hooks: [point] });
+      if (id !== 'legacy') entry.manifest.subscribe = { hooks: [point], nativeHandoff: true };
+      return { ...entry, approvedControlPoints: [point] };
+    });
+    const { gw, sent, running } = makeGateway({ listGhosts: () => plugins });
+    const targets = plugins.map(plugin => {
+      const pluginId = installedGhostStoragePart(plugin);
+      running.add(pluginId);
+      return { pluginId, onFailure: 'block' as const };
+    });
+    const control = createRuntimePluginControl({
+      readSettings: () => ({ [point]: targets }), readTaskSettings: () => ({ [point]: targets.slice(0, 2) }),
+      captureOwner: () => () => true, screen: (...args) => gw.screenControlPoint(...args),
+    });
+    const result = prepareNativeHandoff(control, 'task', { agentKind: 'codex', model: 'm', providerId: 'p' },
+      { input: 'history', replayInput: 'earlier' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].payload).toMatchObject({ data: { stage: 'native-handoff', request: { input: 'history', replayInput: 'earlier' } } });
+    gw.handleVerdict('selected', { type: 'event-verdict', hookId: (sent[0].payload as { hookId: string }).hookId,
+      action: 'transform', request: { input: 'changed', replayInput: 'short' } });
+    await expect(result).resolves.toEqual({ input: 'changed', replayInput: 'short' });
+    expect(sent).toHaveLength(1);
   });
 
   it('processes a request only at the model-request point and follows failure policy for invalid routes', async () => {
