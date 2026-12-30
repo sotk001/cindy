@@ -88,6 +88,13 @@ export function readTaskRuntimePluginSettings(sessionId: string): RuntimePluginS
   return store.read().tasks[sessionId];
 }
 
+export function listModelRequestSessions(instanceId: string): string[] {
+  const tasks = store.read().tasks;
+  return Object.keys(tasks).filter(id =>
+    tasks[id]?.['will-model-request']?.some(target => target.pluginId === instanceId),
+  );
+}
+
 export function warmRuntimePluginSettings(): void {
   if (activeDataOwnerId()) store.read();
 }

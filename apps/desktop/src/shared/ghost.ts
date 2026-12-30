@@ -6500,7 +6500,8 @@ export interface GhostPipeBrowserExtensionRelay {
 }
 
 export type GhostPipeTaskViewResult =
-  | { ok: true; sessionId: string; focusRequested?: true }
+  | { ok: true; sessionId: string; focusRequested?: true; modelRequestSelected?: boolean }
+  | { ok: true; sessionId: string | null; modelRequestSessionIds: string[]; modelRequestSelected?: boolean; focusRequested?: never }
   | {
       ok: false;
       errorCode: 'PERMISSION_DENIED' | 'INVALID_REQUEST' | 'HOST_NOT_READY' | 'INTERNAL';

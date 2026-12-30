@@ -21,6 +21,8 @@ import type { ConfirmedGhostUninstall } from '../../shared/ghost.js';
 import { readGithubAppToken } from '../git-context/githubAppAuthorization.desktop.js';
 import { createDesktopRuntimePluginHost } from './runtimePluginHost.desktop.js';
 import { setRuntimePluginDefaultsFrom } from './runtimePluginHostCore.js';
+import { listModelRequestSessions, readTaskRuntimePluginSettings } from '../maker-host/runtime-plugin-settings.js';
+import { ghostControlPointActive } from '../../shared/ghost.js';
 import { callEvaluate, readEvaluationImageFile } from '../cindy-evaluate/runtime.js';
 import { setPluginEnabled } from './pluginEnableService.js';
 import { relocateCompanionPayloadPlugins, warmRuntimePluginSettings } from '../maker-host/runtime-plugin-settings.js';
@@ -5670,9 +5672,20 @@ export const GHOST_TASK_VIEW_OPEN_CHANNEL = 'ghosts:task-view-open';
 
 export function getGhostTaskViewSlot(): GhostTaskViewSlot {
   if (!taskViewSlotSingleton) {
+    const canReadSelection = (ghost: InstalledGhost) => !isGhostBoundaryPending() &&
+      !!getActiveDataOwnerPushStamp().dataOwnerId && ghostControlPointActive(ghost, 'will-model-request');
     taskViewSlotSingleton = new GhostTaskViewSlot({
       getGhost: findGhostForInstanceId,
       focusedSessionId: () => ghostSessionFocusTracker.current(),
+      modelRequestSessions: ghost => canReadSelection(ghost)
+        ? listModelRequestSessions(installedGhostStoragePart(ghost)) : undefined,
+      modelRequestSelected: (sessionId, ghost) => {
+        if (!canReadSelection(ghost)) return undefined;
+        const instanceId = installedGhostStoragePart(ghost);
+        return readTaskRuntimePluginSettings(sessionId)?.['will-model-request']?.some(
+          target => target.pluginId === instanceId,
+        ) ?? false;
+      },
       consumeUserGesture: (id) => getGhostErrandSlot().consumeUserGesture(id),
       broadcast: (payload) => broadcastTaskViewOpen(
         BrowserWindow.getAllWindows(), payload,

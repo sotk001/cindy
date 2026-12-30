@@ -37,6 +37,8 @@ export interface TaskViewSlotDeps {
   getGhost(id: string): InstalledGhost | null;
   broadcast(payload: GhostTaskViewOpenPush): boolean;
   focusedSessionId(): string | null;
+  modelRequestSelected?(sessionId: string, ghost: InstalledGhost): boolean | undefined;
+  modelRequestSessions?(ghost: InstalledGhost): string[] | undefined;
   consumeUserGesture(ghostId: string): boolean;
   usageActivation?(ghost: InstalledGhost, instanceId: string, source: PluginUsageSource): PluginViewUsageActivation | undefined;
   log?: { info: (msg: string, meta?: Record<string, unknown>) => void };
@@ -82,8 +84,24 @@ export class GhostTaskViewSlot {
     }
     const sessionId =
       typeof request.sessionId === 'string' ? request.sessionId : this.deps.focusedSessionId();
+    if (request.peek === true && request.includeModelRequestSessions === true && request.sessionId === undefined) {
+      const ids = this.deps.modelRequestSessions?.(ghost);
+      if (ids !== undefined) {
+        const modelRequestSessionIds = ids.filter(id => SESSION_ID_RE.test(id));
+        return {
+          ok: true, sessionId, modelRequestSessionIds,
+          ...(sessionId ? { modelRequestSelected: modelRequestSessionIds.includes(sessionId) } : {}),
+        };
+      }
+    }
     if (!sessionId) return fail('HOST_NOT_READY', '当前没有任务可承载任务页');
-    if (request.peek === true) return { ok: true, sessionId };
+    if (request.peek === true) {
+      if (request.includeModelRequestSelection === true && request.sessionId === undefined) {
+        const selected = this.deps.modelRequestSelected?.(sessionId, ghost);
+        if (typeof selected === 'boolean') return { ok: true, sessionId, modelRequestSelected: selected };
+      }
+      return { ok: true, sessionId };
+    }
     if (request.focus === true && !this.revealSession)
       return fail('HOST_NOT_READY', '任务导航尚未就绪');
     if (request.focus === true && !this.deps.consumeUserGesture(ghostId))

@@ -38,6 +38,46 @@ function makeSlot(overrides: Partial<TaskViewSlotDeps> = {}) {
 }
 
 describe('taskViewSlot', () => {
+  it('lists only the calling instance’s task selections, even without a foreground task', () => {
+    const ghost = taskGhost({ instanceKey: 'local:sim' });
+    const modelRequestSessions = vi.fn((_ghost: InstalledGhost) => ['first', 'second', 'not::local']);
+    const { slot, pushes } = makeSlot({ getGhost: () => ghost, modelRequestSessions, focusedSessionId: () => 'second' });
+    const request = { peek: true, includeModelRequestSessions: true, pluginId: 'other' };
+    expect(slot.handleRequest('sim', { peek: true })).toEqual({ ok: true, sessionId: 'second' });
+    expect(slot.handleRequest('sim', { ...request, sessionId: 'first' })).toEqual({ ok: true, sessionId: 'first' });
+    expect(modelRequestSessions).not.toHaveBeenCalled();
+    expect(slot.handleRequest('sim', request)).toEqual({
+      ok: true, sessionId: 'second', modelRequestSelected: true, modelRequestSessionIds: ['first', 'second'],
+    });
+    expect(modelRequestSessions).toHaveBeenCalledExactlyOnceWith(ghost);
+    modelRequestSessions.mockReturnValue([]);
+    expect(slot.handleRequest('sim', request)).toEqual({
+      ok: true, sessionId: 'second', modelRequestSelected: false, modelRequestSessionIds: [],
+    });
+    const noFocus = makeSlot({ focusedSessionId: () => null, modelRequestSessions: () => ['first'] });
+    expect(noFocus.slot.handleRequest('sim', request)).toEqual({ ok: true, sessionId: null, modelRequestSessionIds: ['first'] });
+    expect(makeSlot({ modelRequestSessions: () => undefined }).slot.handleRequest('sim', request))
+      .toEqual({ ok: true, sessionId: 'focused-session' });
+    expect(pushes).toEqual([]);
+  });
+
+  it('returns only the caller’s saved model request selection on an explicit foreground peek', () => {
+    const ghost = taskGhost({ instanceKey: 'local:sim' });
+    const modelRequestSelected = vi.fn<NonNullable<TaskViewSlotDeps['modelRequestSelected']>>()
+      .mockReturnValueOnce(true).mockReturnValueOnce(false).mockReturnValue(undefined);
+    const { slot, pushes } = makeSlot({ getGhost: () => ghost, modelRequestSelected });
+    const request = { peek: true, includeModelRequestSelection: true, pluginId: 'other' };
+    const normal = { ok: true, sessionId: 'focused-session' };
+    expect(slot.handleRequest('sim', { peek: true })).toEqual(normal);
+    expect(slot.handleRequest('sim', { ...request, sessionId: 'other-session' })).toEqual({ ok: true, sessionId: 'other-session' });
+    expect(modelRequestSelected).not.toHaveBeenCalled();
+    expect(slot.handleRequest('sim', request)).toEqual({ ...normal, modelRequestSelected: true });
+    expect(modelRequestSelected).toHaveBeenCalledWith('focused-session', ghost);
+    expect(slot.handleRequest('sim', request)).toEqual({ ...normal, modelRequestSelected: false });
+    expect(slot.handleRequest('sim', request)).toEqual(normal);
+    expect(pushes).toEqual([]);
+  });
+
   it('hands metering to actual task activation and marks a validated gesture separately from an unspecified source', () => {
     const usageActivation: NonNullable<TaskViewSlotDeps['usageActivation']> = (_ghost, instanceId, source) => ({
       eventId: 'host-event', instanceId, kind: 'task-view', source,
