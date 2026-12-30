@@ -173,6 +173,28 @@ export class GhostSubscriptionGateway {
 
   constructor(private readonly deps: GhostSubscriptionGatewayDeps) {}
 
+  progressRecipient(pluginId: string) {
+    const owner = this.captureOwnerScope();
+    const resolve = () => {
+      if (!this.ownerScopeUsable(owner) || this.deps.hookDeliveryPauseSignal?.().aborted) return null;
+      const current = this.deps.findGhostForDelivery?.(pluginId);
+      if (!current || !ghostControlPointActive(current, 'will-model-request') ||
+        !current.manifest.subscribe?.topics?.includes('turn') || !current.manifest.agent?.hostTools?.includes('control')) return null;
+      return current;
+    };
+    const ghost = resolve();
+    if (!ghost) return undefined;
+    const token = ghostInstallApprovalToken(ghost.approval);
+    return (data: Extract<GhostPipeEventPush, { name: 'did-turn-progress' }>['data']) => {
+      const live = resolve();
+      if (!live || ghostInstallApprovalToken(live.approval) !== token) return false;
+      if (this.deps.isRunningInstall ? this.deps.isRunningInstall(live) : this.deps.isRunning(pluginId)) {
+        this.deps.sendToGhost(pluginId, { type: 'event', name: 'did-turn-progress', ts: this.deps.now(), data }, live);
+      }
+      return true;
+    };
+  }
+
   async preparePublish(topic: GhostSubscribeTopic): Promise<
     ((name: GhostDidEventName, data: GhostDidEventData) => void) | null
   > {
@@ -752,7 +774,11 @@ export class GhostSubscriptionGateway {
           return;
         }
       }
-      this.deps.sendToGhost(ghostId, { type: 'event', name: point, hookId, ts: this.deps.now(), deadline, data: delivery?.data ?? data });
+      const turnProgress = !payloadScope && point === 'will-model-request' && 'phase' in data && data.phase === 'payload'
+        && data.route.agentKind === 'codex' && !data.route.agentDeviceId && ghost.manifest.subscribe?.topics?.includes('turn')
+        && ghost.manifest.agent?.hostTools?.includes('control');
+      this.deps.sendToGhost(ghostId, { type: 'event', name: point, hookId, ts: this.deps.now(), deadline,
+        data: turnProgress ? { ...data, turnProgress: true } : delivery?.data ?? data });
     })().catch((err) => {
       if (this.pendingHooks.delete(hookId)) {
         deliverFailure = `deliver: ${err instanceof Error ? err.message : String(err)}`;

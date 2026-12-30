@@ -1556,6 +1556,7 @@ export type AgentMcpSyncResult =
   | { status: 'unsupported' };
 
 export interface AgentSessionHandle {
+  turnProgress?: import('./shared/turn-progress.js').TurnProgress;
   revalidateCodexAccountReadRetry?(identity: CodexAccountReadRetryIdentity): Promise<() => void>;
   setSubscriptionTurnGuard?(admit: () => AbortSignal | undefined): void;
   guardRemoteRunForArchive?(runId: string, phase: 'check' | 'seal'): boolean;

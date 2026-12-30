@@ -83,8 +83,8 @@ import { createLocalSessionRuntimeReader } from './localSessionRuntimeReader.js'
 import { createRuntimePluginTaskPrompt, createPrepareTaskRuntimePluginTurn, createRuntimePluginSettingsHandler, createRuntimePluginInputHooks, createCompanionPayloadPluginHandler } from './runtimePluginTaskBindings.js';
 import { prepareNativeHandoff } from './runtimeModelRequestCore.js';
 import { RuntimePluginControlError } from '../cindy-brain/runtimeControl.js';
-import { readTaskRuntimePluginSettings, writeRuntimePluginSettings } from '../maker-host/runtime-plugin-settings.js';
-import { resolveGhostControlPointPlugin, getGhostRuntimePluginControl, composeGhostRuntimeContext, ghostTaskSystemPrompt, isPluginModelRouteAvailableNow, getGhostNodeRuntimeBroker, getGhostRuntimeStates } from '../cindy-brain/index.js';
+import { readRuntimePluginSettings, readTaskRuntimePluginSettings, writeRuntimePluginSettings } from '../maker-host/runtime-plugin-settings.js';
+import { getGhostSubscriptionGateway, resolveGhostControlPointPlugin, getGhostRuntimePluginControl, composeGhostRuntimeContext, ghostTaskSystemPrompt, isPluginModelRouteAvailableNow, getGhostNodeRuntimeBroker, getGhostRuntimeStates } from '../cindy-brain/index.js';
 import { getToolResultRetention } from '../cindy-brain/toolResultRetention.js';
 import { registerPreferenceControlIpc } from '../app-settings/preferences.js';
 import { configureModelSettingsActions } from '../app-settings/models.js';
@@ -694,6 +694,7 @@ import {
   sessionQueueOriginForDispatcher,
   type SessionControlRemotePluginCaller,
 } from './sessionControlService.js';
+import { resetTurnLimitContext } from './turnLimitRecoveryCore.js';
 import { applySessionExecutionPause, migratedDecisionResolver, runSessionExecutionAction, type MigratedDecisionResolver, type PlanDecisionSource } from './sessionExecutionActions.js';
 import {
   createQueueReorderAdapter,
@@ -4604,6 +4605,8 @@ type SendToSessionResult = SendToSessionInternalResult;
 interface OrcaCollabService {
   workerApprovalCatalog?: OrcaWorkerApprovalContext['catalogLookups'];
   controlSession: ReturnType<typeof createSessionControlService>['controlSession'];
+  pluginTurn: ReturnType<typeof createSessionControlService>['pluginTurn'];
+  resetTurnLimit: ReturnType<typeof createSessionControlService>['resetTurnLimit'];
   releaseIdleSession: ReturnType<typeof createSessionControlService>['releaseIdleSession'];
   listSessionQueue: (
     sessionId: string,
@@ -22601,7 +22604,27 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   };
   const readLiveContextTokens = (sessionId: string) => maker.getSession(sessionId)?.getUsageSnapshot?.().contextTokens;
   const sessionControlService = createSessionControlService({
+    progressRecipient: (id, pluginId) => {
+      const selected = () => readRuntimePluginSettings(id)?.['will-model-request']?.some(t => t.pluginId === pluginId) === true;
+      if (!selected()) return undefined;
+      const send = getGhostSubscriptionGateway().progressRecipient(pluginId);
+      return send && (snapshot => selected() && send(snapshot));
+    },
     readQueueBlock,
+    resetTurnLimit: (request, assertCurrent) => {
+      const id = request.targetSessionId;
+      const owner = captureSessionRuntimeControlOwnerEpoch();
+      const generation = inputCoordinator.getGeneration(id);
+      return resetTurnLimitContext(request, {
+        assertCurrent,
+        projection: () => inputCoordinator.getProjection(id),
+        busy: () => owner !== captureSessionRuntimeControlOwnerEpoch() || inputCoordinator.getGeneration(id) !== generation ||
+          getSessionRuntimeControlSnapshot(id).generation !== request.expectedGeneration || !!agentSwitchPending.get(id) ||
+          !inputCoordinator.isQueueRestored(id) || inputCoordinator.isExecutionPaused(id) || inputCoordinator.hasPendingQueuedWork(id) ||
+          inputCoordinator.hasClaimedWorkForMaintenance(id) || subscriptionAccountRecoveryDeps.isRunning(id),
+        rebuild: subscriptionAccountRecoveryDeps.rebuild,
+      });
+    },
     closeIdleSession: async (id, expected) => {
       const live = maker.getSession(id);
       if (!live || live !== expected || !inputCoordinator.isQueueRestored(id) || inputCoordinator.getQueueInspection(id).length ||
@@ -23289,6 +23312,8 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       }
     },
     updateSessionQueuedMessage: (params) => sessionControlService.updateQueuedMessage(params),
+    pluginTurn: (params) => sessionControlService.pluginTurn(params),
+    resetTurnLimit: (params) => sessionControlService.resetTurnLimit(params),
     releaseIdleSession: (params) => sessionControlService.releaseIdleSession(params),
     controlSession: (params) => sessionControlService.controlSession(params),
     cancelSessionQueuedMessage: (params) => sessionControlService.cancelQueuedMessage(params),

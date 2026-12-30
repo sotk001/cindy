@@ -142,6 +142,13 @@ export interface SessionControlDeps {
     { changed: boolean; effectiveBoundary: 'next_send'; contextWindow: SessionContextWindowSnapshot },
     'NOT_FOUND' | 'INVALID_ARGS' | 'UNSUPPORTED_CAPABILITY' | RemoteSessionControlErrorCode
   >>;
+  pluginTurn?(params: {
+    targetSessionId: string; action: 'turn_progress' | 'stop_observed_turn';
+    expectedTurn?: number; turnKey?: string; expectedProgress?: number;
+  }): Promise<ControlResult<{ result: unknown }, string>>;
+  resetTurnLimit?(params: {
+    targetSessionId: string; inputClientId: string; errorClientId: string; expectedGeneration: number;
+  }): Promise<ControlResult<{ result: { status: 'reset' } }, string>>;
   releaseIdleSession?(params: {
     targetSessionId: string;
     threadId: string;
@@ -290,6 +297,8 @@ function mapControlFailure(result: { ok: false; errorCode: string; message: stri
 
 export function registerControlSessionTool(registry: XdtHelperToolRegistry, deps: SessionControlDeps): void {
   if (!deps.controlSession) return;
+  const canObserve = !!deps.pluginTurn && deps.getSessionContext().hostCaller?.kind === 'plugin';
+  const canReset = !!deps.resetTurnLimit && deps.getSessionContext().hostCaller?.kind === 'plugin';
   const canRelease = !!deps.releaseIdleSession && deps.getSessionContext().hostCaller?.kind === 'plugin';
   registry.register({
     name: 'control_session', category: 'control',
@@ -301,20 +310,53 @@ export function registerControlSessionTool(registry: XdtHelperToolRegistry, deps
       'compact 使用目标引擎的原生手动压缩。仅 Pi 任务支持附加 instructions。' +
       '送达未知的消息不会自动重放；显式 resume/retry 沿用用户继续／重试入口，调用前须核实投递状态。' +
       '原生能力或目标电脑版本不支持时明确报错。Agent 与声明 control 的插件共用原生产事务。' +
+      (canObserve ? 'turn_progress 订阅当前任务进度，stop_observed_turn 按轮次标识和进展编号停止。' : '') +
+      (canReset ? 'reset_turn_limit 仅重建本机空闲 Codex 超限会话的上下文，保留历史，不发送或排队。' : '') +
       (canRelease ? 'release_idle 按 thread_id 释放本机空闲 Codex 运行实例，保留任务和历史。' : ''),
     inputShape: {
       session_id: z.string().min(1).describe('目标 session id；跨电脑传 deviceId::sessionId。'),
-      action: z.enum(['pause', 'resume', 'retry', 'compact', ...(canRelease ? ['release_idle' as const] : [])] as const),
+      action: z.enum(['pause', 'resume', 'retry', 'compact', ...(canRelease ? ['release_idle' as const] : []),
+        ...(canReset ? ['reset_turn_limit' as const] : []),
+        ...(canObserve ? ['turn_progress' as const, 'stop_observed_turn' as const] : [])] as const),
+      ...(canObserve ? { expected_turn: z.number().int().nonnegative().optional(), turn_key: z.string().uuid().optional(),
+        expected_progress: z.number().int().nonnegative().optional() } : {}),
+      ...(canReset ? {
+        input_client_id: z.string().min(1).max(256).optional(), error_client_id: z.string().min(1).max(256).optional(),
+        expected_generation: z.number().int().nonnegative().optional(),
+      } : {}),
       ...(canRelease ? { thread_id: z.string().uuid().optional() } : {}),
       instructions: z.string().max(32768).optional().describe(
         '仅当 action 为 compact 且目标任务使用 Pi 时可传入压缩说明。Codex 原生压缩不支持自定义说明，请省略此参数。',
       ),
     },
-    handler: async ({ session_id, action, instructions, thread_id }) => {
+    handler: async ({ session_id, action, instructions, thread_id, expected_turn, turn_key, expected_progress,
+      input_client_id, error_client_id, expected_generation }) => {
       if (instructions !== undefined && action !== 'compact')
         return errorPayload('INVALID_ARGS', 'instructions is only supported for compact');
       const normalized = normalizeControlSessionId(session_id);
       if (!normalized.ok) return errorPayload('INVALID_ARGS', normalized.message);
+      if (action === 'reset_turn_limit') {
+        if (!canReset || !deps.resetTurnLimit || deps.getSessionContext().hostCaller?.kind !== 'plugin' || normalized.remote)
+          return errorPayload('UNSUPPORTED_CAPABILITY', '仅支持本机插件重置轮次。');
+        if (!input_client_id || !error_client_id || expected_generation === undefined || thread_id !== undefined ||
+            expected_turn !== undefined || turn_key !== undefined || expected_progress !== undefined)
+          return errorPayload('INVALID_ARGS', '请核对超限错误、原始输入与任务设置。');
+        const result = await deps.resetTurnLimit({ targetSessionId: normalized.sessionId, inputClientId: input_client_id,
+          errorClientId: error_client_id, expectedGeneration: expected_generation });
+        return result.ok ? okPayload({ session_id: normalized.sessionId, action, result: result.result }) : mapControlFailure(result);
+      }
+      if (input_client_id !== undefined || error_client_id !== undefined || expected_generation !== undefined)
+        return errorPayload('INVALID_ARGS', '重置参数仅适用于 reset_turn_limit。');
+      if (action === 'turn_progress' || action === 'stop_observed_turn') {
+        if (!canObserve || !deps.pluginTurn || deps.getSessionContext().hostCaller?.kind !== 'plugin' || normalized.remote)
+          return errorPayload('UNSUPPORTED_CAPABILITY', 'Local plugin only');
+        if (thread_id !== undefined || (action === 'stop_observed_turn' &&
+          (expected_turn === undefined || !turn_key || expected_progress === undefined)))
+          return errorPayload('INVALID_ARGS', 'Invalid turn identity');
+        const result = await deps.pluginTurn({ targetSessionId: normalized.sessionId, action,
+          expectedTurn: expected_turn, turnKey: turn_key, expectedProgress: expected_progress });
+        return result.ok ? okPayload({ session_id: normalized.sessionId, action, result: result.result }) : mapControlFailure(result);
+      }
       if (action === 'release_idle') {
         if (normalized.remote || typeof thread_id !== 'string' || !thread_id) return errorPayload('INVALID_ARGS', '需要本机任务和对应的原生 thread_id。');
         if (!canRelease || !deps.releaseIdleSession || deps.getSessionContext().hostCaller?.kind !== 'plugin')

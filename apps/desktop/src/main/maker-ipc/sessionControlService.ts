@@ -21,6 +21,7 @@ import {
   settleTaskActionInput,
   type TaskActionDeliveryGuard,
 } from './taskActionAuthorization.js';
+import type { TurnLimitReset } from './turnLimitRecoveryCore.js';
 import { revokeTrustedDesktopQueuedOrigin } from './queuedInputOrigin.js';
 import type { SessionQueueBlock } from '@cindy/maker-shared/queue';
 import type { SessionActivitySnapshot } from '@cindy/maker-shared/session-activity';
@@ -134,6 +135,10 @@ export type SessionContextWindowSetResult =
   | Failure<'NOT_FOUND' | 'UNSUPPORTED_CAPABILITY' | 'INVALID_ARGS'>;
 
 export interface SessionControlLiveSession {
+  readonly turnProgress?: {
+    snapshot(): { turnKey: string; sequence: number; consecutive: number; peak: number; progress: number; lastProgressAt: number; lastItemAt: number };
+    observe(id: string, notify: () => boolean): void;
+  };
   agentKind: EngineKind;
   readonly sdkSessionId?: string;
   readonly agentDeviceId?: string | null;
@@ -177,6 +182,7 @@ export type SessionControlRemoteSteerSender =
     };
 
 export interface SessionControlServiceDeps {
+  resetTurnLimit?(request: TurnLimitReset, assertCurrent: () => void): Promise<boolean>;
   closeIdleSession?(sessionId: string, expected: SessionControlLiveSession): Promise<boolean>;
   getPluginCaller?(): { source: NonNullable<AgentInputQueuedMessage['sourcePlugin']>; assertCurrent(): void } | undefined;
   runSessionAction?(params: {
@@ -190,6 +196,7 @@ export interface SessionControlServiceDeps {
   sessionExists(sessionId: string): Promise<boolean>;
   isPluginEngineTask(sessionId: string): Promise<boolean>;
   getLiveSession(sessionId: string): SessionControlLiveSession | null;
+  progressRecipient?(sessionId: string, pluginId: string): ((snapshot: ReturnType<NonNullable<SessionControlLiveSession['turnProgress']>['snapshot']> & { sessionId: string; turnGeneration: number }) => boolean) | undefined;
   getSessionActivitySnapshot(sessionId: string): Promise<SessionActivitySnapshot>;
   readQueueBlock(sessionId: string): Promise<SessionQueueBlock | undefined>;
   getSessionRuntimeDetails(sessionId: string): Promise<SessionRuntimeDetails>;
@@ -314,6 +321,72 @@ export function createSessionControlService(deps: SessionControlServiceDeps) {
   }
 
   return {
+    async pluginTurn(params: {
+      targetSessionId: string; action: 'turn_progress' | 'stop_observed_turn';
+      expectedTurn?: number; turnKey?: string; expectedProgress?: number;
+    }): Promise<{ ok: true; result: unknown } | Failure<string>> {
+      const id = params.targetSessionId;
+      if (params.action === 'stop_observed_turn') await assertTaskActionCurrent();
+      const plugin = deps.getPluginCaller?.();
+      const unavailable = { ok: false as const, errorCode: 'UNSUPPORTED_CAPABILITY', message: 'Turn observation unavailable' };
+      if (!plugin || !deps.progressRecipient || id.includes('::')) return unavailable;
+      plugin.assertCurrent();
+      const live = deps.getLiveSession(id);
+      if (!live || live.agentKind !== 'codex' || live.agentDeviceId || live.remoteHostId) return unavailable;
+      const generation = live.getTurnGeneration();
+      const changed = { ok: true as const, result: { status: 'changed' } };
+      const current = () => deps.getLiveSession(id) === live && live.getTurnGeneration() === generation &&
+        live.getTurnControlSnapshot().turnGeneration === generation && live.isTurnRunning();
+      if (!current()) return changed;
+      const pluginId = plugin.source.pluginId;
+      const send = deps.progressRecipient(id, pluginId);
+      if (!send) return unavailable;
+      const counter = live.turnProgress;
+      if (!counter) return unavailable;
+      const snapshot = () => ({ sessionId: id, turnGeneration: generation, ...counter.snapshot() });
+      const now = snapshot();
+      if (params.action === 'turn_progress') {
+        counter.observe(pluginId, () => current() && live.turnProgress === counter && send(snapshot()));
+        const control = live.getTurnControlSnapshot();
+        return { ok: true, result: { ...now, status: 'active', activeTools: control.activeToolCount,
+          pendingInteractions: control.pendingInteractionCount, stopState: control.gracefulStopState } };
+      }
+      if (params.action !== 'stop_observed_turn' || params.expectedTurn !== generation || params.turnKey !== now.turnKey ||
+          params.expectedProgress !== now.progress) return changed;
+      const control = live.getTurnControlSnapshot();
+      if (control.activeToolCount || control.pendingInteractionCount || control.gracefulStopState !== 'none') return changed;
+      plugin.assertCurrent();
+      const result = await live.requestGracefulStop();
+      plugin.assertCurrent();
+      return { ok: true, result: { status: result.status, turnGeneration: generation, turnKey: now.turnKey } };
+    },
+    async resetTurnLimit(request: TurnLimitReset): Promise<{ ok: true; result: { status: 'reset' } } | Failure<string>> {
+      const id = request.targetSessionId;
+      const plugin = deps.getPluginCaller?.();
+      if (!plugin || !deps.resetTurnLimit || !id || id.includes('::'))
+        return { ok: false, errorCode: 'UNSUPPORTED_CAPABILITY', message: '仅支持已授权的插件重置本机轮次。' };
+      await assertTaskActionCurrent();
+      const guard = captureTaskActionSyncGuard();
+      const assertCurrent = () => { guard?.(); plugin.assertCurrent(); };
+      assertCurrent();
+      const missing = await ensureTarget(id);
+      if (missing) return missing;
+      await deps.assertExternalInputAllowed(id);
+      const queue = await deps.getQueueSnapshot(id);
+      const runtime = await deps.getSessionRuntimeDetails(id);
+      assertCurrent();
+      const live = deps.getLiveSession(id);
+      if (queue.pendingQueue.length || queue.consumingClientIds.length || live?.isTurnRunning() || live?.getTurnControlSnapshot().active)
+        return { ok: false, errorCode: 'SESSION_RUNNING', message: '任务正在运行或有排队消息，请先处理。' };
+      if (!request.inputClientId || !request.errorClientId || runtime.runtimeGeneration !== request.expectedGeneration ||
+          runtime.phase !== 'error' || runtime.recordStatus !== 'active' || runtime.pendingMutation || runtime.fallbackEnabled ||
+          runtime.routeSource?.kind !== 'local' || runtime.routeSource.managedBy || runtime.effectiveProfile.agentKind !== 'codex' ||
+          (live && (live.agentKind !== 'codex' || live.agentDeviceId || live.remoteHostId)))
+        return { ok: false, errorCode: 'PRECONDITION_FAILED', message: '请确认原会话仍为固定本机 Codex 模型且处于轮次超限状态。' };
+      if (!await deps.resetTurnLimit(request, assertCurrent))
+        return { ok: false, errorCode: 'PRECONDITION_FAILED', message: '任务忙碌或超限记录已变化，未重置轮次。' };
+      return { ok: true, result: { status: 'reset' } };
+    },
     async releaseIdleSession({ targetSessionId: id, threadId }: {
       targetSessionId: string; threadId: string;
     }): Promise<{ ok: true; result: { status: 'released' } } | Failure<string>> {

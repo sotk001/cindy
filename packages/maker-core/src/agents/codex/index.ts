@@ -267,6 +267,7 @@ import {
   sanitizeCodexForkRolloutFileInPlace,
   bindCodexForkRollout,
 } from './rollout-sanitize.js';
+import { TurnProgress } from '../shared/turn-progress.js';
 import { hasCurrentTeammateInstructions, rememberDeliveredTeammateInstructions, teammateRuntimeInstructionItem } from './teammate-runtime-instructions.js';
 import { CodexHistoryRecoveryRequiredError, isCodexHistoryRecoveryRequired } from './history-recovery.js';
 import { CodexForkError, type CodexForkStage } from './fork-error.js';
@@ -8992,6 +8993,7 @@ assertRouteCurrent();
         );
       }
     }
+    let progress: TurnProgress | undefined;
     function activateRootTurn(turnId: string): void {
       const isNewTurn = currentTurnId !== turnId;
       currentTurnId = turnId;
@@ -8999,6 +9001,7 @@ assertRouteCurrent();
       bindYieldContinuationTurn(turnId);
       interactionContinuation?.turnIds.add(turnId);
       if (!isNewTurn) return;
+      progress?.reset();
       if (!hasActivatedRootTurn) {
         hasActivatedRootTurn = true;
         if (lastNativeContextWindowTurnId !== turnId) {
@@ -12673,6 +12676,7 @@ assertRouteCurrent();
           noteRecoveryModelWork(params.turnId, params.item);
         }
         noteActiveToolContext(params.item, params.turnId);
+        if (params.turnId === currentTurnId) progress?.record(params.item, false);
         noteToolItemLifecycle(params.item, 'started');
         if (interceptAsyncUserInput(params, 'started')) return;
         const translatedItem = withFrozenSubagentSpawnIdentity(params.item, params.turnId);
@@ -12787,6 +12791,7 @@ assertRouteCurrent();
         noteAssistantReplyCandidate(params.turnId, params.item);
         completeActiveToolContext(params.item, params.turnId);
         rememberYieldedExecCells(params.turnId, params.item, 'completed');
+        if (!isLateCollabTerminal && params.turnId === currentTurnId) progress?.record(params.item, true);
         if (!isLateCollabTerminal) noteToolItemLifecycle(params.item, 'completed');
         const translatedItem = withFrozenSubagentSpawnIdentity(params.item, params.turnId);
         const translatedParams = translatedItem === params.item
@@ -12860,7 +12865,10 @@ assertRouteCurrent();
           noteRecoveryModelWork(params.turnId, params.item);
         }
         if (params.phase === 'completed') completeActiveToolContext(params.item, params.turnId);
-        if (params.phase !== 'updated' && !isLateCollabTerminal) noteToolItemLifecycle(params.item, params.phase);
+        if (params.phase !== 'updated' && !isLateCollabTerminal) {
+          if (params.turnId === currentTurnId) progress?.record(params.item, params.phase === 'completed');
+          noteToolItemLifecycle(params.item, params.phase);
+        }
         const terminalCollab = translateOmittedItem(params.phase, params,
           collabTerminalEventQueue(params.turnId, isLateCollabTerminal), {
             rt: translatorRt, log, background: isLateCollabTerminal,
@@ -12880,6 +12888,7 @@ assertRouteCurrent();
         if (shouldIgnoreStaleTurnEvent(params.turnId)) return;
         producedOutputTurnIds.add(params.turnId);
         noteRecoveryModelWork(params.turnId);
+        if (params.turnId === currentTurnId && params.delta) progress?.output();
         translateAgentMessageDelta(params, eventQueue, { rt: translatorRt, log });
         maybePushUsageRefresh();
       },
@@ -13377,6 +13386,10 @@ assertRouteCurrent();
     };
 
     const handle: AgentSessionHandle = {
+      get turnProgress() {
+        if (reviewMode || opts.remoteHostId || opts.deviceHosted || closed) return undefined;
+        return progress ??= new TurnProgress();
+      },
       setSubscriptionTurnGuard(admit) { subscriptionGuard = admit; },
       disabledSkillPaths: disabledSkillSnapshot,
       getAutoReviewOwner: () => currentApprovalConfig().approvalsReviewer === 'auto_review' ? 'native' : 'cindy',
@@ -13481,6 +13494,10 @@ assertRouteCurrent();
         turnsCompletedBeforeStartResp.clear();
         discardOverloadRetry('new send');
         compactionStormTracker.reset();
+        if (!isContinuation) {
+          progress?.dispose();
+          progress = undefined;
+        }
         const mySendGen = ++sendGeneration;
         isTurnStartPending = true;
         if (!isContinuation) resetCodexSpeed(translatorRt);
@@ -14354,6 +14371,7 @@ assertRouteCurrent();
       },
 
       async close() {
+        progress?.dispose();
         await closeSessionHandle();
         await retireSingleSessionHost();
       },

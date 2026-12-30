@@ -651,6 +651,10 @@ export class Session {
     });
   }
 
+  get turnProgress() {
+    return this.handle.turnProgress;
+  }
+
   getTurnGeneration(): number {
     return this.turnGeneration;
   }

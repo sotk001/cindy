@@ -1,3 +1,12 @@
+import type { AgentInputProjection } from '../../shared/agentInputQueue.js';
+
+export interface TurnLimitReset {
+  targetSessionId: string;
+  inputClientId: string;
+  errorClientId: string;
+  expectedGeneration: number;
+}
+
 export interface TurnLimitRetry {
   sourceClientId: string;
   continuing: boolean;
@@ -17,4 +26,40 @@ export function isSessionTurnLimitError(input: unknown): boolean {
     } else return false;
   }
   return false;
+}
+
+export async function resetTurnLimitContext(request: TurnLimitReset, ports: {
+  assertCurrent(): void;
+  busy(): boolean;
+  projection(): AgentInputProjection;
+  rebuild(id: string, assertCurrent: () => void, options: {
+    userClientId: string; turnLimit: 'continue'; onHandoff(full: string, forRetry: string): void;
+  }): Promise<void>;
+}): Promise<boolean> {
+  const { targetSessionId, inputClientId, errorClientId } = request;
+  const initial = ports.projection();
+  const failure = initial.tailRecovery?.id;
+  const ready = (state: AgentInputProjection) => {
+    ports.assertCurrent();
+    if (!failure || state.tailRecovery?.id !== failure || state.sessionId !== targetSessionId ||
+        !isSessionTurnLimitError(state.error) || (state.errorPersistId && state.errorPersistId !== errorClientId) ||
+        state.recovery?.kind !== 'active-turn' || state.recovery.item.clientId !== inputClientId) return false;
+    const item = state.recovery.item;
+    return !item.sharedTaskAuthor && !item.peerInbox && !item.createOpts.remoteHostId && !state.turnInProgress &&
+      !state.pendingQueue.length && !state.queuePaused && !state.queueAbortPending && !state.queueInteractionLocks.length &&
+      !state.queueEditLocks.length && !state.steeringQueueClientIds.length && !state.credentialSwitchWait &&
+      !state.autoResumePending && !state.usageLimitWait && !state.networkRecoveryWait && !ports.busy();
+  };
+  if (!ready(initial)) return false;
+  const changed = new Error('Turn limit reset superseded');
+  let committed = false;
+  try {
+    await ports.rebuild(targetSessionId, () => {
+      if (!ready(ports.projection())) throw changed;
+    }, { userClientId: inputClientId, turnLimit: 'continue', onHandoff: () => { committed = true; } });
+  } catch (error) {
+    if (error === changed) return false;
+    throw error;
+  }
+  return committed;
 }

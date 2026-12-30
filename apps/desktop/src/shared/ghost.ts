@@ -7265,6 +7265,7 @@ export interface GhostStartTaskPointData {
 }
 
 export interface GhostRuntimePointData {
+  turnProgress?: boolean;
   sessionId: string;
   route: GhostModelRoute;
   text?: string;
@@ -7330,6 +7331,13 @@ export interface GhostPipeRoutineSubscriptions {
 }
 
 export type GhostPipeEventPush =
+  | {
+      type: 'event';
+      name: 'did-turn-progress';
+      ts: number;
+      data: { sessionId: string; turnGeneration: number; turnKey: string; sequence: number;
+        progress: number; consecutive: number; peak: number; lastProgressAt: number; lastItemAt: number };
+    }
   | GhostPipeDownloadProgress
   | GhostPipeBrowserExtensionRelay
   | {
