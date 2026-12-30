@@ -378,13 +378,14 @@ export function createSessionControlService(deps: SessionControlServiceDeps) {
       const live = deps.getLiveSession(id);
       if (queue.pendingQueue.length || queue.consumingClientIds.length || live?.isTurnRunning() || live?.getTurnControlSnapshot().active)
         return { ok: false, errorCode: 'SESSION_RUNNING', message: '任务正在运行或有排队消息，请先处理。' };
-      if (!request.inputClientId || !request.errorClientId || runtime.runtimeGeneration !== request.expectedGeneration ||
-          runtime.phase !== 'error' || runtime.recordStatus !== 'active' || runtime.pendingMutation || runtime.fallbackEnabled ||
+      const idle = request.allowIdle === true && !request.errorClientId && ['idle', 'completed'].includes(runtime.phase);
+      if (!request.inputClientId || (!idle && (!request.errorClientId || runtime.phase !== 'error')) ||
+          runtime.runtimeGeneration !== request.expectedGeneration || runtime.recordStatus !== 'active' || runtime.pendingMutation || runtime.fallbackEnabled ||
           runtime.routeSource?.kind !== 'local' || runtime.routeSource.managedBy || runtime.effectiveProfile.agentKind !== 'codex' ||
           (live && (live.agentKind !== 'codex' || live.agentDeviceId || live.remoteHostId)))
-        return { ok: false, errorCode: 'PRECONDITION_FAILED', message: '请确认原会话仍为固定本机 Codex 模型且处于轮次超限状态。' };
+        return { ok: false, errorCode: 'PRECONDITION_FAILED', message: '请确认任务使用固定本机 Codex 模型，处于轮次超限状态，或已允许空闲重置。' };
       if (!await deps.resetTurnLimit(request, assertCurrent))
-        return { ok: false, errorCode: 'PRECONDITION_FAILED', message: '任务忙碌或超限记录已变化，未重置轮次。' };
+        return { ok: false, errorCode: 'PRECONDITION_FAILED', message: '任务忙碌或会话记录已变化，未重置轮次。' };
       return { ok: true, result: { status: 'reset' } };
     },
     async releaseIdleSession({ targetSessionId: id, threadId }: {

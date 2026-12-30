@@ -307,16 +307,9 @@ export function createLiziMcpProviders(
       vendorOptions: ctx.vendorOptions,
       hostCaller: ctx.hostCaller,
     });
-    let localHostTools: HostToolRuntime | undefined;
-    let remoteHostTools: HostToolRuntime | undefined;
     providers.push({
       name: 'cindy_helper',
-      toHostTools: (ctx) => {
-        const shared = ctx.remoteHostId
-          ? (remoteHostTools ??= createXdtHelperHostTools(opts.xdtHelper!, { ...HOST_TOOLS_ALS_CTX, remoteHostId: '__remote__' }))
-          : (localHostTools ??= createXdtHelperHostTools(opts.xdtHelper!, HOST_TOOLS_ALS_CTX));
-        return bindHostToolRuntime(shared, ctx);
-      },
+      toHostTools: (ctx) => bindHostToolRuntime(createXdtHelperHostTools(opts.xdtHelper!, ctx), ctx),
       toClaudeSdkConfig: (ctx) => ({
         type: 'sdk',
         name: 'cindy_helper',

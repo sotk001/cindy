@@ -1118,23 +1118,26 @@ interface SharedXdtHelperBundle {
 
 const sharedHelperBundles = new WeakMap<
   XdtHelperMcpDeps,
-  { local?: SharedXdtHelperBundle; remote?: SharedXdtHelperBundle }
+  Map<string, SharedXdtHelperBundle>
 >();
 
 function getSharedXdtHelperBundle(
   deps: XdtHelperMcpDeps,
-  remote: boolean,
+  sessionCtx: XdtHelperMcpSessionCtx,
 ): SharedXdtHelperBundle {
+  const remote = Boolean(sessionCtx.remoteHostId);
+  const callerKind = resolveLiziMcpSessionContext(sessionCtx).hostCaller?.kind === 'plugin' ? 'plugin' : 'task';
+  const key = (remote ? 'remote:' : 'local:') + callerKind;
   let pair = sharedHelperBundles.get(deps);
   if (!pair) {
-    pair = {};
+    pair = new Map();
     sharedHelperBundles.set(deps, pair);
   }
-  const existing = remote ? pair.remote : pair.local;
+  const existing = pair.get(key);
   if (existing) return existing;
 
   const alsCtx = createHelperAlsSessionCtx(remote ? '__remote__' : undefined);
-  const core = createXdtHelperCore(deps, alsCtx);
+  const core = runWithXdtHelperSessionContext(sessionCtx, () => createXdtHelperCore(deps, alsCtx));
   const { registry, allowedSurface } = core;
   const strictSchemas = new Map<string, z.ZodObject<z.ZodRawShape>>();
   const jsonSchemas = new Map<string, Tool['inputSchema']>();
@@ -1214,8 +1217,7 @@ function getSharedXdtHelperBundle(
     strictSchemaFor,
     jsonSchemaFor,
   };
-  if (remote) pair.remote = bundle;
-  else pair.local = bundle;
+  pair.set(key, bundle);
   return bundle;
 }
 
@@ -1223,7 +1225,7 @@ export function createXdtHelperHostTools(
   deps: XdtHelperMcpDeps,
   sessionCtx: XdtHelperMcpSessionCtx,
 ): HostToolRuntime {
-  const shared = getSharedXdtHelperBundle(deps, Boolean(sessionCtx.remoteHostId));
+  const shared = getSharedXdtHelperBundle(deps, sessionCtx);
   return buildXdtHelperHostTools(
     shared.core.registry,
     (name, args, signal) => runWithXdtHelperSessionContext(sessionCtx, () => shared.core.call(name, args, signal)),
@@ -1239,7 +1241,7 @@ export function createXdtHelperMcpServer(
     name: 'cindy_helper',
     version: '1.0.0',
   });
-  const shared = getSharedXdtHelperBundle(deps, Boolean(sessionCtx.remoteHostId));
+  const shared = getSharedXdtHelperBundle(deps, sessionCtx);
   const { registry, allowedSurface, discoverySurface, call } = shared.core;
   const scopedCall: HostToolRuntime['call'] = (name, args, signal) =>
     runWithXdtHelperSessionContext(sessionCtx, () => call(name, args, signal));

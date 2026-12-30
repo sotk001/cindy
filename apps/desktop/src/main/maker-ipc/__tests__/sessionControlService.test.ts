@@ -307,6 +307,29 @@ function setup(opts?: {
 }
 
 describe('session control domain service', () => {
+  it('accepts an explicit idle reset only for an authorized idle local Codex task with an empty queue', async () => {
+    const { deps, live } = setup({ running: false });
+    live.getTurnControlSnapshot.mockReturnValue({ ...live.getTurnControlSnapshot(), active: false });
+    deps.getPluginCaller.mockReturnValue({ source: { pluginId: 'p' }, assertCurrent: vi.fn() });
+    const details = { ...await deps.getSessionRuntimeDetails(), phase: 'completed' as const,
+      routeSource: { kind: 'local' as const, providerDeviceId: 'local', providerDeviceName: null, managedBy: null } };
+    deps.getSessionRuntimeDetails.mockResolvedValue(details);
+    const resetTurnLimit = vi.fn(async () => true);
+    const service = createSessionControlService({ ...deps, resetTurnLimit });
+    const request = { targetSessionId: 'target', inputClientId: 'input', expectedGeneration: 0, allowIdle: true };
+    expect(await service.resetTurnLimit(request)).toMatchObject({ errorCode: 'SESSION_RUNNING' });
+    deps.getQueueSnapshot.mockResolvedValue({ pendingQueue: [], consumingClientIds: [] });
+    expect(await service.resetTurnLimit({ ...request, allowIdle: false })).toMatchObject({ errorCode: 'PRECONDITION_FAILED' });
+    expect(resetTurnLimit).not.toHaveBeenCalled();
+    expect(await service.resetTurnLimit(request)).toMatchObject({ ok: true, result: { status: 'reset' } });
+    expect(resetTurnLimit).toHaveBeenCalledWith(request, expect.any(Function));
+    live.isTurnRunning.mockReturnValue(true);
+    expect(await service.resetTurnLimit(request)).toMatchObject({ errorCode: 'SESSION_RUNNING' });
+    expect(resetTurnLimit).toHaveBeenCalledOnce();
+    expect(deps.runSessionAction).not.toHaveBeenCalled();
+    expect(deps.createQueuedMessage).not.toHaveBeenCalled();
+  });
+
   it('releases only the matching idle local Codex instance through plugin control', async () => {
     const { deps, live } = setup({ running: false });
     const threadId = '01a12345-1234-7123-8123-123456789abc';

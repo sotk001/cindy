@@ -1626,7 +1626,7 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
         pluginTurn: wrap((service, params: { targetSessionId: string; action: 'turn_progress' | 'stop_observed_turn';
           expectedTurn?: number; turnKey?: string; expectedProgress?: number }) => service.pluginTurn(params)),
         resetTurnLimit: wrap((service, params: { targetSessionId: string; inputClientId: string;
-          errorClientId: string; expectedGeneration: number }) => service.resetTurnLimit(params)),
+          errorClientId?: string; expectedGeneration: number; allowIdle?: boolean }) => service.resetTurnLimit(params)),
         releaseIdleSession: wrap((service, params: { targetSessionId: string; threadId: string }) =>
           service.releaseIdleSession(params)),
         controlSession: async (params) => {

@@ -3,7 +3,8 @@ import type { AgentInputProjection } from '../../shared/agentInputQueue.js';
 export interface TurnLimitReset {
   targetSessionId: string;
   inputClientId: string;
-  errorClientId: string;
+  errorClientId?: string;
+  allowIdle?: boolean;
   expectedGeneration: number;
 }
 
@@ -39,13 +40,20 @@ export async function resetTurnLimitContext(request: TurnLimitReset, ports: {
   const { targetSessionId, inputClientId, errorClientId } = request;
   const initial = ports.projection();
   const failure = initial.tailRecovery?.id;
+  const idle = request.allowIdle === true && !errorClientId && !initial.error;
   const ready = (state: AgentInputProjection) => {
     ports.assertCurrent();
-    if (!failure || state.tailRecovery?.id !== failure || state.sessionId !== targetSessionId ||
-        !isSessionTurnLimitError(state.error) || (state.errorPersistId && state.errorPersistId !== errorClientId) ||
-        state.recovery?.kind !== 'active-turn' || state.recovery.item.clientId !== inputClientId) return false;
-    const item = state.recovery.item;
-    return !item.sharedTaskAuthor && !item.peerInbox && !item.createOpts.remoteHostId && !state.turnInProgress &&
+    if (state.sessionId !== targetSessionId || !inputClientId) return false;
+    if (idle) {
+      if (state.error || state.recovery || state.tailRecovery || state.continuationInFlightClientId) return false;
+    } else {
+      if (!errorClientId || !failure || state.tailRecovery?.id !== failure ||
+          !isSessionTurnLimitError(state.error) || (state.errorPersistId && state.errorPersistId !== errorClientId) ||
+          state.recovery?.kind !== 'active-turn' || state.recovery.item.clientId !== inputClientId) return false;
+      const item = state.recovery.item;
+      if (item.sharedTaskAuthor || item.peerInbox || item.createOpts.remoteHostId) return false;
+    }
+    return !state.turnInProgress &&
       !state.pendingQueue.length && !state.queuePaused && !state.queueAbortPending && !state.queueInteractionLocks.length &&
       !state.queueEditLocks.length && !state.steeringQueueClientIds.length && !state.credentialSwitchWait &&
       !state.autoResumePending && !state.usageLimitWait && !state.networkRecoveryWait && !ports.busy();

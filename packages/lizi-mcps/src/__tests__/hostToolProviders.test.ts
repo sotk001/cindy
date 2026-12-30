@@ -1,13 +1,13 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createBrowserMcpServer } from '../browser/server.js';
 import { createComputerMcpServer } from '../computer/server.js';
 import { createCindyDocsMcpServer } from '../cindy_docsMcpServer.js';
 import { createXdtHelperHostTools, createXdtHelperMcpServer } from '../lizi_xdtHelperMcpServer.js';
 import { createLiziMcpProviders } from '../providers.js';
-import { runWithLiziMcpSessionContext } from '../session-context.js';
+import { getLiziMcpSessionContext, runWithLiziMcpSessionContext } from '../session-context.js';
 import type { HostToolRuntime } from '../host-tool-runtime.js';
 import type { LiziMcpSessionContext } from '../types.js';
 
@@ -20,6 +20,69 @@ const payload = async (runtime: HostToolRuntime, name: string, args: Record<stri
 };
 
 describe('shared Host service adapters', () => {
+  it('passes explicit idle reset through the plugin provider without enabling it for other actions', async () => {
+    const resetTurnLimit = vi.fn(async () => ({ ok: true as const, result: { status: 'reset' as const } }));
+    const [provider] = createLiziMcpProviders({ enabled: ['cindy_helper'], xdtHelper: {
+      sessionControl: { controlSession: vi.fn(), resetTurnLimit },
+    } });
+    const runtime = provider!.toHostTools!(context);
+    const args = { session_id: 'target', action: 'reset_turn_limit', input_client_id: 'input', expected_generation: 1 };
+    try {
+      expect(await payload(runtime, 'control_session', args)).toMatchObject({ errorCode: 'INVALID_ARGS' });
+      expect(resetTurnLimit).not.toHaveBeenCalled();
+      expect(await payload(runtime, 'control_session', { ...args, allow_idle: true })).toMatchObject({ ok: true });
+      expect(resetTurnLimit).toHaveBeenCalledWith({ targetSessionId: 'target', inputClientId: 'input',
+        errorClientId: undefined, expectedGeneration: 1, allowIdle: true });
+      expect(await payload(runtime, 'control_session', { session_id: 'target', action: 'retry', allow_idle: true }))
+        .toMatchObject({ errorCode: 'INVALID_ARGS' });
+    } finally { await runtime.close(); }
+  });
+
+  it.each([true, false])('registers plugin session actions through the cached provider with taskFirst=%s', async taskFirst => {
+    const callers: Array<string | undefined> = [];
+    const resetTurnLimit = vi.fn(async () => {
+      const caller = getLiziMcpSessionContext()?.hostCaller;
+      callers.push(caller?.kind === 'plugin' ? caller.pluginId : undefined);
+      return { ok: true as const, result: { status: 'reset' as const } };
+    });
+    const pluginTurn = vi.fn(async () => ({ ok: true as const, result: { status: 'active' } }));
+    const releaseIdleSession = vi.fn(async () => ({ ok: true as const, result: { status: 'released' as const } }));
+    const [provider] = createLiziMcpProviders({ enabled: ['cindy_helper'], xdtHelper: {
+      sessionControl: { controlSession: vi.fn(), resetTurnLimit, pluginTurn, releaseIdleSession },
+    } });
+    const taskContext: LiziMcpSessionContext = { agentKind: 'codex', workingDir: '/repo', sessionId: 'task' };
+    const contexts = taskFirst ? [taskContext, context] : [context, taskContext];
+    const runtimes = contexts.map(ctx => provider!.toHostTools!(ctx));
+    const task = runtimes[taskFirst ? 0 : 1]!, plugin = runtimes[taskFirst ? 1 : 0]!;
+    const reset = { session_id: 'target', action: 'reset_turn_limit', input_client_id: 'input',
+      error_client_id: 'error', expected_generation: 1 };
+    const threadId = '01a12345-1234-7123-8123-123456789abc';
+    try {
+      expect(await payload(task, 'control_session', reset)).toMatchObject({ ok: false, errorCode: 'INVALID_ARGS' });
+      expect(resetTurnLimit).not.toHaveBeenCalled();
+      expect(await payload(plugin, 'control_session', reset)).toMatchObject({ ok: true, result: { status: 'reset' } });
+      expect(resetTurnLimit).toHaveBeenCalledWith({ targetSessionId: 'target', inputClientId: 'input',
+        errorClientId: 'error', expectedGeneration: 1 });
+      expect(await payload(plugin, 'control_session', { session_id: 'target', action: 'turn_progress' }))
+        .toMatchObject({ ok: true, result: { status: 'active' } });
+      expect(await payload(plugin, 'control_session', { session_id: 'target', action: 'stop_observed_turn',
+        expected_turn: 1, turn_key: threadId, expected_progress: 0 })).toMatchObject({ ok: true });
+      expect(pluginTurn).toHaveBeenLastCalledWith({ targetSessionId: 'target', action: 'stop_observed_turn',
+        expectedTurn: 1, turnKey: threadId, expectedProgress: 0 });
+      expect(await payload(plugin, 'control_session', { session_id: 'target', action: 'release_idle', thread_id: threadId }))
+        .toMatchObject({ ok: true, result: { status: 'released' } });
+      const secondContext: LiziMcpSessionContext = { ...context, getSessionContext: undefined,
+        hostCaller: { ...context.hostCaller!, pluginId: 'second-plugin' } };
+      const second = provider!.toHostTools!(secondContext);
+      expect(await payload(second, 'control_session', reset)).toMatchObject({ ok: true });
+      expect(callers).toEqual(['service-test', 'second-plugin']);
+      secondContext.getSessionContext = () => undefined;
+      expect(await payload(second, 'control_session', reset)).toMatchObject({ ok: false });
+      expect(resetTurnLimit).toHaveBeenCalledTimes(2);
+      await second.close();
+    } finally { await Promise.all(runtimes.map(runtime => runtime.close())); }
+  });
+
   it('uses browser validation and does not attribute a plugin request to an ambient task', async () => {
     const runtime = createBrowserMcpServer({ getRuntime: () => ({
       call: async request => ({ ok: true, action: request.action, data: { received: request } }),

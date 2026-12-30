@@ -147,7 +147,7 @@ export interface SessionControlDeps {
     expectedTurn?: number; turnKey?: string; expectedProgress?: number;
   }): Promise<ControlResult<{ result: unknown }, string>>;
   resetTurnLimit?(params: {
-    targetSessionId: string; inputClientId: string; errorClientId: string; expectedGeneration: number;
+    targetSessionId: string; inputClientId: string; errorClientId?: string; expectedGeneration: number; allowIdle?: boolean;
   }): Promise<ControlResult<{ result: { status: 'reset' } }, string>>;
   releaseIdleSession?(params: {
     targetSessionId: string;
@@ -311,7 +311,7 @@ export function registerControlSessionTool(registry: XdtHelperToolRegistry, deps
       '送达未知的消息不会自动重放；显式 resume/retry 沿用用户继续／重试入口，调用前须核实投递状态。' +
       '原生能力或目标电脑版本不支持时明确报错。Agent 与声明 control 的插件共用原生产事务。' +
       (canObserve ? 'turn_progress 订阅当前任务进度，stop_observed_turn 按轮次标识和进展编号停止。' : '') +
-      (canReset ? 'reset_turn_limit 仅重建本机空闲 Codex 超限会话的上下文，保留历史，不发送或排队。' : '') +
+      (canReset ? 'reset_turn_limit 重建本机空闲 Codex 超限会话的上下文，显式 allow_idle=true 也允许正常空闲会话。保留历史，不发送或排队。' : '') +
       (canRelease ? 'release_idle 按 thread_id 释放本机空闲 Codex 运行实例，保留任务和历史。' : ''),
     inputShape: {
       session_id: z.string().min(1).describe('目标 session id；跨电脑传 deviceId::sessionId。'),
@@ -323,6 +323,7 @@ export function registerControlSessionTool(registry: XdtHelperToolRegistry, deps
       ...(canReset ? {
         input_client_id: z.string().min(1).max(256).optional(), error_client_id: z.string().min(1).max(256).optional(),
         expected_generation: z.number().int().nonnegative().optional(),
+        allow_idle: z.boolean().optional(),
       } : {}),
       ...(canRelease ? { thread_id: z.string().uuid().optional() } : {}),
       instructions: z.string().max(32768).optional().describe(
@@ -330,7 +331,7 @@ export function registerControlSessionTool(registry: XdtHelperToolRegistry, deps
       ),
     },
     handler: async ({ session_id, action, instructions, thread_id, expected_turn, turn_key, expected_progress,
-      input_client_id, error_client_id, expected_generation }) => {
+      input_client_id, error_client_id, expected_generation, allow_idle }) => {
       if (instructions !== undefined && action !== 'compact')
         return errorPayload('INVALID_ARGS', 'instructions is only supported for compact');
       const normalized = normalizeControlSessionId(session_id);
@@ -338,14 +339,14 @@ export function registerControlSessionTool(registry: XdtHelperToolRegistry, deps
       if (action === 'reset_turn_limit') {
         if (!canReset || !deps.resetTurnLimit || deps.getSessionContext().hostCaller?.kind !== 'plugin' || normalized.remote)
           return errorPayload('UNSUPPORTED_CAPABILITY', '仅支持本机插件重置轮次。');
-        if (!input_client_id || !error_client_id || expected_generation === undefined || thread_id !== undefined ||
+        if (!input_client_id || (!error_client_id && allow_idle !== true) || expected_generation === undefined || thread_id !== undefined ||
             expected_turn !== undefined || turn_key !== undefined || expected_progress !== undefined)
           return errorPayload('INVALID_ARGS', '请核对超限错误、原始输入与任务设置。');
         const result = await deps.resetTurnLimit({ targetSessionId: normalized.sessionId, inputClientId: input_client_id,
-          errorClientId: error_client_id, expectedGeneration: expected_generation });
+          errorClientId: error_client_id, expectedGeneration: expected_generation, ...(allow_idle !== undefined ? { allowIdle: allow_idle } : {}) });
         return result.ok ? okPayload({ session_id: normalized.sessionId, action, result: result.result }) : mapControlFailure(result);
       }
-      if (input_client_id !== undefined || error_client_id !== undefined || expected_generation !== undefined)
+      if (input_client_id !== undefined || error_client_id !== undefined || expected_generation !== undefined || allow_idle !== undefined)
         return errorPayload('INVALID_ARGS', '重置参数仅适用于 reset_turn_limit。');
       if (action === 'turn_progress' || action === 'stop_observed_turn') {
         if (!canObserve || !deps.pluginTurn || deps.getSessionContext().hostCaller?.kind !== 'plugin' || normalized.remote)
